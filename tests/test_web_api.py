@@ -21,6 +21,9 @@ from tests.test_orchestrator import FakeRuntime
 
 class TestWebCockpitAPI(unittest.TestCase):
     def setUp(self) -> None:
+        gateway_env = patch.dict(os.environ, {"ANTHROPIC_API_KEY": ""})
+        gateway_env.start()
+        self.addCleanup(gateway_env.stop)
         self._tmp = tempfile.TemporaryDirectory()
         cfg_path = os.path.join(self._tmp.name, "config.json")
         self.token = "secret-test-token-123"
@@ -52,6 +55,14 @@ class TestWebCockpitAPI(unittest.TestCase):
         req = urllib.request.Request(f"{self.base}{path}", data=raw, headers=headers, method=method)
         with self.opener.open(req, timeout=5) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
+
+    def test_extra_route_segments_never_mutate_a_valid_resource(self):
+        for method, path in (("DELETE", "/api/gateways/primary/extra"), ("DELETE", "/api/gateways/primary%2Fextra"),
+                             ("POST", "/api/seats/chief/extra/stop"), ("POST", "/api/goals/id/nested/pause")):
+            with self.subTest(path=path), self.assertRaises(urllib.error.HTTPError) as response:
+                self._req(method, path, {} if method == "POST" else None)
+            self.assertEqual(response.exception.code, 404)
+        self.assertIn("primary", self.kernel.config.gateways)
 
     def test_auth_and_full_cockpit_flow(self):
         # Health endpoint is public
@@ -281,6 +292,7 @@ class TestWebCockpitAPI(unittest.TestCase):
         script = os.path.join(repo_root, "scripts", "bootstrap.sh")
         cfg_out = os.path.join(self._tmp.name, "bootstrapped_config.json")
         ws_out = os.path.join(self._tmp.name, "bootstrapped_ws")
+        write_json_secure(cfg_out, {"data_dir": self._tmp.name, "runtime": {"permission_mode": "safe"}})
         proc = subprocess.run(
             [
                 "bash",
@@ -315,6 +327,27 @@ class TestWebCockpitAPI(unittest.TestCase):
         self.assertEqual(len(loaded.workers), 0)
         self.assertEqual(loaded.gateway_pool[0].base_url, "https://api.example.com/v1")
         self.assertEqual(loaded.gateway_pool[0].api_key, "sk-boot-test-999999")
+
+    @unittest.skipIf(sys.platform.startswith("linux") and os.geteuid() == 0, "fresh setup runs as a service user on Linux root")
+    def test_bootstrap_both_protocols_without_home_and_persisted_permissions(self):
+        from fulcrum.core.runtime import build_claude_permission_flags, effective_permission_mode
+
+        script = os.path.join(os.path.dirname(os.path.dirname(__file__)), "scripts", "bootstrap.sh")
+        path = os.path.join(self._tmp.name, "both.json")
+        write_json_secure(path, {"data_dir": self._tmp.name, "fleet": {"chief": {"permission_mode": "read_only"}}})
+        env = dict(os.environ)
+        env.pop("HOME", None)
+        subprocess.run(["bash", script, "--runtime", "both", "--workspace", self._tmp.name, "--config", path,
+                        "--gateway-url", "https://gateway.example/v1", "--gateway-key", "fixture",
+                        "--skip-install", "--non-interactive"], env=env, check=True, capture_output=True, timeout=20)
+        cfg = load_config(path)
+        self.assertEqual(cfg.gateway_pool[0].protocols, ["messages", "responses"])
+        self.assertEqual(cfg.runtime["permission_mode"], "full_auto")
+        self.assertEqual(build_claude_permission_flags(effective_permission_mode(cfg, cfg.workers[0])),
+                         ["--dangerously-skip-permissions"])
+        self.assertEqual(effective_permission_mode(cfg, cfg.chief), "read_only")
+        self.kernel.update_settings(permission_mode="safe")
+        self.assertEqual(load_config(self.cfg.config_path).runtime["permission_mode"], "safe")
 
 
 if __name__ == "__main__":

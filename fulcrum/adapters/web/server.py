@@ -24,6 +24,20 @@ from fulcrum.core.types import AuditLogEntry, DecisionItem, InboundMessage, Outb
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 
 
+def _resource_route(path):
+    match = re.fullmatch(r"/api/([^/]+)/([^/]+)(?:/([^/]+))?", path)
+    if match:
+        collection, raw_id, action = match.groups()
+        try:
+            item_id = urllib.parse.unquote(raw_id, errors="strict")
+        except UnicodeError:
+            item_id = ""
+        if (item_id and item_id not in (".", "..") and "/" not in item_id and "\x00" not in item_id
+                and not re.search(r"%(?![0-9a-fA-F]{2})", raw_id)):
+            return collection, item_id, action
+    return None, None, None
+
+
 class _FulcrumHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
@@ -166,8 +180,9 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
             unsub()
 
     def do_GET(self) -> None:
-        parsed = urllib.parse.urlparse(self.path)
+        parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
+        resource, item_id, action = _resource_route(path)
         qs = urllib.parse.parse_qs(parsed.query)
         sec_err = self._check_host_and_origin()
         if sec_err:
@@ -208,8 +223,8 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
             active = sum(counts.get(status, 0) for status in ("queued", "running", "working", "waiting"))
             self._send_json({"goals": goals[:limit], "has_more": len(goals) > limit, "active": active})
             return
-        if path.startswith("/api/goals/") and len(path.split("/")) == 4:
-            gid = urllib.parse.unquote(path.split("/")[3])
+        if resource == "goals" and action is None:
+            gid = item_id
             try:
                 if "report" in qs:
                     self._send_json({"report": k.goals.report(gid, qs["report"][0])})
@@ -268,8 +283,9 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
         self._send_json({"error": "not_found"}, HTTPStatus.NOT_FOUND)
 
     def do_POST(self) -> None:
-        parsed = urllib.parse.urlparse(self.path)
+        parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
+        resource, item_id, action = _resource_route(path)
         sec_err = self._check_host_and_origin(require_json_ct=True)
         if sec_err:
             self._send_json({"error": sec_err}, HTTPStatus.FORBIDDEN)
@@ -291,12 +307,12 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                                       request_id=str(body.get("request_id") or ""))
                 self._send_json({"goal": goal}, HTTPStatus.CREATED)
                 return
-            if path.startswith("/api/goals/") and path.endswith("/notes"):
-                goal = k.goals.add_note(path.split("/")[3], body.get("text"), str(body.get("request_id") or ""))
+            if resource == "goals" and action == "notes":
+                goal = k.goals.add_note(item_id, body.get("text"), str(body.get("request_id") or ""))
                 self._send_json({"goal": goal})
                 return
-            if path.startswith("/api/goals/") and path.endswith(("/resume", "/pause")):
-                gid, action = path.split("/")[3:5]
+            if resource == "goals" and action in ("resume", "pause"):
+                gid = item_id
                 goal = k.goals.resume(gid) if action == "resume" else k.goals.pause(gid)
                 self._send_json({"goal": goal})
                 return
@@ -339,21 +355,21 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(res)
                 return
 
-            if path.startswith("/api/seats/") and path.endswith("/stop"):
-                seat_id = path.split("/")[3]
+            if resource == "seats" and action == "stop":
+                seat_id = item_id
                 stopped = k.stop_seat(seat_id)
                 self._send_json({"ok": True, "seat_id": seat_id, "stopped": stopped})
                 return
 
-            if path.startswith("/api/seats/") and path.endswith("/reset"):
-                seat_id = path.split("/")[3]
+            if resource == "seats" and action == "reset":
+                seat_id = item_id
                 k.reset_seat_session(seat_id)
                 self._send_json({"ok": True, "seat_id": seat_id})
                 return
 
             if path == "/api/decisions":
-                if any(link.get("kind") == "config_change" for link in body.get("links", []) if isinstance(link, dict)):
-                    raise ValueError("Configuration changes must originate in an owner conversation")
+                if any(link.get("kind") in ("config_change", "tool_permission") for link in body.get("links", []) if isinstance(link, dict)):
+                    raise ValueError("此类授权必须由内核创建。")
                 item = k.decisions.ask_l2(
                     decision_id=str(body.get("decision_id") or ""),
                     title=str(body.get("title") or "Untitled Decision"),
@@ -368,8 +384,8 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "decision": item.to_dict()}, HTTPStatus.CREATED)
                 return
 
-            if path.startswith("/api/decisions/") and path.endswith("/resolve"):
-                did = path.split("/")[3]
+            if resource == "decisions" and action == "resolve":
+                did = item_id
                 resolution = str(body.get("resolution") or "").strip()
                 if not resolution:
                     self._send_json({"error": "resolution is required"}, HTTPStatus.BAD_REQUEST)
@@ -469,8 +485,8 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": ok, "detail": detail, "latency_ms": ms})
                 return
 
-            if path.startswith("/api/gateways/") and path.endswith("/probe"):
-                gid = path.split("/")[3]
+            if resource == "gateways" and action == "probe":
+                gid = item_id
                 ok, detail, ms = k.gateway.probe_health(gid, timeout=5.0)
                 self._send_json({"ok": ok, "id": gid, "detail": detail, "latency_ms": ms})
                 return
@@ -490,8 +506,9 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
     def do_DELETE(self) -> None:
-        parsed = urllib.parse.urlparse(self.path)
+        parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
+        resource, item_id, action = _resource_route(path)
         qs = urllib.parse.parse_qs(parsed.query)
         sec_err = self._check_host_and_origin()
         if sec_err:
@@ -502,8 +519,8 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
             return
         k = self.adapter.kernel
         try:
-            if path.startswith("/api/gateways/"):
-                gid = path.split("/")[3]
+            if resource == "gateways" and action is None:
+                gid = item_id
                 k.delete_gateway(gid)
                 self._send_json(
                     {
@@ -513,8 +530,8 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                     }
                 )
                 return
-            if path.startswith("/api/worktrees/"):
-                tid = urllib.parse.unquote(path.split("/")[3])
+            if resource == "worktrees" and action is None:
+                tid = item_id
                 force = (qs.get("force") or ["0"])[0] in ("1", "true", "yes")
                 try:
                     k.cleanup_worktree(tid, force=force)

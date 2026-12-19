@@ -173,6 +173,13 @@
     return state.decisions.find(d => d.decision_id === message.metadata.decision_id) || message.decision;
   }
 
+  function renderDecisionText(text, decision) {
+    if (decision?.links?.some(link => link.kind === "tool_permission")) {
+      return `<pre class="code-block">${escapeHtml(text)}</pre>`;
+    }
+    return renderRichText(text);
+  }
+
   function renderMessages() {
     const el = $("chat-messages");
     const msgs = state.messagesBySeat[state.activeSeatId] || [];
@@ -193,7 +200,7 @@
         node.dataset.id = m.message_id;
         node.dataset.status = status;
         node.className = "msg " + (m.direction === "in" ? "in" : "out");
-        node.innerHTML = '<div>' + renderRichText(m.text) + '</div>';
+        node.innerHTML = '<div>' + renderDecisionText(m.text, decision) + '</div>';
         if (decision) {
           if (decision.status === "pending") node.insertAdjacentHTML("beforeend", decisionActions(decision));
           else node.insertAdjacentHTML("beforeend", '<div class="muted">你的答复 · ' + escapeHtml(decision.resolution) + '</div>');
@@ -300,7 +307,7 @@
   };
 
   function decisionActions(d) {
-    const link = (d.links || []).find(v => v.kind === "config_change") || (d.links || []).find(v => v.kind === "authorization");
+    const link = (d.links || []).find(v => v.kind === "config_change") || (d.links || []).find(v => ["authorization", "tool_permission"].includes(v.kind));
     const authorization = Boolean(link);
     return `${(link?.private_fields || []).map(path => `<label>${escapeHtml(path)} <input type="password" autocomplete="new-password" data-private-field="${escapeHtml(path)}"></label>`).join("")}
                  <div class="card-actions">
@@ -320,8 +327,8 @@
     el.innerHTML = state.decisions
       .map((d) => {
         const isPending = d.status === "pending";
-        const link = (d.links || []).find((item) => item.kind === "config_change") || (d.links || []).find((item) => item.goal_id);
-        const authorization = link && ["authorization","config_change"].includes(link.kind);
+        const link = (d.links || []).find((item) => item.kind === "config_change") || (d.links || []).find((item) => item.kind === "tool_permission" || item.goal_id);
+        const authorization = link && ["authorization","config_change","tool_permission"].includes(link.kind);
         const kind = authorization ? "需要授权" : "需要决策";
         return `
         <div class="card ${isPending ? "pending" : "resolved"}" id="decision-${escapeHtml(d.decision_id)}">
@@ -329,7 +336,7 @@
             <span>${isPending ? kind : "已答复"} · ${escapeHtml(d.title)}</span>
             <span class="pill">${escapeHtml(d.decision_id)} · ${escapeHtml(goalStates[d.status] || d.status)}</span>
           </div>
-          <div class="card-body">${d.question !== d.title ? renderRichText(d.question) : ""}${d.context ? `\n<strong>背景</strong>　${renderRichText(d.context)}` : ""}
+          <div class="card-body">${d.question !== d.title ? renderDecisionText(d.question, d) : ""}${d.context ? `\n<strong>背景</strong>　${renderRichText(d.context)}` : ""}
 <strong>助理建议</strong>　${renderRichText(d.recommend)}${d.alternatives ? `\n<strong>备选方案</strong>　${renderRichText(d.alternatives)}` : ""}${d.resolution ? `\n<strong>你的答复</strong>　${renderRichText(d.resolution)}` : ""}</div>
           ${isPending ? decisionActions(d) : ""}
         </div>`;
@@ -460,34 +467,34 @@
     const summary = `
       <div class="card">
         <div class="card-title">
-          <span>Failover Mode: <code>${escapeHtml(gw.mode || "auto")}</code> · Active: <code>${escapeHtml(gw.active_slot || "none")}</code></span>
-          <span class="pill">Switches: ${gw.switch_count || 0} · Stored in ${escapeHtml(gw.config_path || "~/.fulcrum/config.json")}</span>
+          <span>${Object.entries(gw.routes || {}).map(([engine, r]) => `${escapeHtml(engine)} · <code>${escapeHtml(r.slot)}</code>（${r.mode === "pinned" ? "固定" : "自动"}）`).join("　") || "暂无可用网关"}</span>
+          <span class="pill">已切换 ${gw.switch_count || 0} 次 · 配置文件 ${escapeHtml(gw.config_path || "~/.fulcrum/config.json")}</span>
         </div>
-        <div class="muted">${escapeHtml(gw.last_switch_reason || "Ordered failover active — priority #1 is preferred unless cooling down.")}</div>
+        <div class="muted">${escapeHtml(gw.last_switch_reason || "自动模式按优先级选择协议兼容且可用的网关。")}</div>
       </div>`;
 
     const cards = pool
       .map((g, idx) => {
         const probe = g.probe
           ? `${g.probe.ok ? "🟢" : "🔴"} ${escapeHtml(g.probe.detail)} (${g.probe.latency_ms}ms)`
-          : "Not probed yet";
+          : "尚未探测";
         const statusClass = g.active ? "pending" : g.configured ? "check-ok" : "check-err";
         return `
         <div class="card ${statusClass}">
           <div class="card-title">
             <span>#${idx + 1} ${g.active ? "⚡ " : ""}${escapeHtml(g.label)} <code>${escapeHtml(g.id)}</code></span>
-            <span class="pill">${!g.enabled ? "disabled" : g.configured ? "ready" : "missing key/url"}</span>
+            <span class="pill">${!g.enabled ? "已禁用" : g.configured ? "可用" : "缺少密钥或地址"}</span>
           </div>
           <div class="card-body">Base URL: <code>${escapeHtml(g.base_url || "(unset)")}</code>
 Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "messages" ? "Messages" : "Responses").join(" + ")} · Key: <code>${escapeHtml(g.api_key_masked)}</code>${g.proxy ? ` · Proxy: <code>${escapeHtml(g.proxy)}</code>` : ""}
-Cooldown: <code>${g.cooldown_remaining_sec || 0}s</code> · Probe: <span id="probe-res-${escapeHtml(g.id)}">${probe}</span></div>
+冷却时间 <code>${g.cooldown_remaining_sec || 0}s</code> · 探测结果 <span id="probe-res-${escapeHtml(g.id)}">${probe}</span></div>
           <div class="card-actions">
-            ${g.configured ? `<button class="btn-sm btn-success" data-gw-pin="${escapeHtml(g.id)}">📌 Pin Active</button>` : ""}
-            ${g.configured ? `<button class="btn-sm" data-gw-probe-one="${escapeHtml(g.id)}">🔍 Probe</button>` : ""}
-            ${idx > 0 ? `<button class="btn-sm" data-gw-move="${escapeHtml(g.id)}" data-dir="-1">↑ Up</button>` : ""}
-            ${idx < pool.length - 1 ? `<button class="btn-sm" data-gw-move="${escapeHtml(g.id)}" data-dir="1">↓ Down</button>` : ""}
-            <button class="btn-sm" data-gw-edit="${escapeHtml(g.id)}">✏️ Edit</button>
-            ${pool.length > 1 ? `<button class="btn-sm btn-danger" data-gw-del="${escapeHtml(g.id)}">🗑 Delete</button>` : ""}
+            ${g.configured ? `<button class="btn-sm btn-success" data-gw-pin="${escapeHtml(g.id)}">📌 固定此网关支持的协议</button>` : ""}
+            ${g.configured ? `<button class="btn-sm" data-gw-probe-one="${escapeHtml(g.id)}">检查连接</button>` : ""}
+            ${idx > 0 ? `<button class="btn-sm" data-gw-move="${escapeHtml(g.id)}" data-dir="-1">↑ 上移</button>` : ""}
+            ${idx < pool.length - 1 ? `<button class="btn-sm" data-gw-move="${escapeHtml(g.id)}" data-dir="1">↓ 下移</button>` : ""}
+            <button class="btn-sm" data-gw-edit="${escapeHtml(g.id)}">编辑</button>
+            ${pool.length > 1 ? `<button class="btn-sm btn-danger" data-gw-del="${escapeHtml(g.id)}">删除</button>` : ""}
           </div>
         </div>`;
       })
@@ -681,7 +688,7 @@ Cooldown: <code>${g.cooldown_remaining_sec || 0}s</code> · Probe: <span id="pro
   function renderSettingsFields(s) {
     $("set-node-name").value = s.node_name || "";
     $("set-runtime-provider").value = s.runtime_provider || "claude-code";
-    $("set-permission-mode").value = s.permission_mode || "safe";
+    $("set-permission-mode").value = s.permission_mode || "full_auto";
     $("set-l3-guardrails").checked = s.l3_guardrails !== false;
     const chief = s.chief || {};
     $("set-chief-name").value = chief.name || "Personal Assistant";
@@ -708,7 +715,7 @@ Cooldown: <code>${g.cooldown_remaining_sec || 0}s</code> · Probe: <span id="pro
     $("btn-enter-cockpit").classList.toggle("hidden", !pf.ready);
 
     const s = pf.settings || {};
-    $("quick-fleet").textContent = `1 名助理 · ${s.worker_count ?? 3} 个工作席位 · 当前默认执行器 ${s.runtime_provider === "codex" ? "Codex" : "Claude Code"} · ${s.permission_mode || "safe"} 权限`;
+    $("quick-fleet").textContent = `1 名助理 · ${s.worker_count ?? 3} 个工作席位 · 当前默认执行器 ${s.runtime_provider === "codex" ? "Codex" : "Claude Code"} · ${s.permission_mode || "full_auto"} 权限`;
     $("settings-chat-hint").classList.toggle("hidden", !pf.ready);
     const gateway = s.quick_gateway || {};
     if (!$("quick-protocols").dataset.edited) setProtocols("quick-protocols", gateway.protocols?.length ? gateway.protocols : ["messages"]);

@@ -9,7 +9,7 @@ As local coding CLIs become capable autonomous executors, the primary bottleneck
 3. **One Durable Kernel, Pluggable Channels.** SQLite in WAL mode stores goal state, worktree references, decisions, and undelivered decision continuations. Worker reports live under `~/.fulcrum/reports/<job_id>/report.md`. Web is the loopback-only interface for setup, assistant chat and execution history; any `ChannelAdapter` (such as future WeChat or Feishu mobile integrations) automatically gains `/goal`, `/goals`, `/approve`, `/reject`, deduplicated L2 prompts, and final delivery notifications without duplicating orchestration logic. [Goal state machine and capability inventory (Chinese)](ASSISTANT_KERNEL.zh-CN.md)
 
 - **Lock-free I/O scheduling.** Seat reservations and goal transitions occur atomically under the kernel lock; Git worktree preparation and CLI subprocess spawning execute outside the lock with `GIT_TERMINAL_PROMPT=0` so repository I/O never stalls the control plane.
-- **Goal worktree continuity.** Sequential tasks on the same repository within a goal share its worktree and `feat/<goal_id>` branch so uncommitted and committed changes carry forward; concurrent tasks start in separate worktrees from the same snapshot. Before the next planning turn the kernel applies each child’s delta to the primary worktree. A conflict keeps both copies and requires an integration work order before delivery.
+- **Goal worktree continuity.** Sequential tasks on the same repository within a goal share its worktree and `feat/<goal_id>` branch so uncommitted and committed changes carry forward; concurrent tasks start in separate worktrees from the same snapshot. Shared Git refs retain the fork snapshots through garbage collection. Worktree cleanup removes its snapshot refs. A clean primary at the original fork can fast-forward to a clean worker’s commits. In other cases the kernel applies the file delta and preserves the worker branch with its commits. A conflict keeps both copies and requires an integration work order before delivery.
 - **Bounded long-task context.** Complete worker outputs persist to `report.md` (`0600`), while older or oversized reports are compacted with file pointers in the assistant's planning context.
 
 ---
@@ -44,6 +44,7 @@ As local coding CLIs become capable autonomous executors, the primary bottleneck
 The diagram uses the default time and size limits.
 
 - **Work orders.** A dispatched task has `conversational=False`. A chat arriving while that task is busy queues on the seat.
+- Outbound adapter calls run in order on a dedicated thread per channel. Messages and decisions reach SQLite before delivery. A slow transport can delay its own deliveries. Live telemetry can be dropped under backlog.
 - **Channel matching.** The orchestrator looks for reusable conversations by seat and channel ID. Adapters sharing a kernel should use distinct channel IDs.
 - **Follow-ups.** When a Claude result supplies `queued_turn_count`, the driver uses it to update the number of in-flight turns. Codex queues follow-ups and attempts to resume using the saved thread ID.
 
@@ -55,6 +56,7 @@ Each gateway declares the native protocols it serves in `protocols`. Messages ma
 
 - **Error detection.** The drivers look for rate-limit, server and connection errors reported by the CLI. The Claude driver also recognizes certain synthetic message IDs and known quota banners in short successful responses.
 - **Cooldown.** Automatic mode selects a protocol-compatible alternative from the ordered pool when a failure is recognized. An hourly-quota signal sets cooldown to the later of two minutes from detection and 15 seconds past the next hour. Gateway selection can probe a higher-priority endpoint after cooldown.
+- A manual pin applies to the protocols supported by that gateway. Status shows the selected endpoint and mode for each runtime.
 - **Retry.** A runtime can retry a turn once after a gateway switch. Claude can resume if it finds the saved transcript and includes a continuation instruction after a mid-turn interruption. Codex starts a fresh turn on failover.
 
 ---

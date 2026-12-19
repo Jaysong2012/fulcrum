@@ -522,6 +522,9 @@ class TestGoalWorkflow(unittest.TestCase):
         self.assertEqual(self.until(gid, 'waiting')['decisions'][0]['kind'], 'authorization')
         action = '{"action":"complete","result":"example","evidence":"example"}'
         self.assertEqual(extract_action_object('[Analysis] ready\n' + action)['action'], 'complete')
+        for prefix in ("[See report](report.md) · - [ ] · [Task 1]", "日志 {status: 500} 数据 [1, 2]",
+                       '{"example":{"note":"curly } and quote"}}'):
+            self.assertEqual(extract_action_object(prefix + "\n" + action)["action"], "complete")
         for invalid in (action + '\n' + action, 'Draft [{"sample":' + action + '}]',
                         'Incomplete {"draft":' + action, '[' + action + ']'):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):

@@ -48,7 +48,7 @@ class TestStoreAndDecisionCenter(unittest.TestCase):
             resolved = dc.resolve_l2("prod-release-v2", resolution="Approved 10% canary", actor="owner")
             self.assertEqual(resolved.status, "resolved")
             self.assertEqual(len(dc.list_decisions(status="pending")), 0)
-            self.assertIn("0 pending decisions", dc.format_todo_markdown())
+            self.assertIn("没有需要你答复", dc.format_todo_markdown())
             self.assertEqual(len(dc.list_audits()), 2)
 
             store.close()

@@ -13,7 +13,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 RUNTIME_CHOICE=""
 WORKER_COUNT=""
 WORKSPACE_DIR=""
-CONFIG_PATH="${FULCRUM_CONFIG:-${HOME}/.fulcrum/config.json}"
+CONFIG_PATH="${FULCRUM_CONFIG:-}"
 NODE_NAME=""
 SKIP_INSTALL=0
 NON_INTERACTIVE=0
@@ -44,6 +44,7 @@ Options:
 EOF
 }
 
+bootstrap_args=("$@")
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --runtime) RUNTIME_CHOICE="${2:-}"; shift 2 ;;
@@ -109,6 +110,15 @@ if [[ -z "$PYTHON_BIN" ]]; then
   err "Python 3.9+ is required. Please install Python 3.9+ first (e.g. brew install python3 / apt install python3)."
   exit 1
 fi
+if [[ "$EUID" -eq 0 && "$(uname -s)" == "Linux" && "$0" != fulcrum-bootstrap ]]; then
+  exec env PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}" "$PYTHON_BIN" -m fulcrum.service_account \
+    "$CONFIG_PATH" "${BASH_SOURCE[0]}" "${bootstrap_args[@]}"
+fi
+bootstrap_home="${HOME:-}"
+if [[ -z "$bootstrap_home" ]]; then
+  bootstrap_home="$("$PYTHON_BIN" -c 'import os, pwd; print(pwd.getpwuid(os.getuid()).pw_dir)')"
+fi
+CONFIG_PATH="${CONFIG_PATH:-${bootstrap_home}/.fulcrum/config.json}"
 ok "Python: $("$PYTHON_BIN" --version) (${PYTHON_BIN})"
 
 if command -v git >/dev/null 2>&1; then
@@ -140,8 +150,12 @@ if [[ -z "$RUNTIME_CHOICE" ]]; then
 fi
 
 ACTIVE_PROVIDER="claude-code"
+GW_PROVIDER="claude-code"
 if [[ "$RUNTIME_CHOICE" == "codex" ]]; then
   ACTIVE_PROVIDER="codex"
+  GW_PROVIDER="codex"
+elif [[ "$RUNTIME_CHOICE" == "both" ]]; then
+  GW_PROVIDER="both"
 fi
 
 ensure_node_npm() {
@@ -172,6 +186,7 @@ ensure_node_npm() {
   return 1
 }
 
+CLI_INSTALL_FAILED=0
 install_npm_cli() {
   local bin_name="$1"
   local pkg_name="$2"
@@ -179,31 +194,42 @@ install_npm_cli() {
     ok "${bin_name} already installed: $(command -v "$bin_name")"
     return 0
   fi
+  if [[ -f "${bootstrap_home}/.local/bin/${bin_name}" && -x "${bootstrap_home}/.local/bin/${bin_name}" ]]; then
+    ok "${bin_name} already installed: ${bootstrap_home}/.local/bin/${bin_name}"
+    return 0
+  fi
   if [[ "$SKIP_INSTALL" -eq 1 ]]; then
     warn "Skipping npm install of ${pkg_name} (--skip-install)."
     return 0
   fi
   ensure_node_npm || return 1
-  info "Installing ${pkg_name} globally via npm..."
-  npm install -g "$pkg_name"
+  info "Installing ${pkg_name} into ${bootstrap_home}/.local via npm (no sudo required)..."
+  mkdir -p "${bootstrap_home}/.local"
+  if ! npm install -g --prefix "${bootstrap_home}/.local" --no-audit --no-fund "$pkg_name"; then
+    err "npm install failed for ${pkg_name}. Check your network/proxy or install it manually: npm install -g ${pkg_name}"
+    return 1
+  fi
   hash -r 2>/dev/null || true
-  if command -v "$bin_name" >/dev/null 2>&1; then
+  if [[ -x "${bootstrap_home}/.local/bin/${bin_name}" ]]; then
+    ok "${bin_name} installed successfully at ${bootstrap_home}/.local/bin/${bin_name}"
+  elif command -v "$bin_name" >/dev/null 2>&1; then
     ok "${bin_name} installed successfully at $(command -v "$bin_name")"
   else
-    warn "${pkg_name} installed, but '${bin_name}' is not in PATH yet. Check 'npm prefix -g'/bin."
+    warn "${pkg_name} installed, but '${bin_name}' was not found in ${bootstrap_home}/.local/bin. Check 'npm prefix -g'/bin."
+    return 1
   fi
 }
 
 case "$RUNTIME_CHOICE" in
   claude)
-    install_npm_cli "claude" "@anthropic-ai/claude-code" || true
+    install_npm_cli "claude" "@anthropic-ai/claude-code" || CLI_INSTALL_FAILED=1
     ;;
   codex)
-    install_npm_cli "codex" "@openai/codex" || true
+    install_npm_cli "codex" "@openai/codex" || CLI_INSTALL_FAILED=1
     ;;
   both)
-    install_npm_cli "claude" "@anthropic-ai/claude-code" || true
-    install_npm_cli "codex" "@openai/codex" || true
+    install_npm_cli "claude" "@anthropic-ai/claude-code" || CLI_INSTALL_FAILED=1
+    install_npm_cli "codex" "@openai/codex" || CLI_INSTALL_FAILED=1
     ;;
   skip)
     info "Skipped CLI installation."
@@ -236,9 +262,9 @@ else
 fi
 
 if [[ -z "$WORKSPACE_DIR" ]]; then
-  WORKSPACE_DIR="$(prompt_default "Workspace root directory (your git repos)" "${HOME}/workspace")"
+  WORKSPACE_DIR="$(prompt_default "Workspace root directory (your git repos)" "${bootstrap_home}/workspace")"
 fi
-WORKSPACE_DIR="${WORKSPACE_DIR/#\~/$HOME}"
+WORKSPACE_DIR="${WORKSPACE_DIR/#\~/$bootstrap_home}"
 if [[ ! -d "$WORKSPACE_DIR" ]]; then
   mkdir -p "$WORKSPACE_DIR"
   ok "Created workspace directory: ${WORKSPACE_DIR}"
@@ -308,13 +334,14 @@ fi
 # ── Step 5: Write Secure Local Config (0600) & Run Preflight Doctor ──────────
 title "Step 5/5 — Writing Local Config & Running Readiness Check"
 
-CONFIG_PATH="${CONFIG_PATH/#\~/$HOME}"
+CONFIG_PATH="${CONFIG_PATH/#\~/$bootstrap_home}"
 
 PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}" \
 FULCRUM_BS_CFG="$CONFIG_PATH" \
 FULCRUM_BS_NODE="$NODE_NAME" \
 FULCRUM_BS_WS="$WORKSPACE_DIR" \
 FULCRUM_BS_PROVIDER="$ACTIVE_PROVIDER" \
+FULCRUM_BS_GW_PROVIDER="$GW_PROVIDER" \
 FULCRUM_BS_WORKERS="$WORKER_COUNT" \
 FULCRUM_BS_GWS="$GW_JSON_LINES" \
 "$PYTHON_BIN" - <<'PYEOF'
@@ -352,7 +379,7 @@ if raw_lines:
                 id=gid,
                 label=d["label"],
                 model=d["model"],
-                provider=cfg.runtime["provider"],
+                provider=os.environ.get("FULCRUM_BS_GW_PROVIDER") or cfg.runtime["provider"],
                 base_url=d["base_url"],
                 api_key=d["api_key"],
                 proxy=d.get("proxy", ""),
@@ -369,7 +396,12 @@ echo ""
 PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}" "$PYTHON_BIN" -m fulcrum --config "$CONFIG_PATH" doctor || true
 
 echo ""
-ok "Bootstrap complete!"
+if [[ "$CLI_INSTALL_FAILED" -eq 1 ]]; then
+  warn "Configuration saved. CLI installation is incomplete. Retry installation from Web settings."
+  if [[ "$NON_INTERACTIVE" -eq 1 && "$AUTO_START" -eq 0 ]]; then exit 1; fi
+else
+  ok "Bootstrap complete!"
+fi
 printf "  Launch command: ${BOLD}python3 -m fulcrum --config \"%s\" serve${NC}\n" "$CONFIG_PATH"
 printf "  Web Cockpit   : ${BOLD}http://127.0.0.1:7788${NC}\n"
 

@@ -276,11 +276,15 @@ class TestGatewayFailover(unittest.TestCase):
             mgr = GatewayManager(cfg)
             mgr.set_mode("pin:gw-2")
             mgr.select_active(allow_probe=False, provider="codex")
-            # Simulate active_slot moving to gw-1 while mode still points at pin:gw-2
+            # A single-protocol pin leaves the other runtime in automatic mode.
             mgr.select_active(allow_probe=False, provider="claude-code")
             self.assertEqual(mgr.status_dict()["mode"], "pin:gw-2")
             self.assertEqual(mgr.status_dict()["active_slot"], "gw-1")
 
+            mgr.select_active(allow_probe=False, provider="codex")
+            self.assertEqual(mgr.status_dict()["routes"], {
+                "codex": {"slot": "gw-2", "mode": "pinned"}, "claude-code": {"slot": "gw-1", "mode": "auto"}})
+            self.assertEqual(mgr.status_dict()["active_slot"], "gw-1")
             mgr.delete_gateway("gw-2")
             st = mgr.status_dict()
             self.assertEqual(st["mode"], "auto")

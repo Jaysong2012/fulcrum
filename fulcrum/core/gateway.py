@@ -15,6 +15,7 @@ from dataclasses import replace
 from typing import Any, Dict, List, Optional, Tuple
 
 from fulcrum.config import (
+    DEFAULT_PERMISSION_MODE,
     FulcrumConfig,
     GatewayProfile,
     expand_env_vars,
@@ -314,7 +315,7 @@ class GatewayManager:
             if pinned_id and pinned_id in {g.id for g in pool}:
                 chosen = self.config.gateways[pinned_id]
                 if active.get(key) != chosen.id:
-                    active[key] = self._state["active_slot"] = chosen.id
+                    active[key] = chosen.id
                     self._save_state_locked()
                 return chosen.id, chosen, None
 
@@ -332,7 +333,7 @@ class GatewayManager:
                 for g in pool:
                     if now >= float(cooldowns.get(g.id) or 0.0):
                         if active.get(key) != g.id:
-                            active[key] = self._state["active_slot"] = g.id
+                            active[key] = g.id
                             self._save_state_locked()
                         return g.id, g, None
                 # All gateways cooling down -> pick the one whose cooldown expires earliest
@@ -346,7 +347,7 @@ class GatewayManager:
                 cooldowns = self._state.setdefault("cooldowns", {})
                 if ok:
                     cooldowns[cand.id] = 0.0
-                    active[key] = self._state["active_slot"] = cand.id
+                    active[key] = cand.id
                     self._state["last_switch_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
                     self._state["last_switch_reason"] = f"{cand.id} recovered ({detail}, {ms}ms); failed back"
                     self._save_state_locked()
@@ -398,7 +399,8 @@ class GatewayManager:
             delta = max(1, int(cd_until - now))
             if provider:
                 self._state.setdefault("active_by_provider", {})[provider] = next_gw.id
-            self._state["active_slot"] = next_gw.id
+            else:
+                self._state["active_slot"] = next_gw.id
             self._state["last_switch_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
             self._state["last_switch_reason"] = f"{failed_id} tripped ({reason[:90]}, cooldown {delta}s) -> {next_gw.id}"
             self._state["switch_count"] = int(self._state.get("switch_count") or 0) + 1
@@ -434,6 +436,7 @@ class GatewayManager:
                 self._state["active_slot"] = prof.id
                 self._state.setdefault("cooldowns", {})[prof.id] = 0.0
                 self._state["last_switch_reason"] = f"Manually pinned to {prof.id} ({prof.label})"
+            self._state["active_by_provider"] = {}
             self._state["last_switch_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
             self._save_state_locked()
             self._emit_status()
@@ -571,6 +574,7 @@ class GatewayManager:
                     new_pool.append(g)
             self.config.gateway_pool = new_pool
             if self._state.get("mode") == "auto":
+                self._state["active_by_provider"] = {}
                 ready = self.configured_pool()
                 if ready:
                     self._state["active_slot"] = ready[0].id
@@ -583,7 +587,7 @@ class GatewayManager:
 
     def materialize_runtime(
         self, run_dir: str, slot: Optional[str] = None, preferred_slot: str = "",
-        *, provider: str = "claude-code", permission_mode: str = "safe",
+        *, provider: str = "claude-code", permission_mode: str = DEFAULT_PERMISSION_MODE, readable_reports: str = "",
     ) -> Tuple[str, str, str, Dict[str, str]]:
         prof: Optional[GatewayProfile] = None
         if slot:
@@ -620,12 +624,12 @@ class GatewayManager:
                 "autoCompactWindow": 500000,
             }
             if permission_mode == "safe":
-                commands = ("git status", "git status --short", "git diff --stat", "pytest", "pytest -q",
+                commands = ("python3 --version", "python3 -m fulcrum --help", "git --version", "git status", "git status --short", "git diff --stat", "pytest", "pytest -q",
                             "python3 -m pytest", "python3 -m pytest -q", "python3 -m unittest discover -s tests",
                             "python3 -m unittest discover -s tests -v", "npm test")
                 settings_payload["permissions"] = {"allow": [f"Bash({cmd})" for cmd in commands]}
             if bool(self.config.runtime.get("l3_guardrails", True)):
-                hook_path = write_claude_pretool_hook(cdir, collect_protected_paths(self.config))
+                hook_path = write_claude_pretool_hook(cdir, collect_protected_paths(self.config), readable_reports=readable_reports)
                 hook_cmd = f"{shlex.quote(sys.executable)} {shlex.quote(hook_path)}"
                 settings_payload["hooks"] = {
                     "PreToolUse": [{"hooks": [{"type": "command", "command": hook_cmd}]}]
@@ -656,7 +660,19 @@ class GatewayManager:
             st = dict(self._state)
             cooldowns = dict(st.get("cooldowns") or {})
             pool = list(self.config.gateway_pool)
-        now = time.time()
+            pin = self._pinned_id(st.get("mode", "auto"))
+            now = time.time()
+            routes = {}
+            for engine in ("claude-code", "codex"):
+                compatible = self.configured_pool(engine)
+                if not compatible:
+                    continue
+                pinned = next((g for g in compatible if g.id == pin), None)
+                active = (st.get("active_by_provider") or {}).get(engine)
+                healthy = [g for g in compatible if cooldowns.get(g.id, 0) <= now]
+                current = next((g for g in healthy if g.id == active), None)
+                selected = pinned or current or next(iter(healthy), None) or min(compatible, key=lambda g: cooldowns[g.id])
+                routes[engine] = {"slot": selected.id, "mode": "pinned" if pinned else "auto"}
         slots: Dict[str, Dict[str, Any]] = {}
         pool_list: List[Dict[str, Any]] = []
         for idx, prof in enumerate(pool):
@@ -675,7 +691,7 @@ class GatewayManager:
                 "api_key_masked": mask_secret(prof.api_key),
                 "has_api_key": bool(prof.api_key),
                 "configured": prof.configured,
-                "active": st.get("active_slot") == prof.id,
+                "active": any(r["slot"] == prof.id for r in routes.values()),
                 "cooldown_remaining_sec": max(0, int(cd_until - now)),
             }
             if do_live_probe and prof.configured:
@@ -686,7 +702,8 @@ class GatewayManager:
 
         return {
             "mode": st.get("mode", "auto"),
-            "active_slot": st.get("active_slot", pool[0].id if pool else "primary"),
+            "active_slot": routes.get(self.config.runtime.get("provider", "claude-code"), {}).get("slot", ""),
+            "routes": routes,
             "switch_count": int(st.get("switch_count") or 0),
             "last_switch_at": st.get("last_switch_at", ""),
             "last_switch_reason": st.get("last_switch_reason", ""),
@@ -702,6 +719,7 @@ class GatewayManager:
             f"- **Mode**: `{st['mode']}` | **Active**: **`{st['active_slot']}`** | **Switches**: `{st['switch_count']}`",
             f"- **Config File**: `{st['config_path']}` (mode 0600)",
         ]
+        lines.extend(f"- {engine}: {route['slot']} ({route['mode']})" for engine, route in st["routes"].items())
         if st["last_switch_reason"]:
             lines.append(f"- **Last Event**: `{st['last_switch_at']}` — {st['last_switch_reason']}")
         for info in st["pool"]:

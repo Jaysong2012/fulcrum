@@ -6,16 +6,17 @@ import copy
 import ipaddress
 import json
 import os
+import pwd
 import re
 import secrets
 import shutil
+import sys
 import tempfile
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit
 
-DEFAULT_DATA_DIR = os.path.expanduser("~/.fulcrum")
-DEFAULT_CONFIG_PATH = os.path.join(DEFAULT_DATA_DIR, "config.json")
+DEFAULT_PERMISSION_MODE = "full_auto"
 _ENV_REF_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
@@ -128,7 +129,7 @@ def default_config_dict() -> Dict[str, Any]:
         "worktrees_root": "~/.fulcrum/worktrees",
         "runtime": {
             "provider": "claude-code",
-            "permission_mode": "safe",
+            "permission_mode": DEFAULT_PERMISSION_MODE,
             "l3_guardrails": True,
             "claude_bin": detect_claude_binary() or "claude",
             "codex_bin": detect_codex_binary() or "codex",
@@ -361,7 +362,7 @@ def resolve_config_path(explicit_path: Optional[str] = None) -> str:
     local_p = os.path.abspath("./config.json")
     if os.path.exists(local_p):
         return local_p
-    return DEFAULT_CONFIG_PATH
+    return os.path.expanduser("~/.fulcrum/config.json")
 
 
 def init_config_file(path: Optional[str] = None, force: bool = False, with_token: bool = True) -> str:
@@ -369,6 +370,11 @@ def init_config_file(path: Optional[str] = None, force: bool = False, with_token
     if os.path.exists(target) and not force:
         return target
     cfg = default_config_dict()
+    if not with_token and sys.platform.startswith("linux"):
+        try:
+            with_token = 0 < os.geteuid() == pwd.getpwnam("fulcrum").pw_uid
+        except KeyError:
+            pass
     if with_token:
         cfg["adapters"]["web"]["auth_token"] = secrets.token_urlsafe(24)
     write_json_secure(target, cfg)
@@ -588,7 +594,7 @@ def persist_config(config: FulcrumConfig) -> None:
     payload["worktrees_root"] = config.worktrees_root
     payload.setdefault("runtime", {})
     payload["runtime"]["provider"] = str(config.runtime.get("provider") or "claude-code")
-    payload["runtime"]["permission_mode"] = str(config.runtime.get("permission_mode") or "safe")
+    payload["runtime"]["permission_mode"] = str(config.runtime.get("permission_mode") or DEFAULT_PERMISSION_MODE)
     payload["runtime"]["l3_guardrails"] = bool(config.runtime.get("l3_guardrails", True))
     payload["runtime"]["claude_bin"] = config.runtime.get("claude_bin", "claude")
     payload["runtime"]["codex_bin"] = config.runtime.get("codex_bin", "codex")
@@ -647,6 +653,15 @@ def run_preflight_checks(config: FulcrumConfig, seat: Optional[AgentSeatConfig] 
             "fix_hint": f"Install {engine} or set the path to its executable.",
         })
 
+    if os.geteuid() == 0 and any(
+        (s.runtime_provider or provider) == "claude-code" and
+        (s.permission_mode or config.runtime.get("permission_mode") or DEFAULT_PERMISSION_MODE) == "full_auto"
+        for s in checked_seats
+    ):
+        checks.append({"id": "claude_root", "title": "Claude Code 全自动模式和 root 用户",
+                       "ok": False, "required": False,
+                       "detail": "当前服务以 root 运行。Claude Code 可能拒绝启动全自动模式。",
+                       "fix_hint": "用普通系统用户启动服务，或在高级设置中将 Claude 席位设为 safe。"})
     for workspace in sorted({config.workspace_for(seat) for seat in checked_seats}):
         seats = ", ".join(seat.id for seat in checked_seats if config.workspace_for(seat) == workspace)
         checks.append({
@@ -705,7 +720,7 @@ def run_preflight_checks(config: FulcrumConfig, seat: Optional[AgentSeatConfig] 
             "node_name": config.node_name,
             "workspace_root": config.workspace_root,
             "runtime_provider": provider,
-            "permission_mode": str(config.runtime.get("permission_mode") or "safe"),
+            "permission_mode": str(config.runtime.get("permission_mode") or DEFAULT_PERMISSION_MODE),
             "l3_guardrails": bool(config.runtime.get("l3_guardrails", True)),
             "claude_bin": resolved_claude or configured_claude,
             "codex_bin": resolved_codex or configured_codex,

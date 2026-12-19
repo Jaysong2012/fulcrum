@@ -6,19 +6,27 @@ from pathlib import Path
 import shutil
 import tempfile
 import threading
+import time
+import urllib.request
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
 from fulcrum.config import load_config, write_json_secure
-from fulcrum.core.gateway import GatewayManager
-from fulcrum.core.runtime import ClaudeCodeRuntime
-from fulcrum.core.types import SessionRecord
+from fulcrum.adapters.web import WebCockpitAdapter
+from fulcrum.core.orchestrator import FulcrumKernel
 
 
 @unittest.skipUnless(shutil.which("claude"), "requires the native Claude Code CLI")
 class TestClaudePermissions(unittest.TestCase):
-    def test_safe_test_command_and_hook_recovery_in_one_turn(self):
+    @unittest.skipIf(os.geteuid() == 0, "native Claude restricts full_auto for root")
+    def test_fresh_install_runs_tools_without_permission_cards(self):
+        self.exercise_web_chat(safe=False)
+
+    def test_safe_approves_or_denies_one_native_tool_call(self):
+        self.exercise_web_chat(safe=True)
+
+    def exercise_web_chat(self, *, safe):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             workspace = root / "workspace"
@@ -30,6 +38,14 @@ class TestClaudePermissions(unittest.TestCase):
             )
             cfg_path = root / "config.json"
             requests = []
+            (root / "approved.txt").write_text("approved-file-evidence")
+            (root / "declined.txt").write_text("declined-file-evidence")
+            steps = [
+                ("Bash", {"command": "python3 -m unittest discover -s tests"}),
+                ("Read", {"file_path": str(cfg_path)}),
+                ("Read", {"file_path": str(root / "approved.txt")}),
+                ("Read", {"file_path": str(root / "declined.txt")}),
+            ]
 
             class Messages(BaseHTTPRequestHandler):
                 def log_message(self, *args):
@@ -46,9 +62,8 @@ class TestClaudePermissions(unittest.TestCase):
                                for b in msg["content"] if b.get("type") == "tool_result"]
                     requests.extend(results[-1:])
                     step = len(results)
-                    if step < 2:
-                        tool, args = (("Bash", {"command": "python3 -m unittest discover -s tests"})
-                                      if step == 0 else ("Read", {"file_path": str(cfg_path)}))
+                    if step < len(steps):
+                        tool, args = steps[step]
                         block = dict(type="tool_use", id=f"toolu_{step}", name=tool, input={})
                         delta = dict(type="input_json_delta", partial_json=json.dumps(args))
                     else:
@@ -61,7 +76,7 @@ class TestClaudePermissions(unittest.TestCase):
                         ("content_block_start", dict(index=0, content_block=block)),
                         ("content_block_delta", dict(index=0, delta=delta)),
                         ("content_block_stop", dict(index=0)),
-                        ("message_delta", dict(delta=dict(stop_reason="tool_use" if step < 2 else "end_turn",
+                        ("message_delta", dict(delta=dict(stop_reason="tool_use" if step < len(steps) else "end_turn",
                                                            stop_sequence=None), usage=dict(output_tokens=10))),
                         ("message_stop", {}),
                     ]
@@ -77,30 +92,59 @@ class TestClaudePermissions(unittest.TestCase):
             threading.Thread(target=server.serve_forever, daemon=True).start()
             self.addCleanup(server.server_close)
             self.addCleanup(server.shutdown)
+            runtime = dict(claude_bin=shutil.which("claude"), idle_warm_sec=0)
+            if safe:
+                runtime["permission_mode"] = "safe"
             write_json_secure(str(cfg_path), dict(data_dir=str(root / "data"), workspace_root=str(workspace),
-                runtime=dict(claude_bin=shutil.which("claude"), idle_warm_sec=0),
-                gateways={"pool":[dict(id="local", base_url=f"http://127.0.0.1:{server.server_port}",
-                                       api_key="fixture-local-only", model="claude-sonnet-4-5")]}))
-            cfg = load_config(str(cfg_path))
-            runtime = ClaudeCodeRuntime(cfg, GatewayManager(cfg))
-            session = SessionRecord(task_id="local-test", seat_id=cfg.chief.id, seat_name="Assistant",
-                                    session_id="1f83636c-4883-4d1f-96af-6b0d08eb3446", title="permission test",
-                                    conversational=False)
-            finished = threading.Event()
-            outcome = []
-            def complete(_session, answer, error):
-                outcome.append((answer, error))
-                finished.set()
+                runtime=runtime,
+                adapters={"web": {"port": 0}}))
             env = {"PATH": os.environ["PATH"], "CLAUDE_CONFIG_DIR": str(root / "cli"),
                    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_AUTOUPDATER": "1"}
             with patch.dict(os.environ, env, clear=True):
+                cfg = load_config(str(cfg_path))
+                kernel = FulcrumKernel(cfg)
+                web = WebCockpitAdapter(kernel, cfg.web_adapter)
+                kernel.register_adapter(web)
+                kernel.start()
+
+                def api(path, body=None):
+                    req = urllib.request.Request(f"http://127.0.0.1:{web.bound_port}/api/" + path,
+                        data=json.dumps(body).encode() if body is not None else None,
+                        headers={"Content-Type": "application/json"})
+                    with urllib.request.urlopen(req, timeout=5) as reply:
+                        return json.load(reply)
+
+                def wait_for(path, select):
+                    deadline = time.monotonic() + 35
+                    while time.monotonic() < deadline:
+                        found = select(api(path))
+                        if found:
+                            return found
+                        time.sleep(.05)
+                    self.fail("Timed out waiting for " + path)
+
                 try:
-                    runtime.submit(seat=cfg.chief, session=session, prompt="Run the local fixture tests.",
-                                   system_prompt="Use the local fixture workspace.", work_dir=str(workspace),
-                                   on_event=lambda _event: None, on_complete=complete)
-                    self.assertTrue(finished.wait(35), "local Claude CLI did not finish")
+                    self.assertFalse(api("preflight")["ready"])
+                    api("setup", {"base_url": f"http://127.0.0.1:{server.server_port}", "api_key":"fixture-local-only",
+                                  "model":"claude-sonnet-4-5", "protocols":["messages"]})
+                    self.assertEqual(api("preflight")["settings"]["permission_mode"], "safe" if safe else "full_auto")
+                    self.assertTrue(api("chat", {"text":"Check the local files and report the result."})["ok"])
+                    if safe:
+                        for name, status in [("approved.txt", "resolved"), ("declined.txt", "rejected")]:
+                            item = wait_for("decisions?status=pending", lambda r: next(iter(r["decisions"]), None))
+                            self.assertIn(name, item["question"])
+                            self.assertIn(str(workspace), item["question"])
+                            self.assertEqual(item["links"][0]["kind"], "tool_permission")
+                            api("decisions/" + item["decision_id"] + "/resolve", {"status":status, "resolution":"Reviewed"})
+                    wait_for("messages", lambda r: any(m["text"] == "Recovered and verified" for m in r["messages"]))
+                    if not safe:
+                        self.assertEqual(api("decisions")["decisions"], [])
                 finally:
-                    runtime.shutdown()
-            self.assertEqual(outcome, [("Recovered and verified", False)])
+                    kernel.stop()
             self.assertTrue((workspace / "ran-test").exists())
             self.assertTrue(any(r.get("is_error") and "L3 guardrail blocked" in str(r.get("content")) for r in requests))
+            self.assertTrue(any(not r.get("is_error") and "approved-file-evidence" in str(r["content"]) for r in requests))
+            if safe:
+                self.assertTrue(any(r.get("is_error") and r["tool_use_id"] == "toolu_3" for r in requests))
+            else:
+                self.assertTrue(any(not r.get("is_error") and "declined-file-evidence" in str(r["content"]) for r in requests))

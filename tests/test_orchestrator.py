@@ -96,6 +96,7 @@ class TestOrchestrator(unittest.TestCase):
             )
             self.assertEqual(res["mode"], "command")
             self.assertEqual(len(rt.calls), 0)
+            kernel._deliveries["memory"].queue.join()
             self.assertEqual(len(adapter.sent), 1)
             self.assertIn("Fulcrum Multi-Agent OS", adapter.sent[-1].text)
 
@@ -123,6 +124,63 @@ class TestOrchestrator(unittest.TestCase):
             self.assertTrue(any(c["seat_id"] == "chief" and "Worker Completed Callback" in c["prompt"] for c in rt.calls))
 
             kernel.stop()
+
+    def test_slow_channel_delivery_does_not_block_seat_scheduling(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "config.json")
+            write_json_secure(path, {"data_dir":tmp, "workspace_root":tmp})
+            kernel = FulcrumKernel(load_config(path), runtime=FakeRuntime())
+            adapter = MemoryAdapter(kernel, {})
+            entered, release, timed_out = threading.Event(), threading.Event(), threading.Event()
+            def stalled_send(msg):
+                entered.set()
+                if not release.wait(3):
+                    timed_out.set()
+            adapter.send_message = stalled_send
+            kernel.register_adapter(adapter)
+            try:
+                kernel.handle_inbound(InboundMessage(source="memory", channel_id="dm", text="/status"))
+                self.assertTrue(entered.wait(1))
+                self.assertFalse(timed_out.is_set())
+                result = kernel.handle_inbound(InboundMessage(source="web", channel_id="web:A", target_seat="A", text="hello"))
+                self.assertTrue(result["ok"])
+                self.assertTrue(kernel.seat_available("A"))
+            finally:
+                release.set()
+                kernel.stop()
+
+    def test_native_permission_cards_follow_the_origin_and_expire_with_the_request(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "config.json")
+            write_json_secure(path, {"data_dir": tmp, "workspace_root": tmp})
+            kernel = FulcrumKernel(load_config(path), runtime=FakeRuntime())
+            memory = MemoryAdapter(kernel, {})
+            kernel.register_adapter(memory)
+            goal = kernel.goals.create("review", source="memory", channel_id="original")
+            session = kernel.reserve_goal_turn(kernel.config.workers[0], "work", goal["id"], "review", lambda *_: None)
+            reply = mock.Mock(return_value=True)
+            kernel.tool_permissions.request("tool_one", session, tmp, "Read", {"file_path": "notes"}, reply)
+            kernel._deliveries["memory"].queue.join()
+            card = memory.sent[-1]
+            self.assertEqual((card.channel_id, card.seat_id, card.metadata["decision_id"]), ("original", "chief", "tool_one"))
+            with self.assertRaises(ValueError):
+                kernel.decisions.resolve_l2("tool_one", resolution="offline")
+            kernel.tool_permissions.expire("tool_one")
+            self.assertEqual(kernel.store.get_decision("tool_one").status, "rejected")
+            with self.assertRaises(ValueError):
+                kernel.resolve_decision("tool_one", resolution="late")
+            reply.assert_not_called()
+            self.assertEqual(kernel.store.pending_continuations(), [])
+            kernel.decisions.ask_l2(decision_id="stale", title="Read", question="stale process", recommend="Allow",
+                                    links=[{"kind": "tool_permission", "task_id": "previous"}])
+            kernel.stop()
+            restarted = FulcrumKernel(load_config(path), runtime=FakeRuntime())
+            restarted.start()
+            try:
+                self.assertEqual(restarted.store.get_decision("stale").status, "rejected")
+                self.assertEqual(restarted.store.pending_continuations(), [])
+            finally:
+                restarted.stop()
 
     def test_standalone_decision_returns_to_origin_once_after_busy_restart(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -384,6 +442,7 @@ class TestOrchestrator(unittest.TestCase):
                 req_id = waiting_goal["decisions"][0]["id"]
 
                 # IM channel received: (a) delegation ack, (b) ONE deduplicated authorization card (no worker spam!)
+                kernel._deliveries[im.name].queue.join()
                 decision_cards = [m for m in im.sent if m.kind == "decision"]
                 self.assertEqual(len(decision_cards), 1)
                 self.assertIn(req_id, decision_cards[0].text)
@@ -414,6 +473,7 @@ class TestOrchestrator(unittest.TestCase):
                         break
                     time.sleep(0.03)
                 self.assertIsNotNone(done_goal)
+                kernel._deliveries[im.name].queue.join()
                 self.assertTrue(any("Shipped after: Approved from phone" in m.text for m in im.sent))
             finally:
                 kernel.stop()
@@ -450,11 +510,13 @@ class TestOrchestrator(unittest.TestCase):
                            '{"action":[]}', '{"action":{}}', '{"example":' + action + '}'):
                 with self.subTest(output=output):
                     chat("请举例说明动作格式", output)
+                    kernel._deliveries["memory"].queue.join()
                     self.assertEqual(adapter.sent[-1].text, output)
                     self.assertEqual(kernel.store.list_goals(), [])
                     self.assertEqual(kernel.config.chief.name, original_name)
             for output in (action, fenced):
                 chat("帮我重构日志模块", output)
+                kernel._deliveries["memory"].queue.join()
                 self.assertNotIn(action, adapter.sent[-1].text)
             self.assertEqual([g["brief"] for g in kernel.store.list_goals()], ["帮我重构日志模块"] * 2)
 
@@ -484,11 +546,13 @@ class TestOrchestrator(unittest.TestCase):
             with mock.patch.object(kernel.goals, "create", side_effect=RuntimeError("storage unavailable")):
                 turn["on_complete"](turn["session"], '{"action":"delegate"}', False)
             self.assertEqual(kernel.store.get_session(turn["session"].task_id).status, "failed")
+            kernel._deliveries["memory"].queue.join()
             self.assertEqual(adapter.sent[-1].kind, "error")
             following = turns.get(timeout=2)
             self.assertIn("还有进展吗？", following["prompt"])
             following["session"].status = "done"
             following["on_complete"](following["session"], "可以继续。", False)
+            kernel._deliveries["memory"].queue.join()
             self.assertEqual(adapter.sent[-1].text, "可以继续。")
 
     def test_deleting_gateway_clears_affected_seats_in_same_save(self):

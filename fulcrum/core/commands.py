@@ -10,29 +10,29 @@ from fulcrum.core.types import InboundMessage, OutboundMessage
 
 def format_goals_markdown(kernel: Any, limit: int = 10) -> str:
     goals = kernel.store.list_goals(limit=limit)
-    lines = ["🎯 **Delegated Goals**"]
+    lines = ["**委托进度**"]
     if not goals:
-        lines.append("\nNo goals delegated yet. Use `/goal <objective> | <scope>` or tell your assistant in chat.")
+        lines.append("\n还没有委托。直接告诉助理你想完成什么即可。")
         return "\n".join(lines)
     for g in goals:
         tasks = g.get("tasks") or []
         done_n = sum(1 for t in tasks if t.get("status") == "done")
         pending_req = next((d for d in g.get("decisions", []) if d.get("status") == "pending"), None)
-        extra = f" · tasks `{done_n}/{len(tasks)}`" if tasks else ""
+        extra = f" · 已完成工单 `{done_n}/{len(tasks)}`" if tasks else ""
         if pending_req:
-            extra += f" · awaiting `{pending_req['id']}`"
+            extra += f" · 待答复 `{pending_req['id']}`"
         lines.append(f"- **`{g['id']}`** [`{g['status']}`]{extra}: {g['brief'][:100]}")
     return "\n".join(lines)
 
 
 def format_fleet_markdown(kernel: Any) -> str:
     snap = kernel.fleet_snapshot()
-    lines = [f"👷 **Fulcrum Fleet Status** (`{snap['node_name']}`)"]
+    lines = [f"**席位状态** (`{snap['node_name']}`)"]
     for s in snap["seats"]:
         st = s["state"]
-        badge = "⏳ Running" if st == "running" else ("🔥 Warm Standby" if st == "warm_standby" else "🟢 Idle")
+        badge = "执行中" if st == "running" else ("会话待命" if st == "warm_standby" else "空闲")
         lt = s.get("latest_task")
-        extra = f" — `{lt['task_id']}` ({lt['turn_count']} turns): {lt['last_step']}" if lt else ""
+        extra = f" — `{lt['task_id']}`（{lt['turn_count']} 轮）· {lt['last_step']}" if lt else ""
         lines.append(f"- **{s['name']}** (`{s['id']}`): {badge}{extra}")
     return "\n".join(lines)
 
@@ -41,15 +41,15 @@ def format_status_markdown(kernel: Any) -> str:
     snap = kernel.fleet_snapshot()
     gw = snap["gateway"]
     lines = [
-        f"⚡ **Fulcrum Multi-Agent OS** — Node `{snap['node_name']}`",
-        f"- **Adapters**: `{', '.join(snap['adapters']) or 'none'}`",
-        f"- **Active Gateway**: `{gw['active_slot']}` (mode=`{gw['mode']}`, switches=`{gw['switch_count']}`)",
-        f"- **Delegated Goals**: `{snap['active_goals_count']}` active · `{snap['waiting_goals_count']}` waiting",
-        f"- **Pending Decisions (L2)**: `{snap['pending_decisions_count']}`",
+        f"⚡ **Fulcrum Multi-Agent OS** · 节点 `{snap['node_name']}`",
+        f"- **渠道**　 `{', '.join(snap['adapters']) or 'none'}`",
+        "- **网关**：" + " · ".join(f"{e} → {r['slot']} ({r['mode']})" for e, r in gw["routes"].items()),
+        f"- **委托**　进行中 {snap['active_goals_count']} · 待答复 {snap['waiting_goals_count']}",
+        f"- **待决事项**　 `{snap['pending_decisions_count']}`",
         "",
         format_fleet_markdown(kernel),
         "",
-        "Commands: `/goals` · `/goal <brief>` · `/todo` · `/approve <id>` · `/reject <id>` · `/status` · `/workers` · `/gateway` · `/stop` · `/new`",
+        "可用指令　`/goals` · `/goal <brief>` · `/todo` · `/approve <id>` · `/reject <id>` · `/status` · `/workers` · `/gateway` · `/stop` · `/new`",
     ]
     return "\n".join(lines)
 
@@ -80,29 +80,29 @@ def try_handle_slash_command(
                     channel_id=msg.channel_id,
                 )
             except Exception as exc:
-                reply = f"⚠️ Could not create goal: {exc}"
+                reply = f"⚠️ 创建委托失败 · {exc}"
             else:
                 reply = (
-                    f"🎯 **Goal Delegated** (`{goal['id']}`)\n"
-                    f"- **Objective**: {goal['brief']}\n"
-                    + (f"- **Scope**: {goal['boundary']}\n" if goal["boundary"] else "")
-                    + "The personal assistant will coordinate execution quietly and contact you only for decisions or authorization."
+                    f"**已接手委托** (`{goal['id']}`)\n"
+                    f"- **目标**　 {goal['brief']}\n"
+                    + (f"- **范围**　 {goal['boundary']}\n" if goal["boundary"] else "")
+                    + "完成后我会在这里回复你。"
                 )
     elif cmd in ("/todo", "/decisions"):
         reply = kernel.decisions.format_todo_markdown()
     elif cmd in ("/approve", "/resolve", "/reject"):
         sub_parts = rest.split(None, 1)
         if not sub_parts:
-            reply = "⚠️ Usage: `/approve <decision_id> [resolution]` or `/reject <decision_id> [reason]`"
+            reply = "⚠️ 用法　`/approve <待决编号> [说明]` 或 `/reject <待决编号> [原因]`"
         else:
             did = sub_parts[0].strip()
             note = sub_parts[1].strip() if len(sub_parts) > 1 else ""
             item = kernel.store.get_decision(did)
             if not item:
-                reply = f"⚠️ Decision not found: `{did}`"
+                reply = f"⚠️ 找不到待决事项 `{did}`"
             else:
                 is_reject = cmd == "/reject"
-                resolution = note or ("Rejected by owner." if is_reject else item.recommend)
+                resolution = note or ("负责人已拒绝。" if is_reject else item.recommend)
                 try:
                     resolved = kernel.resolve_decision(
                         did,
@@ -111,11 +111,11 @@ def try_handle_slash_command(
                         actor=f"owner@{msg.source}",
                     )
                 except Exception as exc:
-                    reply = f"⚠️ Could not resolve `{did}`: {exc}"
+                    reply = f"⚠️ 签批失败 `{did}`: {exc}"
                 else:
                     kernel.goals.wake.set()
                     reply = (
-                        f"{'🛑 Rejected' if is_reject else '✅ Signed off'} **`{resolved.decision_id}`**: "
+                        f"{'已拒绝' if is_reject else '已批准'} **`{resolved.decision_id}`**: "
                         f"{resolved.resolution}"
                     )
     elif cmd == "/gateway":
@@ -123,17 +123,17 @@ def try_handle_slash_command(
             try:
                 kernel.gateway.set_mode(parts[1])
             except Exception as exc:
-                reply = f"⚠️ Gateway switch failed: {exc}"
+                reply = f"⚠️ 网关切换失败 · {exc}"
             else:
                 reply = kernel.gateway.format_markdown(do_live_probe=True)
         else:
             reply = kernel.gateway.format_markdown(do_live_probe=True)
     elif cmd == "/stop":
         stopped = kernel.stop_seat(seat.id)
-        reply = f"⏹️ Stopped active task on **{seat.name}**." if stopped else f"🟢 **{seat.name}** is already idle."
+        reply = f"⏹️ 已停止 **{seat.name}** 当前的任务。" if stopped else f"🟢 **{seat.name}** 当前空闲。"
     elif cmd in ("/new", "/clear", "/reset"):
         kernel.reset_seat_session(seat.id, channel_id=msg.channel_id)
-        reply = f"🧹 Started a clean fresh session for **{seat.name}**."
+        reply = f"🧹 **{seat.name}** 的下一条消息将开启新会话。"
     else:
         return None
 

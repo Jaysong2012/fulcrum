@@ -15,9 +15,11 @@ Web 是本机配置、助理对话和查看执行记录的兜底入口，内核�
 
 ## 快速开始
 
-在 macOS 或 Linux 上，从源码启动控制台只需要 Python 3.9+。Fulcrum 使用 Python 标准库，直接提供 HTML、CSS 和 JavaScript，无需构建前端。
+在 macOS 或 Linux 上，从源码启动控制台只需要 Python 3.9+。普通用户可直接执行以下命令。Linux root 首次安装见下方「服务器运行账号」。Fulcrum 使用 Python 标准库，直接提供 HTML、CSS 和 JavaScript，无需构建前端。
 
 ```sh
+mkdir -p ~/workspace
+cd ~/workspace
 git clone https://github.com/Jaysong2012/fulcrum.git
 cd fulcrum
 python3 -m fulcrum serve
@@ -26,8 +28,20 @@ python3 -m fulcrum serve
 Web 只监听本机回环地址，默认 `127.0.0.1:7788`。首次配置和日常对话都可以在本机浏览器完成。`adapters.web.auth_token` 可给本机访问增加鉴权。远程测试时，可在自己的电脑上执行 `ssh -N -L 127.0.0.1:7788:127.0.0.1:7788 用户@服务器`，然后打开下面的本机地址。旧配置若监听了外部网卡，请将 `adapters.web.host` 改为 `127.0.0.1` 或 `::1` 后重启。
 
 1. 打开 **http://127.0.0.1:7788**。在「设置」中填写网关的 **Base URL**、**API Key** 和 **模型名**，勾选网关支持的协议，再点「保存并准备环境」。
-2. 新实例默认是一名个人助理、A/B/C 三名工作席位、`safe` 权限和 `~/workspace`。内核创建工作目录并使用你提供的模型 ID。勾选 Messages 会准备 Claude Code，勾选 Responses 会准备 Codex。两项都选会准备两个 CLI，已有席位沿用原分工，新席位继承全局默认执行器（新实例为 Claude Code）。内核优先复用已安装的 CLI，缺少时通过 npm 安装到 Fulcrum 数据目录。服务器需有对应 CLI，或预装 Node.js 18+ 和 npm。
+2. 新实例默认是一名个人助理、A/B/C 三名工作席位、`full_auto` 权限和 `~/workspace`。内核创建工作目录并使用你提供的模型 ID。勾选 Messages 会准备 Claude Code，勾选 Responses 会准备 Codex。两项都选会准备两个 CLI，已有席位沿用原分工，新席位继承全局默认执行器（新实例为 Claude Code）。内核优先复用已安装的 CLI，缺少时通过 npm 安装到 Fulcrum 数据目录。服务器需有对应 CLI，或预装 Node.js 18+ 和 npm。
 3. 就绪后直接进入助理对话。发消息交代目标，助理会自行处理拆分、分派和核验，并在同一对话中发来需要你决定的问题和最终结果。侧栏的「执行记录」可以查看各席位的工作。首次接入自定义网关时，可以先交代一个简短任务验证模型推理。
+
+试用时可以问「请读 fulcrum 仓库的 README，告诉我这个项目做什么、怎么启动」。上面的检出位置在默认工作区内。已有其他位置的 Git 仓库也可直接把绝对路径告诉助理，由内核为委托建立工作树。
+
+远程试用时让服务器上的服务保持运行，例如在 tmux 会话里启动。若本机 7788 已占用，把 SSH 转发的本机端口改成 7789，浏览器打开 `http://127.0.0.1:7789`。网关只选 Responses 时，填写能直接追加 `/responses` 的前缀，通常以 `/v1` 结尾。两个协议共用的地址或模型不同，可以分别添加网关。
+
+### 服务器运行账号
+
+在装有 `useradd` 的 Linux 服务器上，以 root 首次安装时，将源码放在 root 管理、普通用户可读取的位置，例如 `/opt/fulcrum`。从该目录执行 `python3 -m fulcrum serve` 即可。首次 `init`、`serve`、`setup` 和安装脚本会创建或复用系统账号 `fulcrum`。新建账号使用 `/var/lib/fulcrum` 作为主目录，禁用登录。内核释放 root 和附加组权限后，使用该账号运行 Web、CLI、安装工具和工作席位。以普通用户启动时，直接沿用当前身份和环境。
+
+新服务账号的配置位于 `/var/lib/fulcrum/.fulcrum/config.json`，默认工作目录是 `/var/lib/fulcrum/workspace`。首次连接 Web 时，在「连接凭据」中填入配置里的 `adapters.web.auth_token`。Web 和本地 CLI 共用这项鉴权。如需让助理修改 Fulcrum 自身，可在服务账号的工作区使用独立的 Git 检出，管理员安装目录继续由 root 管理。在普通账号的共享主机上，可执行 `python3 -m fulcrum init --with-token` 为新实例生成令牌。未设置令牌时，本机其他进程也能调用 Web API。
+
+已有 root 实例的所有席位若已明确选择 `safe` 或 `read_only`，可以沿用。要与旧实例并存测试，在 root 管理的源码目录执行 `python3 -m fulcrum --config /var/lib/fulcrum/.fulcrum/config.json serve --port 7789`，然后在新实例填写网关。每个实例分别保存自己的数据库、工作树和密钥。需要迁移历史数据时，请先停服备份。
 
 ### 用自然语言调整配置
 
@@ -43,7 +57,7 @@ CLI 按 `--config`、`FULCRUM_CONFIG`、已有的 `./config.json`、`~/.fulcrum/
 
 在 Web 设置或配置文件的 `fleet.chief`、`fleet.workers[]` 中设置各席位。`system_prompt` 用于补充专业分工、工作习惯和交付格式。留空时读取 `system_prompt_file`，两者都留空时直接使用内置提示词。两种写法都支持 `{seat_name}` 和 `{task_id}`。每次生成提示词都会保留席位身份、实际工作目录和当前场景的完整内核规则，包括助理的委托与授权协议、工作席位的工单回报或独立对话工程规范。发生冲突时，内核规则优先。
 
-席位的 `workspace` 指定其工作目录，留空继承全局 `workspace_root`。工单指定仓库时，内核在该席位目录下解析仓库并进入相应工作树。助理和工作席位可分别选择 Claude Code 或 Codex。完整职责、能力与状态转换见[助理内核设计与能力盘点](docs/ASSISTANT_KERNEL.zh-CN.md)。
+席位的 `workspace` 指定其工作目录，留空继承全局 `workspace_root`。工单指定仓库时，内核按席位工作区、全局工作区解析仓库名，也接受已有 Git 仓库的绝对路径，并在生成的工作树中运行工单。该账号需要具备创建 Git 工作树和分支的写权限。助理和工作席位可分别选择 Claude Code 或 Codex。完整职责、能力与状态转换见[助理内核设计与能力盘点](docs/ASSISTANT_KERNEL.zh-CN.md)。
 
 ## 从命令行提交委托或分派工单
 
@@ -80,7 +94,9 @@ python3 -m fulcrum dispatch --worker auto --task-id review-tests \
 
 每个网关用 `protocols` 保存所选协议，例如 `["messages", "responses"]`。双选时填写公共 API 根地址（可带 `/v1`）和两种协议都支持的模型名。两个 CLI 分别访问该地址下的 `/v1/messages` 和 `/v1/responses`。若两个协议使用不同前缀或模型名，可分别添加两个单协议网关。单选 Responses 时填写 Codex 可直接追加 `/responses` 的 API 前缀。双选后可直接告诉助理「把 B 席位切到 Codex」。Chat Completions 留待有原生支持的 CLI 后接入。内核仍兼容旧网关的 `provider` 字段。自动切换只选兼容网关。旧配置依次根据绑定席位、可识别的模型名、默认运行时推断。模型列表返回 404 或 405 表示服务可达，推理能力由实际模型回合验证。
 
-Claude 的 `safe` 模式预先放行常用核验命令，包括 `git status`、`pytest -q`、`python3 -m unittest discover -s tests` 和 `npm test`。运行测试会执行当前仓库的代码。`read_only` 席位继续禁用 Bash。
+默认 `full_auto` 为 Claude Code 传入 `--dangerously-skip-permissions`，为 Codex 传入 `--dangerously-bypass-approvals-and-sandbox`。可在高级设置中为全局或单个席位选 `safe` 或 `read_only`。Claude Code 2.1.353 会拒绝 root 的跳过权限参数。新服务账号可以使用全自动模式。
+
+Claude 的 `safe` 模式预先放行常用核验命令，包括 `git status`、`pytest -q`、`python3 -m unittest discover -s tests` 和 `npm test`。运行测试会执行当前仓库的代码。Claude 需要人工确认工具时，原对话会显示调用参数。签批只答复当前进程中的这一次调用，取消或重启会使请求过期。`read_only` 席位继续禁用 Bash。
 
 ### 聊天命令
 
@@ -94,7 +110,7 @@ Claude 的 `safe` 模式预先放行常用核验命令，包括 `git status`、`
 | `/approve <id> [说明]`、`/reject <id> [原因]` | 在对话中直接批准（默认采用建议）或拒绝待决项，自动推进或终止关联委托。 |
 | `/status` | 查看席位、委托概览、已加载适配器、当前网关和待决事项数量。 |
 | `/workers` | 查看各席位的活动状态和最近任务。 |
-| `/gateway`、`/gateway auto`、`/gateway <id>` | 分别用于探测网关、恢复自动选择、将网关池固定到指定网关。 |
+| `/gateway`、`/gateway auto`、`/gateway <id>` | 分别用于探测网关、恢复自动选择、对兼容协议固定网关。其他协议保持自动选择。 |
 | `/stop` | 停止所选席位（若正在执行委托则安全暂停）并清空该席位队列。 |
 | `/new` | 停止所选席位、清空其队列，下次在当前渠道中开始新会话。 |
 
@@ -120,6 +136,7 @@ Claude 的 `safe` 模式预先放行常用核验命令，包括 `git status`、`
 ## 使用限制
 
 - **重启恢复。** 委托及待决项保存在 SQLite。重启前正在执行的步骤标为中断，用户可以检查现场后恢复。普通席位聊天的临时队列位于内存中。
+- 每个会话最多保留两段 4 MiB 的原始 CLI 事件日志。SQLite 中的对话、委托、决策、审计以及完整工单报告持续保留。长期部署需要归档时，停止内核，备份整个数据目录及另行配置的工作树和仓库；可将下一阶段的运行指向新的数据目录。
 - **权限与日志。** 用户的授权答复不会提升 CLI 沙箱等级。开启防护时，Claude Code 通过 `PreToolUse` Hook 在危险命令或敏感文件读取执行前同步阻断，Codex 在所选沙箱中运行，内核观察到命中规则的 CLI 事件后会停止该回合，需核查已发生的副作用；Fulcrum 同时对写入执行记录和标准错误日志中的已识别密钥进行脱敏。模型客户端和仓库生成的其他文件由各自管理。
 
 ## 测试与路线图

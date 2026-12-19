@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import abc
 import collections
+from contextlib import contextmanager
 import json
 import os
 import re
@@ -14,7 +15,7 @@ import threading
 import time
 from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
-from fulcrum.config import AgentSeatConfig, FulcrumConfig, detect_claude_binary, detect_codex_binary
+from fulcrum.config import DEFAULT_PERMISSION_MODE, AgentSeatConfig, FulcrumConfig, detect_claude_binary, detect_codex_binary
 from fulcrum.core.gateway import GatewayManager, is_gateway_failover_error
 from fulcrum.core.guardrails import (
     check_tool_invocation,
@@ -23,7 +24,32 @@ from fulcrum.core.guardrails import (
     normalize_permission_mode,
     redact_secrets,
 )
-from fulcrum.core.types import SessionRecord, StreamEvent
+from fulcrum.core.types import SessionRecord, StreamEvent, new_id
+
+
+@contextmanager
+def stream_transcript(path, limit=4 * 1024 * 1024):
+    """Keep the two most recent diagnostic segments for a session."""
+    log = open(path, "ab")
+    size = log.tell()
+
+    def append(line):
+        nonlocal log, size
+        data = line.encode("utf-8")
+        if len(data) > limit:
+            data = (json.dumps({"type": "oversized_event", "bytes": len(data)}) + "\n").encode()
+        if size and size + len(data) > limit:
+            log.close()
+            os.replace(path, path + ".1")
+            log = open(path, "ab")
+            size = 0
+        log.write(data)
+        size += len(data)
+
+    try:
+        yield append
+    finally:
+        log.close()
 
 
 def capture_stderr(proc, path, scrub):
@@ -44,18 +70,31 @@ def awake_clock() -> float:
 
 
 def kill_process_group(pid: Optional[int]) -> None:
-    if not pid:
+    # All managed CLIs use start_new_session=True. Their process group survives the leader.
+    if not pid or pid <= 1 or pid == os.getpgrp():
         return
+    send = os.killpg
     try:
-        pgid = os.getpgid(pid)
-        if pgid > 1 and pgid != os.getpgid(0):
-            os.killpg(pgid, signal.SIGTERM)
+        send(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    except PermissionError:
+        # Darwin can report EPERM for a group whose last accessible member already exited.
+        try:
+            if os.getpgid(pid) != pid:
+                return
+            send = os.kill
+            send(pid, signal.SIGTERM)
+        except ProcessLookupError:
             return
-    except OSError:
-        pass
+
+    deadline = time.monotonic() + 0.25
     try:
-        os.kill(pid, signal.SIGTERM)
-    except OSError:
+        while time.monotonic() < deadline:
+            send(pid, 0)
+            time.sleep(0.025)
+        send(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
         pass
 
 
@@ -77,7 +116,7 @@ def claude_session_size_mb(run_dir: str, session_id: str) -> float:
 
 
 def effective_permission_mode(config: FulcrumConfig, seat: AgentSeatConfig) -> str:
-    return normalize_permission_mode(seat.permission_mode or str(config.runtime.get("permission_mode") or "safe"))
+    return normalize_permission_mode(seat.permission_mode or str(config.runtime.get("permission_mode") or DEFAULT_PERMISSION_MODE))
 
 
 def effective_runtime_provider(config: FulcrumConfig, seat: AgentSeatConfig) -> str:
@@ -91,7 +130,7 @@ def build_claude_permission_flags(permission_mode: str) -> List[str]:
         return ["--permission-mode", "plan", "--disallowedTools", "Bash,Edit,Write,NotebookEdit"]
     if mode == "full_auto":
         return ["--dangerously-skip-permissions"]
-    # Default "safe": allow non-interactive workspace edits without disabling safety guardrails
+    # "safe": allow non-interactive workspace edits without disabling safety guardrails
     return ["--permission-mode", "acceptEdits"]
 
 
@@ -101,7 +140,7 @@ def build_codex_permission_flags(permission_mode: str) -> List[str]:
         return ["--sandbox", "read-only"]
     if mode == "full_auto":
         return ["--dangerously-bypass-approvals-and-sandbox"]
-    # Default "safe": official Codex workspace-write OS sandbox
+    # "safe": official Codex workspace-write OS sandbox
     return ["--sandbox", "workspace-write"]
 
 
@@ -150,6 +189,8 @@ class _LiveHandle:
         self.settings_dir = None
         self.proc: Optional[subprocess.Popen] = None
         self.lock = threading.RLock()
+        self.pending_permissions: Dict[str, str] = {}
+        self.permission_wait_start = 0.0
         self.inflight_turns = 0
         self.idle_since = awake_clock()
         self.batch_start = awake_clock()
@@ -162,6 +203,12 @@ class _LiveHandle:
         self.work_dir = ""
         self.on_event: Optional[Callable[[StreamEvent], None]] = None
         self.on_complete: Optional[Callable[[SessionRecord, str, bool], None]] = None
+
+    def finish_permission(self, request_id):
+        decision = self.pending_permissions.pop(request_id, None)
+        if decision and not self.pending_permissions:
+            self.batch_start += awake_clock() - self.permission_wait_start
+        return decision
 
 
 class ClaudeCodeRuntime(BaseAgentRuntime):
@@ -176,6 +223,7 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
     def __init__(self, config: FulcrumConfig, gateway_manager: GatewayManager) -> None:
         self.config = config
         self.gateway = gateway_manager
+        self.tool_permissions = None
         self._handles: Dict[str, _LiveHandle] = {}
         self._lock = threading.RLock()
 
@@ -203,7 +251,7 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
         with h.lock:
             h.aborted = True
             h.done_ev.set()
-            if h.proc and h.proc.poll() is None:
+            if h.proc:
                 kill_process_group(h.proc.pid)
         return True
 
@@ -294,7 +342,8 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
         settings_dir = tempfile.TemporaryDirectory(prefix="settings-", dir=run_dir)
         try:
             gw_slot, gw_model, settings_path, proc_env = self.gateway.materialize_runtime(
-                settings_dir.name, preferred_slot=seat.gateway_id, permission_mode=perm_mode
+                settings_dir.name, preferred_slot=seat.gateway_id, permission_mode=perm_mode,
+                readable_reports=self.config.reports_dir if seat.is_chief else ""
             )
         except Exception:
             settings_dir.cleanup()
@@ -324,6 +373,7 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
             work_dir,
             *(["--add-dir", self.config.reports_dir] if seat.is_chief else []),
             *build_claude_permission_flags(perm_mode),
+            *(["--permission-prompt-tool", "stdio"] if self.tool_permissions and perm_mode == "safe" else []),
         ]
         cwd = work_dir
         if use_resume and os.path.isfile(claude_session_jsonl_path(run_dir, session.session_id)):
@@ -386,19 +436,26 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
         last_gw_check = awake_clock()
 
         while not h.done_ev.wait(1.0):
-            if not h.proc or h.proc.poll() is not None:
+            if not h.proc:
+                break
+            if h.proc.poll() is not None:
+                kill_process_group(h.proc.pid)  # Children may still hold the output pipe.
                 break
             now = awake_clock()
             with h.lock:
                 if h.inflight_turns > 0:
-                    if now - h.batch_start > timeout_sec:
+                    if not h.pending_permissions and now - h.batch_start > timeout_sec:
                         h.done_ev.set()
                         kill_process_group(h.proc.pid)
                         break
                 else:
                     if now - last_gw_check >= 5.0 and not h.seat.gateway_id:
                         last_gw_check = now
-                        desired, _, _ = self.gateway.select_active(allow_probe=False, provider="claude-code")
+                        try:
+                            desired, _, _ = self.gateway.select_active(allow_probe=False, provider="claude-code")
+                        except ValueError:
+                            self._close_stdin_unlocked(h)
+                            break
                         if desired != h.gw_slot:
                             self._close_stdin_unlocked(h)
                             break
@@ -419,6 +476,57 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
         if not self.config.runtime.get("l3_guardrails", True):
             return text
         return redact_secrets(text, collect_runtime_secrets(self.config))
+
+    def _permission_request(self, h, event):
+        req = event.get("request") or {}
+        rid = event.get("request_id")
+        if not isinstance(rid, str) or not isinstance(req, dict):
+            return
+        inputs = req.get("input")
+        tool = req.get("tool_name")
+        did = new_id("tool")
+        with h.lock:
+            if rid in h.pending_permissions:
+                return
+            if not h.pending_permissions:
+                h.permission_wait_start = awake_clock()
+            h.pending_permissions[rid] = did
+
+        def respond(allow, message="负责人拒绝了这一次工具调用。"):
+            with h.lock:
+                if h.finish_permission(rid) != did:
+                    return False
+                if h.aborted or h.done_ev.is_set() or not h.proc or h.proc.poll() is not None:
+                    return False
+                answer = {"behavior": "allow", "updatedInput": inputs} if allow else {"behavior": "deny", "message": message}
+                frame = {"type": "control_response", "response": {"subtype": "success",
+                         "request_id": rid, "response": answer}}
+                try:
+                    h.proc.stdin.write(json.dumps(frame, ensure_ascii=False) + "\n")
+                    h.proc.stdin.flush()
+                    return True
+                except (OSError, ValueError):
+                    return False
+
+        if (req.get("subtype") != "can_use_tool" or not isinstance(inputs, dict) or not isinstance(tool, str)
+                or not self.tool_permissions or effective_permission_mode(self.config, h.seat) != "safe"):
+            respond(False, "当前席位不支持此工具请求。")
+            return
+        if self.config.runtime.get("l3_guardrails", True):
+            hit = check_tool_invocation(tool, inputs, collect_protected_paths(self.config), cwd=h.cwd,
+                                        readable_reports=self.config.reports_dir if h.seat.is_chief else "")
+            if hit:
+                respond(False, f"L3 guardrail blocked: {hit[0]}")
+                return
+        self.tool_permissions.request(did, h.session, h.cwd, tool, inputs, respond)
+
+    def _cancel_permissions(self, h, request_id=None):
+        with h.lock:
+            keys = list(h.pending_permissions) if request_id is None else [request_id]
+            expired = [h.finish_permission(k) for k in keys if k in h.pending_permissions]
+        for did in expired:
+            if self.tool_permissions:
+                self.tool_permissions.expire(did)
 
     def _reader_loop(self, h: _LiveHandle, stderr_reader: threading.Thread, stderr_path: str) -> None:
         try:
@@ -441,9 +549,9 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
 
         try:
             assert h.proc is not None and h.proc.stdout is not None
-            with open(transcript_path, "a", encoding="utf-8") as tf:
+            with stream_transcript(transcript_path) as append_transcript:
                 for raw_line in iter(h.proc.stdout.readline, ""):
-                    tf.write(self._scrub(raw_line))
+                    append_transcript(self._scrub(raw_line))
                     line = raw_line.strip()
                     if not line.startswith("{"):
                         continue
@@ -453,7 +561,11 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
                         continue
 
                     etype = ev.get("type")
-                    if etype == "assistant":
+                    if etype == "control_request":
+                        self._permission_request(h, ev)
+                    elif etype == "control_cancel_request" and isinstance(ev.get("request_id"), str):
+                        self._cancel_permissions(h, ev["request_id"])
+                    elif etype == "assistant":
                         msg_obj = ev.get("message") or {}
                         if msg_obj.get("id"):
                             h.last_assistant_msg_id = str(msg_obj["id"])
@@ -466,7 +578,10 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
                                 inp = blk.get("input") if isinstance(blk.get("input"), dict) else {}
                                 cmd_str = str(inp.get("command") or "")
                                 if guard_enabled:
-                                    hit = check_tool_invocation(tname, inp, protected_paths=protected_paths, cwd=h.cwd)
+                                    hit = check_tool_invocation(
+                                        tname, inp, protected_paths, cwd=h.cwd,
+                                        readable_reports=self.config.reports_dir if h.seat.is_chief else "",
+                                    )
                                     if hit:
                                         # This stream contains the proposed call. Claude's synchronous
                                         # PreToolUse hook handles denial and returns feedback to the model.
@@ -481,6 +596,7 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
                                 batch_texts.append(txt)
                                 self._emit(h, "text", txt[:180], {})
                     elif etype == "result":
+                        self._cancel_permissions(h)
                         r_txt = self._scrub(str(ev.get("result") or "").strip())
                         low = r_txt.lower()
                         aid = h.last_assistant_msg_id
@@ -543,6 +659,7 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
                                         break
         finally:
             h.done_ev.set()
+            self._cancel_permissions(h)
             if h.proc:
                 with h.lock:
                     if h.proc.stdin and not h.proc.stdin.closed:
@@ -625,6 +742,8 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
                         err_tail = self._scrub(fh.read()[-800:].strip())
                 except Exception:
                     pass
+            if "cannot be used with root/sudo privileges" in err_tail and "skip-permissions" in err_tail:
+                err_tail += "\nClaude Code 拒绝以 root 启动 full_auto。请用普通系统用户运行服务，或在设置中为 Claude 席位选择 safe。"
             parts = []
             if batch_texts:
                 parts.append("[Partial progress before failure]\n" + "\n\n".join(batch_texts))
@@ -693,7 +812,7 @@ class CodexRuntime(BaseAgentRuntime):
             self._queues[seat_id].clear()
             p = self._procs.pop(seat_id, None)
             was_active = bool(self._active.get(seat_id))
-        if p and p.poll() is None:
+        if p:
             kill_process_group(p.pid)
             return True
         return was_active
@@ -833,18 +952,17 @@ class CodexRuntime(BaseAgentRuntime):
 
         timed_out = threading.Event()
         def expire():
-            if proc.poll() is None:
-                timed_out.set()
-                kill_process_group(proc.pid)
+            timed_out.set()
+            kill_process_group(proc.pid)
         watchdog = threading.Timer(int(self.config.runtime.get("timeout_sec", 1800)), expire)
         watchdog.daemon = True
         watchdog.start()
         rc = -1
         try:
             assert proc.stdout is not None
-            with open(transcript_path, "a", encoding="utf-8") as tf:
+            with stream_transcript(transcript_path) as append_transcript:
                 for raw_line in iter(proc.stdout.readline, ""):
-                    tf.write(self._scrub(raw_line))
+                    append_transcript(self._scrub(raw_line))
                     line = raw_line.strip()
                     if not line.startswith("{"):
                         continue
@@ -874,7 +992,8 @@ class CodexRuntime(BaseAgentRuntime):
                         elif itype in ("command_execution", "mcp_tool_call", "file_change"):
                             cmd_str = str(item.get("command") or item.get("tool") or item.get("path") or itype)
                             if guard_enabled:
-                                hit = check_tool_invocation(itype, item, protected_paths=protected_paths, cwd=work_dir)
+                                hit = check_tool_invocation(itype, item, protected_paths=protected_paths, cwd=work_dir,
+                                        readable_reports=self.config.reports_dir if seat.is_chief else "")
                                 if hit:
                                     l3_blocked = hit
                                     on_event(

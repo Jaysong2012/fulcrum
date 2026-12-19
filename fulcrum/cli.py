@@ -15,6 +15,7 @@ import urllib.request
 from typing import Any, Dict, List, Optional
 
 from fulcrum import __version__
+from fulcrum.service_account import enter_service_account
 from fulcrum.adapters.web import WebCockpitAdapter
 from fulcrum.config import FulcrumConfig, init_config_file, load_config, local_web_host, resolve_config_path, run_preflight_checks, write_json_secure
 from fulcrum.core.decision import DecisionCenter
@@ -153,7 +154,8 @@ def cmd_status(args: argparse.Namespace) -> int:
         fleet = live["fleet"]
         gw = fleet["gateway"]
         print(f"⚡ Fulcrum Node `{fleet['node_name']}` (LIVE)")
-        print(f"   Gateway  : {gw['active_slot']} (mode={gw['mode']}, switches={gw['switch_count']})")
+        for engine, route in gw.get("routes", {}).items():
+            print(f"   {engine}: {route['slot']} ({route['mode']})")
         print(
             f"   Goals    : {fleet.get('active_goals_count', 0)} active, "
             f"{fleet.get('waiting_goals_count', 0)} waiting"
@@ -173,7 +175,8 @@ def cmd_status(args: argparse.Namespace) -> int:
     waiting_g = counts.get("waiting", 0)
     print(f"Fulcrum Node `{cfg.node_name}` (daemon offline)")
     print(f"   DB       : {cfg.db_path}")
-    print(f"   Gateway  : {gw['active_slot']} (mode={gw['mode']})")
+    for engine, route in gw.get("routes", {}).items():
+        print(f"   {engine}: {route['slot']} ({route['mode']})")
     print(f"   Goals    : {active_g} active, {waiting_g} waiting ({sum(counts.values())} total)")
     print(f"   Pending  : {pending} L2 decision(s)")
     store.close()
@@ -572,4 +575,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    return int(args.func(args))
+    try:
+        enter_service_account(args.config, initialize=args.func in (cmd_init, cmd_setup, cmd_serve))
+        return int(args.func(args))
+    except (OSError, ValueError) as exc:
+        print(exc, file=sys.stderr)
+        return 1

@@ -15,9 +15,11 @@ The built-in Web interface provides local setup, assistant chat and execution hi
 
 ## Quick start
 
-From a source checkout on macOS or Linux, Python 3.9+ is enough to open the cockpit. Fulcrum uses the Python standard library and serves its own HTML, CSS and JavaScript.
+From a source checkout on macOS or Linux, Python 3.9+ is enough to open the cockpit. Use the commands below as an ordinary user. For a first installation as Linux root, see **Server account** below. Fulcrum uses the Python standard library and serves its own HTML, CSS and JavaScript.
 
 ```sh
+mkdir -p ~/workspace
+cd ~/workspace
 git clone https://github.com/Jaysong2012/fulcrum.git
 cd fulcrum
 python3 -m fulcrum serve
@@ -26,8 +28,20 @@ python3 -m fulcrum serve
 Web listens exclusively on loopback, by default `127.0.0.1:7788`. Use the local browser for setup or direct assistant chat. An optional `adapters.web.auth_token` adds authentication for local clients. To test a remote instance, run `ssh -N -L 127.0.0.1:7788:127.0.0.1:7788 user@server` on your computer and open the local address below. When upgrading an installation that used an external listener, set `adapters.web.host` to `127.0.0.1` or `::1` and restart. WeChat QR pairing and Feishu account binding are planned mobile control channels.
 
 1. Open **http://127.0.0.1:7788**, enter the gateway **Base URL**, **API Key** and **model ID** under **设置** (Settings). Check every protocol the gateway supports, then select **保存并准备环境**.
-2. A fresh installation starts with one assistant, three workers (A, B and C), safe permissions and `~/workspace`. Setup creates the workspace and uses the supplied model ID. Messages prepares Claude Code. Responses prepares Codex. Checking both prepares both CLIs and preserves existing seat assignments. New seats inherit the fleet default (initially Claude Code). Setup reuses installed clients and installs missing ones under the Fulcrum data directory using npm. Provide the CLIs or install Node.js 18+ and npm.
+2. A fresh installation starts with one assistant, three workers (A, B and C), `full_auto` permissions and `~/workspace`. Setup creates the workspace and uses the supplied model ID. Messages prepares Claude Code. Responses prepares Codex. Checking both prepares both CLIs and preserves existing seat assignments. New seats inherit the fleet default (initially Claude Code). Setup reuses installed clients and installs missing ones under the Fulcrum data directory using npm. Provide the CLIs or install Node.js 18+ and npm.
 3. Once setup is ready, the assistant conversation opens. Send your request there. Decisions and results return to the same conversation. Open **执行记录** in the sidebar to inspect the work. A short first goal verifies inference with your gateway.
+
+Try asking “Read the fulcrum README and tell me what this project does and how to start it.” The checkout above is inside the default workspace. For another Git checkout, give the assistant its absolute path so the kernel can prepare an isolated worktree.
+
+For a remote trial, keep the server running, for example in tmux. If local port 7788 is busy, forward local port 7789 and open `http://127.0.0.1:7789`. For Responses alone, enter the API prefix to which the client appends `/responses`, usually ending in `/v1`. Use separate gateway entries for protocols with different prefixes or model IDs.
+
+### Server account
+
+For a fresh installation as Linux root, place the code in a root-managed, service-readable directory such as `/opt/fulcrum` and run `python3 -m fulcrum serve` there. On systems with `useradd`, the first `init`, `serve`, `setup` or bootstrap script creates or reuses a system account named `fulcrum`. A new account has a non-login shell and home `/var/lib/fulcrum`. The kernel drops root privileges and supplementary groups before running Web, package installation or agent CLIs. Ordinary users run under their own identities.
+
+The new account uses `/var/lib/fulcrum/.fulcrum/config.json` and `/var/lib/fulcrum/workspace`. Enter the generated `adapters.web.auth_token` in the Web connection dialog on first use. For tasks that modify Fulcrum itself, use a separate Git checkout in the service account’s workspace and keep the administrator installation root-owned. For a fresh ordinary-user installation on a shared host, `python3 -m fulcrum init --with-token` generates a token. An empty token allows other local processes to call the Web API.
+
+Existing root-owned installations with all seats explicitly using or inheriting `safe` or `read_only` can continue under root. To test a separate instance alongside one, run `python3 -m fulcrum --config /var/lib/fulcrum/.fulcrum/config.json serve --port 7789` from the root-managed checkout and configure the gateway there. Each instance has its own credentials, database and worktrees. Stop the old service and back it up before migrating existing history.
 
 ### Configure the kernel in natural language
 
@@ -43,7 +57,7 @@ The CLI checks `--config` first, followed by `FULCRUM_CONFIG`, an existing `./co
 
 Configure each seat in Web settings or under `fleet.chief` and `fleet.workers[]`. Use `system_prompt` to add a specialty, working preferences or a reporting format. An empty inline field selects `system_prompt_file`. Leaving both empty uses the built-in prompt alone. Both sources accept `{seat_name}` and `{task_id}`. Every composed prompt retains the seat identity, effective workspace and full rules for that mode, including assistant delegation and authorization, work-order reporting or standalone engineering instructions. Kernel rules take precedence when instructions conflict.
 
-Set `workspace` on a seat to override the global `workspace_root`. Work orders naming a repository resolve it under the assigned seat’s workspace and run in the resulting worktree. Seats can use different CLIs. [Assistant kernel design and capability inventory (Chinese)](docs/ASSISTANT_KERNEL.zh-CN.md)
+Set `workspace` on a seat to override the global `workspace_root`. Work orders accept a repository name under the seat or global workspace, or an absolute Git checkout path. The service account needs permission to create branches and worktrees in that repository. Seats can use different CLIs. [Assistant kernel design and capability inventory (Chinese)](docs/ASSISTANT_KERNEL.zh-CN.md)
 
 ## Delegate a goal or work order from the CLI
 
@@ -80,7 +94,9 @@ The assistant can turn an owner's chat message into a durable goal without shell
 
 Each gateway stores its native protocols in `protocols`, for example `["messages", "responses"]`. With both selected, enter the shared API root (optionally ending in `/v1`) and a model available through both protocols. The clients use `/v1/messages` and `/v1/responses` under that root. If the gateway uses separate prefixes or model IDs, add two single-protocol entries. For Responses alone, enter the API prefix to which Codex appends `/responses`. To use Codex on one seat, ask the assistant “Switch worker B to Codex”. Chat Completions is deferred until a native CLI supports it. Legacy gateway `provider` values remain readable. Automatic failover uses compatible endpoints. Older configurations infer the protocol from seat pins, recognizable model names, then the default runtime. HTTP 404 or 405 on the model listing establishes reachability. A completed model turn verifies inference.
 
-Claude's `safe` mode preapproves specific common verification commands, including `git status`, `pytest -q`, `python3 -m unittest discover -s tests` and `npm test`. Running tests executes the workspace's code. Read-only seats keep Bash disabled.
+The default `full_auto` mode passes `--dangerously-skip-permissions` to Claude Code and `--dangerously-bypass-approvals-and-sandbox` to Codex. Choose `safe` or `read_only` globally or per seat in advanced settings. Claude Code 2.1.353 rejects its skip-permissions flag under root. The dedicated service account can use full-auto mode.
+
+Claude's `safe` mode preapproves specific common verification commands, including `git status`, `pytest -q`, `python3 -m unittest discover -s tests` and `npm test`. Running tests executes the workspace's code. When Claude requests permission for a tool, the original conversation shows its input. Your answer applies once to the waiting CLI call. Cancellation or restart expires the request. Read-only seats keep Bash disabled.
 
 ### Local chat commands
 
@@ -94,7 +110,7 @@ The kernel handles these commands directly for messages marked as coming from th
 | `/approve <id> [note]`, `/reject <id> [reason]` | Sign off (defaults to recommendation) or reject a pending L2 item directly in chat. |
 | `/status` | Show seats, goal counts, loaded adapters, active gateway and pending decision count. |
 | `/workers` | Show each seat's activity and latest task. |
-| `/gateway`, `/gateway auto`, `/gateway <id>` | Probe gateways, restore automatic selection, or pin the pool to a configured gateway. |
+| `/gateway`, `/gateway auto`, `/gateway <id>` | Probe gateways, restore automatic selection, or pin compatible protocols to a configured gateway. Other protocols continue automatic selection. |
 | `/stop` | Stop the selected seat (pausing any active goal turn) and clear its queued messages. |
 | `/new` | Stop the selected seat, clear its queue and start fresh in the current channel. |
 
@@ -119,6 +135,7 @@ To load the example when starting from the repository root, include this fragmen
 
 ## Operational limits
 
+- Each session retains two raw CLI event segments of up to 4 MiB each. Conversations, goals, decisions, audits and complete reports are retained. To archive an installation, stop the kernel and back up its data directory, repositories and any external worktrees. A new data directory can hold the next period of activity.
 - **Restart recovery.** Goals and pending requests persist in SQLite. A step interrupted during execution requires inspection before resuming. The temporary queue for direct seat chat is in memory.
 - **Permissions and logs.** An authorization answer preserves the configured CLI sandbox. Claude’s PreToolUse hook denies matching calls before execution and returns feedback to the model. Codex monitoring reacts to CLI events and an operation may already have started. These checks cover recognized patterns. Filesystem and process isolation depend on the CLI sandbox and OS permissions. With guardrails enabled Fulcrum filters recognized secrets from its transcripts and stderr logs. Model clients and repositories manage their own files.
 

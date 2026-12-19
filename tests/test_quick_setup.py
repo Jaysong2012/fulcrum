@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import shutil
 import socket
@@ -33,12 +34,15 @@ class ActionRuntime(FakeRuntime):
 
 class QuickSetupTests(unittest.TestCase):
     def setUp(self):
+        gateway_env = patch.dict(os.environ, {"ANTHROPIC_API_KEY": ""})
+        gateway_env.start()
+        self.addCleanup(gateway_env.stop)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.file = self.root / 'config.json'
         write_json_secure(str(self.file), {'data_dir': str(self.root / 'data'),
-            'workspace_root': str(self.root / 'workspace'), 'runtime': {'claude_bin': sys.executable},
+            'workspace_root': str(self.root / 'workspace'), 'runtime': {'claude_bin': sys.executable, 'permission_mode': 'safe'},
             'adapters': {'web': {'port': 0}}})
         self.runtime = ActionRuntime()
         self.kernel = FulcrumKernel(load_config(str(self.file)), runtime=self.runtime)
@@ -165,6 +169,7 @@ class QuickSetupTests(unittest.TestCase):
     def ask(self, text, changes, owner=True, seat='chief'):
         self.runtime.changes = changes
         self.kernel.handle_inbound(InboundMessage(source='memory', channel_id='chat', target_seat=seat, text=text, is_owner=owner))
+        self.kernel._deliveries["memory"].queue.join()
         return self.adapter.sent[-1].text
 
     def test_chat_changes_persist_and_signed_secret_never_enters_transcript(self):

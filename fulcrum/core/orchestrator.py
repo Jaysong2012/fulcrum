@@ -13,7 +13,7 @@ import time
 import uuid
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
-from fulcrum.adapters.base import ChannelAdapter
+from fulcrum.adapters.base import ChannelAdapter, ChannelDelivery
 from fulcrum.config import AgentSeatConfig, FulcrumConfig
 from fulcrum.core import commands as _commands
 from fulcrum.core.config_changes import PROTOCOL, config_document, public_value
@@ -39,6 +39,7 @@ from fulcrum.core.runtime import (
     effective_runtime_provider,
 )
 from fulcrum.core.store import StateStore
+from fulcrum.core.tool_permissions import ToolPermissions
 from fulcrum.core.types import (
     InboundMessage,
     OutboundMessage,
@@ -82,6 +83,7 @@ class FulcrumKernel:
         self.runtime: BaseAgentRuntime = runtime or create_runtime(config, self.gateway)
 
         self._adapters: Dict[str, ChannelAdapter] = {}
+        self._deliveries: Dict[str, ChannelDelivery] = {}
         self._dispatch_lock = threading.RLock()
         self._setup_lock = threading.Lock()
         self.reload_requested = threading.Event()
@@ -96,6 +98,10 @@ class FulcrumKernel:
         self._started = False
         self._closing = False
         self._goal_callbacks = {}
+        self.tool_permissions = ToolPermissions(self)
+        claude = self.runtime.claude if isinstance(self.runtime, CompositeRuntime) else self.runtime
+        if isinstance(claude, ClaudeCodeRuntime):
+            claude.tool_permissions = self.tool_permissions
         self.config_service = ConfigService(self)
         self.goals = GoalEngine(self)
 
@@ -108,6 +114,8 @@ class FulcrumKernel:
 
     def register_adapter(self, adapter: ChannelAdapter) -> None:
         self._adapters[adapter.name] = adapter
+        if adapter.name not in self._deliveries:
+            self._deliveries[adapter.name] = ChannelDelivery(adapter.name)
 
     def start(self) -> None:
         if self._started:
@@ -121,6 +129,7 @@ class FulcrumKernel:
         self._owner_lock = owner
         self._started = True
         try:
+            self.tool_permissions.recover_interrupted()
             self.store.recover_interrupted_sessions()
             self.goals.recover_interrupted()
             for adapter in self._adapters.values():
@@ -136,12 +145,17 @@ class FulcrumKernel:
         self._started = False
         self._closing = True
         self.goals.stop()
+        for delivery in self._deliveries.values():
+            delivery.close()
         for adapter in self._adapters.values():
             try:
                 adapter.stop()
             except Exception:
                 pass
         self.runtime.shutdown()
+        with self._dispatch_lock:
+            for did in list(self.tool_permissions.pending):
+                self.tool_permissions.expire(did)
         self.store.close()
         if self._owner_lock:
             self._owner_lock.close()
@@ -743,10 +757,7 @@ class FulcrumKernel:
                         source_seat=seat.id,
                     )
             for adapter in self._adapters.values():
-                try:
-                    adapter.on_stream_event(ev)
-                except Exception:
-                    pass
+                self._deliveries[adapter.name].submit(adapter.on_stream_event, ev, telemetry=True)
 
         def _on_complete(done_session: SessionRecord, final_text: str, is_error: bool) -> None:
             with self._dispatch_lock:
@@ -754,7 +765,7 @@ class FulcrumKernel:
                         or (done_session.source_adapter == "kernel" and done_session.task_id not in self._goal_callbacks)):
                     return
                 try:
-                    callback = _finish_turn(done_session, final_text, is_error)
+                    callback, goal_callback, safe_text = _finish_turn(done_session, final_text, is_error)
                 finally:
                     if self._active_session_by_seat.get(seat.id) is done_session:
                         self._active_session_by_seat.pop(seat.id)
@@ -763,6 +774,8 @@ class FulcrumKernel:
                             threading.Thread(target=self.submit_to_seat, kwargs=pending.popleft(), daemon=True,
                                              name=f"fulcrum-drain-{seat.id}").start()
                     self.event_bus.publish("seat.updated", self.seat_snapshot(seat.id))
+            if goal_callback:
+                goal_callback(safe_text, is_error)
             if callback:
                 self.submit_to_seat(**callback)
 
@@ -842,9 +855,7 @@ class FulcrumKernel:
             self.event_bus.publish("stream.event", done_ev.to_dict())
 
             goal_callback = self._goal_callbacks.pop(done_session.task_id, None)
-            if goal_callback:
-                goal_callback(safe_text, is_error)
-            elif done_session.source_adapter != "kernel":
+            if not goal_callback and done_session.source_adapter != "kernel":
                 self._emit_outbound(
                     OutboundMessage(
                         target_adapter=done_session.source_adapter,
@@ -887,7 +898,7 @@ class FulcrumKernel:
                     callback_chief=False,
                 )
 
-            return callback
+            return callback, goal_callback, safe_text
 
         try:
             if not os.path.isdir(work_dir):
@@ -935,7 +946,6 @@ class FulcrumKernel:
             with self._dispatch_lock:
                 if self._active_session_by_seat.get(seat_id) is not session:
                     return
-                self.runtime.stop_seat(seat_id)
                 self._active_session_by_seat.pop(seat_id)
                 # A reader may have completed while pause waited for submit to register.
                 session.status = "interrupted"
@@ -943,6 +953,7 @@ class FulcrumKernel:
                 pending = self._pending_by_seat[seat_id]
                 if pending:
                     threading.Thread(target=self.submit_to_seat, kwargs=pending.popleft(), daemon=True).start()
+            self.runtime.stop_seat(seat_id)
         self.event_bus.publish("seat.updated", self.seat_snapshot(seat_id))
 
     def stop_seat(self, seat_id: str) -> bool:
@@ -952,15 +963,16 @@ class FulcrumKernel:
         if active and active.source_adapter == "kernel":
             self.goals.pause(active.channel_id)
             return True
-        with self._launch_locks[seat_id], self._dispatch_lock:
-            self._active_session_by_seat.pop(seat_id, None)
+        with self._launch_locks[seat_id]:
+            with self._dispatch_lock:
+                self._active_session_by_seat.pop(seat_id, None)
+                for rec in self.store.list_sessions(seat_id=seat_id, limit=3):
+                    if rec.status in ("starting", "running", "warm_standby"):
+                        rec.status = "stopped"
+                        rec.last_step = "Stopped by owner"
+                        rec.updated_at = time.time()
+                        self.store.upsert_session(rec)
             stopped = self.runtime.stop_seat(seat_id)
-            for rec in self.store.list_sessions(seat_id=seat_id, limit=3):
-                if rec.status in ("starting", "running", "warm_standby"):
-                    rec.status = "stopped"
-                    rec.last_step = "Stopped by owner"
-                    rec.updated_at = time.time()
-                    self.store.upsert_session(rec)
         self.event_bus.publish("seat.updated", self.seat_snapshot(seat_id))
         return stopped or active is not None
 
@@ -1139,10 +1151,7 @@ class FulcrumKernel:
         self.event_bus.publish("message.outbound", msg.to_dict())
         adapter = self._adapters.get(msg.target_adapter)
         if adapter:
-            try:
-                adapter.send_message(msg)
-            except Exception:
-                pass
+            self._deliveries[adapter.name].submit(adapter.send_message, msg)
 
     def _broadcast_decision(self, envelope: Dict[str, Any]) -> None:
         kind = envelope.get("topic", "decision.created")
@@ -1158,10 +1167,7 @@ class FulcrumKernel:
                     seat_id=origin.seat_id, seat_name=origin.seat_name, kind="decision",
                     text=item.question + "\n建议 · " + item.recommend, metadata={"decision_id": item.decision_id}))
         for adapter in self._adapters.values():
-            try:
-                adapter.on_decision_event(kind, item)
-            except Exception:
-                pass
+            self._deliveries[adapter.name].submit(adapter.on_decision_event, kind, item)
 
     def _broadcast_audit(self, envelope: Dict[str, Any]) -> None:
         data = envelope.get("data") or {}
@@ -1179,7 +1185,4 @@ class FulcrumKernel:
             created_at=float(data.get("created_at") or time.time()),
         )
         for adapter in self._adapters.values():
-            try:
-                adapter.on_audit_event(entry)
-            except Exception:
-                pass
+            self._deliveries[adapter.name].submit(adapter.on_audit_event, entry)

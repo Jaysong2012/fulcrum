@@ -14,7 +14,10 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import stat
+import sys
+from pathlib import Path
 import subprocess
 import tempfile
 import threading
@@ -22,6 +25,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from unittest import mock
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from fulcrum.adapters.web import WebCockpitAdapter
@@ -29,7 +33,7 @@ from fulcrum.config import load_config, persist_config, write_json_secure
 from fulcrum.core.gateway import probe_endpoint
 from fulcrum.core.guardrails import check_tool_invocation, collect_protected_paths
 from fulcrum.core.orchestrator import FulcrumKernel
-from fulcrum.core.runtime import build_claude_permission_flags, build_codex_permission_flags
+from fulcrum.core.runtime import build_claude_permission_flags, build_codex_permission_flags, kill_process_group, stream_transcript
 from fulcrum.core.types import InboundMessage
 from fulcrum.core.worktree import WorktreeManager
 
@@ -332,6 +336,44 @@ class TestEndToEndScenarios(unittest.TestCase):
         finally:
             kernel.stop()
 
+    def test_claude_warm_watchdog_retires_a_handle_with_no_compatible_gateway(self):
+        from fulcrum.core.runtime import ClaudeCodeRuntime
+        h = mock.Mock()
+        h.lock = threading.Lock()
+        h.done_ev = threading.Event()
+        h.seat.gateway_id = ""
+        h.proc.poll.return_value = None
+        h.proc.stdin.closed = False
+        h.inflight_turns = 0
+        h.idle_since = 0
+        runtime = ClaudeCodeRuntime(mock.Mock(runtime={"idle_warm_sec":300}), mock.Mock())
+        runtime.gateway.select_active.side_effect = ValueError("No configured gateway supports claude-code")
+        with mock.patch("fulcrum.core.runtime.awake_clock", side_effect=[10, 16]):
+            runtime._idle_and_watchdog_loop(h)
+        self.assertTrue(h.done_ev.is_set())
+        h.proc.stdin.close.assert_called_once()
+
+    def test_terminal_process_group_and_transcript_limits(self):
+        proc = subprocess.Popen([sys.executable, "-c",
+            "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('ready',flush=True); time.sleep(20)"],
+            stdout=subprocess.PIPE, start_new_session=True)
+        try:
+            self.assertEqual(proc.stdout.readline(), b"ready\n")
+            kill_process_group(proc.pid)
+            self.assertEqual(proc.wait(timeout=2), -signal.SIGKILL)
+        finally:
+            proc.kill()
+            proc.wait()
+            proc.stdout.close()
+        path = Path(self._tmp.name, "stream.jsonl")
+        with stream_transcript(str(path), limit=80) as append:
+            for i in range(20):
+                append(json.dumps({"example": i}) + "\n")
+            append("x" * 200)
+        for segment in (path, path.with_suffix(".jsonl.1")):
+            self.assertLessEqual(segment.stat().st_size, 80)
+        self.assertEqual(json.loads(path.read_text().splitlines()[-1])["type"], "oversized_event")
+
     def test_l3_guardrails_secret_redaction_and_dangerous_cmd_block(self):
         kernel = self._make_kernel()
         try:
@@ -567,6 +609,21 @@ class TestEndToEndScenarios(unittest.TestCase):
             hook_path = os.path.join(run_dir, ".claude", "l3_pretool_hook.py")
             self.assertIn("PreToolUse", settings_obj.get("hooks", {}))
             self.assertTrue(os.path.isfile(hook_path))
+            malformed = subprocess.run([hook_path], input="[]", text=True, capture_output=True, timeout=5)
+            self.assertEqual(malformed.returncode, 2)
+            for command in ("git push origin main --force", "git push -f", "echo ok && rm -f -r /",
+                            "CHECK=1 rm -fr ~", 'sh -c "rm -f -r /"'):
+                with self.subTest(command=command):
+                    self.assertIsNotNone(check_tool_invocation("Bash", {"command":command}, protected))
+            self.assertIsNone(check_tool_invocation("Bash", {"command":"git push origin feature --force"}, protected))
+            reports = kernel.config.reports_dir
+            report = {"file_path": os.path.join(reports, "job", "report.md")}
+            self.assertTrue(check_tool_invocation("Read", report, protected))
+            self.assertIsNone(check_tool_invocation("Read", report, protected, readable_reports=reports))
+            self.assertTrue(check_tool_invocation("Write", report, protected, readable_reports=reports))
+            for secret in (kernel.config.db_path, kernel.config.db_path + "-wal", ".env", "~/.aws/credentials"):
+                self.assertTrue(check_tool_invocation("Read", {"file_path":secret}, protected, cwd=self.ws_dir))
+            self.assertIsNone(check_tool_invocation("Read", {"file_path":".env.example"}, protected, cwd=self.ws_dir))
             blocked_hook = subprocess.run(
                 [hook_path],
                 input=json.dumps({"tool_name": "Read", "tool_input": {"file_path": kernel.config.config_path}}),
@@ -617,7 +674,20 @@ class TestEndToEndScenarios(unittest.TestCase):
             self.assertEqual(refused.exception.code, 409)
             self.assertTrue(json.load(refused.exception)["error"])
             self.assertTrue(os.path.isfile(dirty_file))
+            _, dirty_tree = wt.snapshot(wt_path)
             os.unlink(dirty_file)
+            wt._git(repo_dir, "gc", "--prune=now")
+            self.assertEqual(wt._git(repo_dir, "show", f"{dirty_tree}:unreviewed.txt"), b"Review this delivery first")
+            fork, base = wt.snapshot(wt_path)
+            _, child_path, _ = wt.prepare("child", repo_dir, "feat/child", base_ref=fork)
+            Path(child_path, "commit.txt").write_text("tracked")
+            wt._git(child_path, "add", "commit.txt")
+            wt._git(child_path, "commit", "-m", "worker commit")
+            head, child_tree = wt.snapshot(child_path)
+            wt.integrate_snapshot(dict(parent_worktree=wt_path, worktree_path=child_path, fork_head=fork, fork_tree=base),
+                                  head, child_tree)
+            self.assertEqual(wt._git(wt_path, "rev-parse", "HEAD").decode().strip(), head)
+            wt.cleanup("child", {"child": {"worktree_path":child_path, "repo_path":repo_dir}})
             with opener.open(del_req, timeout=5) as resp:
                 res_del = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(res_del["ok"])

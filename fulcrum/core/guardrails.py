@@ -21,10 +21,6 @@ _SECRET_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = (
 # High-risk shell operations blocked programmatically under L3 guardrails
 _DANGEROUS_CMD_RULES: Tuple[Tuple[str, re.Pattern], ...] = (
     (
-        "force_push_protected_branch",
-        re.compile(r"\bgit\s+push\b[^\n]*(?:--force(?:-with-lease)?|\s-f\b)[^\n]*\b(?:main|master)\b", re.I),
-    ),
-    (
         "destructive_root_or_home_rm",
         re.compile(r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+(?:/(?:\s|$)|~(?:/|\s|$)|\$HOME(?:/|\s|$))"),
     ),
@@ -46,6 +42,8 @@ _SENSITIVE_FILE_SUFFIXES = (
     "/.claude/runtime_gateway_settings.json",
     "/.fulcrum/config.json",
     "/.fulcrum/gateway_state.json",
+    "/.env",
+    "/.aws/credentials",
     "/.ssh/id_rsa",
     "/.ssh/id_ed25519",
     "/.ssh/id_ecdsa",
@@ -101,6 +99,32 @@ def _without_cli_config(command: str, config_path: str) -> str:
     return " ".join(words[:prefix] + words[prefix + 2:])
 
 
+def _shell_commands(command: str):
+    """Inspect simple command segments and literal shell -c arguments without executing them."""
+    pending = [command]
+    while pending:
+        lexer = shlex.shlex(pending.pop(), posix=True, punctuation_chars=";&|()<>" + "\n")
+        lexer.whitespace = " \t\r"
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        words = []
+        try:
+            for token in lexer:
+                if token and all(c in ";&|()<>\n" for c in token):
+                    if words:
+                        yield words
+                    words = []
+                elif words or not re.fullmatch(r"[A-Za-z_]\w*=.*", token, re.DOTALL):
+                    words.append(token)
+                    if (len(words) >= 3 and os.path.basename(words[0]) in ("sh", "bash", "zsh", "dash")
+                            and words[-2].startswith("-") and "c" in words[-2][1:]):
+                        pending.append(token)
+            if words:
+                yield words
+        except ValueError:
+            continue
+
+
 def check_dangerous_command(
     command_text: str, protected_paths: Iterable[str] = (), *, cwd: str = ""
 ) -> Optional[Tuple[str, str]]:
@@ -115,27 +139,31 @@ def check_dangerous_command(
             return rule_id, match.group(0)[:140]
     if any(path and os.path.abspath(os.path.expanduser(path)) in inspected for path in paths):
         return "read_fulcrum_secrets_file", inspected.strip()[:140]
-    if any(suffix in inspected for suffix in _SENSITIVE_FILE_SUFFIXES):
-        return "read_fulcrum_secrets_file", inspected.strip()[:140]
-    try:
-        words = shlex.split(inspected)
-    except ValueError:
-        words = []
-    if words:
+    for words in _shell_commands(inspected):
         program = os.path.basename(words[0])
         args = words[1:]
+        if program == "git" and "push" in args:
+            push = args[args.index("push") + 1:]
+            forced = any(a == "-f" or a == "--force" or a.startswith("--force-with-lease") for a in push)
+            refs = [a for a in push if not a.startswith("-")][1:]
+            for ref in refs:
+                destination = ref.lstrip("+").split(":")[-1].removeprefix("refs/heads/")
+                if (forced or ref.startswith("+")) and destination in ("main", "master"):
+                    return "force_push_protected_branch", inspected[:140]
+            if forced and (not refs or "--all" in push or "--mirror" in push):
+                return "force_push_protected_branch", inspected[:140]
         flags = "".join(a[1:] for a in args if a.startswith("-") and not a.startswith("--"))
         recursive = "r" in flags.lower() or "--recursive" in args
         forced = "f" in flags or "--force" in args
         destructive = (program == "rm" and recursive and forced) or (program == "find" and "-delete" in args)
-        for arg in args:
+        for arg in words:
             if not arg or arg.startswith("-"):
                 continue
             path = os.path.join(cwd, os.path.expanduser(arg))
             if destructive and (arg.rstrip("/") in ("$HOME", "${HOME}") or
                                 os.path.realpath(path) in ("/", os.path.realpath(os.path.expanduser("~")))):
                 return "destructive_root_or_home_delete", inspected[:140]
-            if ("/" in arg or os.path.lexists(path)) and check_protected_file_path(path, paths):
+            if check_protected_file_path(path, paths):
                 return "read_fulcrum_secrets_file", inspected[:140]
     return None
 
@@ -153,7 +181,10 @@ def check_protected_file_path(
         if path.replace("\\", "/").endswith(_SENSITIVE_FILE_SUFFIXES):
             return "read_fulcrum_secrets_file", raw[:140]
     for protected in protected_paths:
-        if protected and actual == os.path.realpath(os.path.expanduser(protected)):
+        if not protected:
+            continue
+        target = os.path.realpath(os.path.expanduser(protected))
+        if actual == target or actual.startswith(target + os.sep):
             return "read_fulcrum_secrets_file", raw[:140]
     return None
 
@@ -162,11 +193,23 @@ def check_tool_invocation(
     tool_name: str,
     tool_input: Optional[Dict[str, Any]],
     protected_paths: Iterable[str] = (),
-    *, cwd: str = "",
+    *, cwd: str = "", readable_reports: str = "",
 ) -> Optional[Tuple[str, str]]:
     """Inspects both shell commands AND structured file-tool inputs against L3 guardrails."""
     inp = tool_input if isinstance(tool_input, dict) else {}
     cmd_str = str(inp.get("command") or inp.get("cmd") or "")
+    if readable_reports:
+        read_command = cmd_str
+        if cmd_str:
+            try:
+                wrapped = shlex.split(cmd_str)
+            except ValueError:
+                wrapped = []
+            if len(wrapped) == 3 and os.path.basename(wrapped[0]) in ("bash", "sh", "zsh") and wrapped[1] in ("-c", "-lc"):
+                read_command = wrapped[2]
+        if tool_name == "Read" or (_LITERAL_COMMAND.fullmatch(read_command)
+                                   and shlex.split(read_command)[:1] in (["cat"], ["head"], ["tail"], ["wc"])):
+            protected_paths = [p for p in protected_paths if p != readable_reports]
     if cmd_str:
         hit = check_dangerous_command(cmd_str, protected_paths=protected_paths, cwd=cwd)
         if hit:
@@ -197,12 +240,13 @@ def collect_protected_paths(config: Any) -> List[str]:
         paths.append(os.path.abspath(os.path.expanduser(cfg_path)))
     data_dir = getattr(config, "data_dir", "") or ""
     if data_dir:
-        paths.append(os.path.abspath(os.path.join(os.path.expanduser(data_dir), "gateway_state.json")))
-        paths.append(os.path.abspath(os.path.join(os.path.expanduser(data_dir), "config.json")))
+        for name in ("gateway_state.json", "config.json", "fulcrum.db", "fulcrum.db-wal",
+                     "fulcrum.db-shm", "fulcrum.db-journal", "reports"):
+            paths.append(os.path.abspath(os.path.join(os.path.expanduser(data_dir), name)))
     return list(dict.fromkeys(paths))
 
 
-def write_claude_pretool_hook(claude_dir: str, protected_paths: Iterable[str] = ()) -> str:
+def write_claude_pretool_hook(claude_dir: str, protected_paths: Iterable[str] = (), *, readable_reports: str = "") -> str:
     """
     Writes a self-contained stdlib Python PreToolUse hook into `<run_dir>/.claude/l3_pretool_hook.py`.
     Claude Code invokes this synchronously BEFORE executing any tool; exit code 2 blocks execution
@@ -216,16 +260,17 @@ def write_claude_pretool_hook(claude_dir: str, protected_paths: Iterable[str] = 
         "#!/usr/bin/env python3\n"
         "import json, os, sys\n"
         f"sys.path.insert(0, {json.dumps(repo_root)})\n"
-        "from fulcrum.core.guardrails import check_tool_invocation\n"
         "try:\n"
+        "    from fulcrum.core.guardrails import check_tool_invocation\n"
         "    payload = json.load(sys.stdin)\n"
+        "    name, inputs = payload['tool_name'], payload['tool_input']\n"
+        "    if not isinstance(name, str) or not name or not isinstance(inputs, dict):\n"
+        "        raise ValueError('invalid tool request')\n"
+        f"    hit = check_tool_invocation(name, inputs, protected_paths={protected_json}, "
+        f"cwd=payload.get('cwd') or os.getcwd(), readable_reports={readable_reports!r})\n"
         "except Exception:\n"
-        "    sys.exit(0)\n"
-        "if not isinstance(payload, dict):\n"
-        "    sys.exit(0)\n"
-        "tname = str(payload.get('tool_name') or '')\n"
-        "tinput = payload.get('tool_input') if isinstance(payload.get('tool_input'), dict) else {}\n"
-        f"hit = check_tool_invocation(tname, tinput, protected_paths={protected_json}, cwd=payload.get('cwd') or os.getcwd())\n"
+        "    sys.stderr.write('L3 guardrail could not validate this tool request.\\n')\n"
+        "    sys.exit(2)\n"
         "if hit:\n"
         "    sys.stderr.write(f'L3 guardrail blocked {hit[0]}: {hit[1]}\\n')\n"
         "    sys.exit(2)\n"

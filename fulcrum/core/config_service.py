@@ -244,6 +244,8 @@ class ConfigService:
                     paths = prepare_gateway_runtimes(candidate, selected)
         with k._dispatch_lock:
             item = k.store.get_decision(decision_id)
+            if item and any(link.get("kind") == "tool_permission" for link in item.links):
+                return k.tool_permissions.resolve(item, answer)
             change = next((v for v in item.links if v.get("kind") == "config_change"), None) if item else None
             if change and item.status != "pending":
                 raise ValueError("此配置变更已经签批。")

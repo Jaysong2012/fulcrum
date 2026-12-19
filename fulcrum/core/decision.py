@@ -111,10 +111,13 @@ class DecisionCenter:
         actor: str = "owner",
         notify_chief: bool = True,
         config_handled: bool = False,
+        tool_handled: bool = False,
     ) -> DecisionItem:
         existing = self.store.get_decision(decision_id)
         if not existing:
             raise KeyError(f"Decision not found: {decision_id}")
+        if not tool_handled and any(link.get("kind") == "tool_permission" for link in existing.links):
+            raise ValueError("请通过正在运行的内核签批 CLI 工具请求。")
         if not config_handled and any(link.get("kind") == "config_change" for link in existing.links):
             raise ValueError("请通过运行中的内核签批配置变更。")
         if status not in ("resolved", "rejected") or not resolution.strip():
@@ -149,16 +152,16 @@ class DecisionCenter:
 
     def format_todo_markdown(self) -> str:
         pending = self.list_decisions(status="pending")
-        lines = ["🎯 **Pending Decisions (Inbox Zero)**"]
+        lines = ["**待决事项**"]
         if not pending:
-            lines.append("\n🎉 **0 pending decisions.** All ongoing work is handled autonomously by the fleet.")
+            lines.append("\n当前没有需要你答复的事项。")
             return "\n".join(lines)
 
-        lines.append(f"\n🟠 **{len(pending)} item(s) awaiting your sign-off**:")
+        lines.append(f"\n有 {len(pending)} 项需要你答复。")
         for idx, item in enumerate(pending, 1):
             lines.append(f"\n**{idx}. {item.title}** (`{item.decision_id}`)")
-            lines.append(f"   - **Question**: {item.question}")
-            lines.append(f"   - **✅ Recommended (1)**: {item.recommend}")
+            lines.append(f"   - **问题**　 {item.question}")
+            lines.append(f"   - **建议**　 {item.recommend}")
             if item.alternatives:
-                lines.append(f"   - **🔀 Alternative (2)**: {item.alternatives}")
+                lines.append(f"   - **其他选择**　 {item.alternatives}")
         return "\n".join(lines)

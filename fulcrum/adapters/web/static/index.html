@@ -236,7 +236,7 @@
                 <select id="set-permission-mode">
                   <option value="safe">🛡️ Safe (Workspace-Write Sandbox / AcceptEdits)</option>
                   <option value="read_only">👀 Read-Only (Plan / Read-Only Sandbox)</option>
-                  <option value="full_auto">⚠️ Full-Auto (Bypass Approvals — Trusted Sandbox Only)</option>
+                  <option value="full_auto" selected>Full Auto（默认，跳过 CLI 权限询问）</option>
                 </select>
               </label>
               <label class="checkbox-row">
@@ -322,11 +322,11 @@
   <div id="auth-modal" class="modal hidden">
     <div class="modal-card">
       <h3>Fulcrum Cockpit Authentication</h3>
-      <p class="muted">Enter the <code>adapters.web.auth_token</code> from your local <code>config.json</code>.</p>
-      <input type="password" id="auth-token-input" placeholder="Paste bearer token..." />
+      <p class="muted">从本机 <code>config.json</code> 复制 <code>adapters.web.auth_token</code>，粘贴到下方。</p>
+      <input type="password" id="auth-token-input" placeholder="粘贴 Web 连接令牌" />
       <div class="modal-actions">
-        <button class="btn-ghost" id="auth-cancel">Cancel</button>
-        <button class="btn-primary" id="auth-save">Save & Connect</button>
+        <button class="btn-ghost" id="auth-cancel">取消</button>
+        <button class="btn-primary" id="auth-save">保存并连接</button>
       </div>
     </div>
   </div>

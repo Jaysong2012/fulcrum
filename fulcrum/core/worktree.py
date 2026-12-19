@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import subprocess
@@ -125,6 +126,11 @@ class WorktreeManager:
             raise RuntimeError(res.stderr.decode(errors="replace").strip() or f"git {args[0]} failed")
         return res.stdout
 
+    @staticmethod
+    def _snapshot_refs(path):
+        key = hashlib.sha256(os.fsencode(os.path.realpath(path))).hexdigest()
+        return f"refs/fulcrum/snapshots/{key}/"
+
     def snapshot(self, path: str) -> Tuple[str, str]:
         """Capture the visible files, including untracked additions, without changing the real index."""
         head = self._git(path, "rev-parse", "HEAD").decode().strip()
@@ -137,7 +143,24 @@ class WorktreeManager:
             env = dict(_git_env(), GIT_INDEX_FILE=index)
             self._git(path, "add", "-A", "--", ".", env=env)
             tree = self._git(path, "write-tree", env=env).decode().strip()
+        # Use shared refs: older Git versions prune objects referenced only by linked-worktree refs.
+        for oid in {head, tree}:
+            self._git(path, "update-ref", self._snapshot_refs(path) + oid, oid)
         return head, tree
+
+    def integrate_snapshot(self, child: dict, head: str, tree: str) -> None:
+        parent = child["parent_worktree"]
+        base = child["fork_tree"]
+        # Keep worker commits when the parent is still at the exact clean fork.
+        fork = child.get("fork_head")
+        if (fork and fork != head and self._git(parent, "rev-parse", "HEAD").decode().strip() == fork
+                and self._git(parent, "rev-parse", "HEAD^{tree}").decode().strip() == base
+                and not self._git(parent, "status", "--porcelain")
+                and not self._git(child["worktree_path"], "status", "--porcelain")
+                and self._git(parent, "merge-base", fork, head).decode().strip() == fork):
+            self._git(parent, "merge", "--ff-only", head)
+        else:
+            self.apply_tree_delta(parent, base, tree)
 
     def apply_tree_delta(self, path: str, base: str, result: str) -> None:
         patch = self._git(path, "diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv",
@@ -174,12 +197,18 @@ class WorktreeManager:
             repo_path = info.get("repo_path") or ""
             if wt_path and os.path.exists(wt_path):
                 git_dir = repo_path if (repo_path and os.path.isdir(repo_path)) else wt_path
+                common = os.fsdecode(self._git(wt_path, "rev-parse", "--git-common-dir").rstrip(b"\n"))
+                common = os.path.abspath(os.path.join(wt_path, common))
+                refs = self._snapshot_refs(wt_path)
                 cmd = ["git", "-C", git_dir, "worktree", "remove"]
                 if force:
                     cmd.append("--force")
                 res = subprocess.run([*cmd, wt_path], capture_output=True, text=True, env=_git_env(), timeout=20)
                 if res.returncode != 0:
                     raise RuntimeError(f"Failed removing worktree {wt_path}: {res.stderr.strip()}")
+                deletes = self._git(common, "for-each-ref", "--format=delete %(refname)", refs)
+                if deletes:
+                    self._git(common, "update-ref", "--stdin", data=deletes)
                 wt_parent = os.path.dirname(os.path.abspath(wt_path))
                 if os.path.isdir(wt_parent) and not os.listdir(wt_parent):
                     try:
