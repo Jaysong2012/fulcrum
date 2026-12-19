@@ -489,3 +489,45 @@ button { font-family: inherit; }
   .grid-form { grid-template-columns: 1fr; }
   .span-2 { grid-column: span 1; }
 }
+
+.goal-panel { width: 100%; max-width: 1100px; margin-inline: auto; }
+.goal-panel h2 { margin: 28px 0 12px; font-size: 17px; }
+.grid-form textarea {
+  width: 100%; min-width: 0; resize: vertical; padding: 10px;
+  background: var(--bg); color: var(--text); border: 1px solid var(--border);
+  border-radius: 7px; font: inherit; line-height: 1.5;
+}
+.goal-card header, .goal-card footer { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.goal-card header strong { flex: 1; min-width: 10ch; font-size: 15px; }
+.goal-card footer { margin-top: 14px; align-items: center; }
+.goal-card footer small { flex: 1; }
+.goal-card small { color: var(--muted); }
+.goal-card, .goal-text { overflow-wrap: anywhere; }
+.goal-text { white-space: pre-wrap; line-height: 1.6; margin-block: 8px; }
+.goal-card details { margin-top: 12px; }
+.goal-card summary { color: var(--muted); cursor: pointer; }
+.goal-card li { padding: 5px; }
+.worker-field { grid-column: span 3; }
+.worker-prompt { grid-column: 1 / -1; }
+.worker-row > * { min-width: 0; }
+#mobile-menu, #menu-backdrop { display: none; }
+@media (max-width: 720px) {
+  .shell, .shell.no-telemetry { display: block; height: 100dvh; }
+  .workspace { height: 100dvh; }
+  #mobile-menu { display: inline-block; }
+  .sidebar { display: none; }
+  .menu-open .sidebar { display: flex; position: fixed; inset: 0 auto 0 0; width: min(290px, 82vw); z-index: 12; }
+  .menu-open #menu-backdrop { display: block; position: fixed; inset: 0; background: #0009; border: 0; z-index: 11; }
+  .topbar { justify-content: flex-start; gap: 10px; padding: 8px 12px; height: auto; min-height: 52px; flex-wrap: wrap; }
+  .panel-pad { padding: 14px; }
+  .worker-row { grid-template-columns: repeat(2, minmax(0,1fr)); }
+  .worker-field { grid-column: span 1; }
+  .pill { overflow-wrap: anywhere; }
+  .modal-card { width: min(390px, 94vw); }
+}
+.inventory { margin-top: 16px; overflow-wrap: anywhere; }
+.inventory summary { cursor: pointer; }
+#seat-inventory > div { padding: 12px 0; line-height: 1.6; border-bottom: 1px solid var(--border); }
+
+#goal-report { width: min(48rem, 90vw); max-height: 80vh; overflow: auto; }
+#goal-report::backdrop { background: rgba(0, 0, 0, .5); }

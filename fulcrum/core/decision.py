@@ -64,10 +64,22 @@ class DecisionCenter:
         context: str = "",
         decision_id: str = "",
         source_seat: str = "chief",
+        source_task_id: str = "",
         links: Optional[List[Dict[str, str]]] = None,
     ) -> DecisionItem:
         now = time.time()
         did = _slug(decision_id) if decision_id else new_id("dec")
+        links = list(links or [])
+        if not all(isinstance(link, dict) for link in links):
+            raise ValueError("Decision links must be objects")
+        if any("source_task_id" in link for link in links):
+            raise ValueError("Specify the originating session with source_task_id")
+        if source_task_id:
+            origin = self.store.get_session(source_task_id)
+            if not origin or origin.source_adapter == "kernel":
+                raise ValueError("Standalone decision requires a channel session")
+            source_seat = origin.seat_id
+            links.append({"source_task_id": origin.task_id})
         item = DecisionItem(
             decision_id=did,
             title=title.strip(),
@@ -82,7 +94,11 @@ class DecisionCenter:
             created_at=now,
             updated_at=now,
         )
-        self.store.upsert_decision(item)
+        if not self.store.upsert_decision(item, create_only=True):
+            existing = self.store.get_decision(did)
+            if existing and existing.question == item.question and existing.links == item.links:
+                return existing
+            raise ValueError("Decision ID already belongs to another request")
         self.event_bus.publish("decision.created", item.to_dict())
         return item
 
@@ -93,14 +109,16 @@ class DecisionCenter:
         resolution: str,
         status: str = "resolved",
         actor: str = "owner",
+        notify_chief: bool = True,
     ) -> DecisionItem:
         existing = self.store.get_decision(decision_id)
         if not existing:
             raise KeyError(f"Decision not found: {decision_id}")
-        existing.status = status if status in ("resolved", "rejected") else "resolved"
+        if status not in ("resolved", "rejected") or not resolution.strip():
+            raise ValueError("A decision requires a resolution and a resolved or rejected status")
+        existing.status = status
         existing.resolution = resolution.strip()
         existing.updated_at = time.time()
-        self.store.upsert_decision(existing)
 
         audit = AuditLogEntry(
             audit_id=new_id("l2r"),
@@ -113,7 +131,9 @@ class DecisionCenter:
             links=existing.links,
             created_at=time.time(),
         )
-        self.store.append_audit(audit)
+        notify = notify_chief and not any(link.get("goal_id") for link in existing.links)
+        if not self.store.finish_decision(existing, audit, notify=notify):
+            raise ValueError("This decision has already been answered")
         self.event_bus.publish("decision.resolved", existing.to_dict())
         self.event_bus.publish("audit.created", audit.to_dict())
         return existing

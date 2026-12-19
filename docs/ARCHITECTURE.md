@@ -1,16 +1,20 @@
 # Fulcrum Architecture Design
 
-## 1. Design Philosophy
+## 1. Design Philosophy: Personal Chief-of-Staff Kernel
 
-Fulcrum treats local coding CLIs not as disposable one-shot commands, but as **managed long-lived agent processes** scheduled by a minimal, durable kernel:
+As local coding CLIs become capable autonomous executors, the primary bottleneck shifts from single-agent competence to **human attention**. Fulcrum is an Agent Kernel built around three architectural bets:
 
-1. **Kernel / Adapter Separation**: The kernel owns session state, worktree isolation, LLM gateway resilience, and L1/L2/L3 decision governance. Channels (Web UI, IM bots, future Mesh hubs) are thin `ChannelAdapter` plugins communicating through normalized dataclasses (`InboundMessage`, `OutboundMessage`, `StreamEvent`, `DecisionItem`, `AuditLogEntry`).
-2. **Single Source of Truth (SQLite WAL)**: Every session, message, L2 decision, L1 audit record, and telemetry event is persisted in local SQLite WAL (`~/.fulcrum/fulcrum.db`). Any number of parallel adapters observe the exact same state via the in-process `EventBus`.
-3. **Zero-Friction Deployment**: Zero third-party Python or Node build dependencies in core, making it trivial to deploy on macOS laptops, headless Linux boxes, or isolated environments.
+1. **Exception-Driven Delegation over Terminal Babysitting.** The owner delegates an objective and authority boundary to a personal assistant (`fleet.chief`). Within that scope, the assistant decomposes work, assigns specialized seats, carries repository changes forward across sequential batches (`feat/<goal_id>`), handles recoverable failures, and verifies deliverables quietly (L1). It interrupts the owner only for reserved decisions or additional authorization (L2 Inbox Zero), with L3 checks for recognized high-risk actions.
+2. **BYO-CLI + BYO-Gateway.** Rather than re-implementing agent tool loops, Fulcrum schedules native Claude Code and OpenAI Codex CLI processes directly—inheriting their sandboxes, prompt caching, and native tools—while adding an ordered N-gateway failover pool that absorbs rate limits, hourly quota walls, and disguised HTTP 200 quota banners.
+3. **One Durable Kernel, Pluggable Channels.** SQLite in WAL mode stores goal state, worktree references, decisions, and undelivered decision continuations. Worker reports live under `~/.fulcrum/reports/<job_id>/report.md`. Web is the built-in cockpit; any `ChannelAdapter` (such as future WeChat or Feishu mobile integrations) automatically gains `/goal`, `/goals`, `/approve`, `/reject`, deduplicated L2 prompts, and final delivery notifications without duplicating orchestration logic. [Goal state machine and capability inventory (Chinese)](ASSISTANT_KERNEL.zh-CN.md)
+
+- **Lock-free I/O scheduling.** Seat reservations and goal transitions occur atomically under the kernel lock; Git worktree preparation and CLI subprocess spawning execute outside the lock with `GIT_TERMINAL_PROMPT=0` so repository I/O never stalls the control plane.
+- **Goal worktree continuity.** Sequential tasks on the same repository within a goal share its worktree and `feat/<goal_id>` branch so uncommitted and committed changes carry forward; concurrent tasks start in separate worktrees from the same snapshot. Before the next planning turn the kernel applies each child’s delta to the primary worktree. A conflict keeps both copies and requires an integration work order before delivery.
+- **Bounded long-task context.** Complete worker outputs persist to `report.md` (`0600`), while older or oversized reports are compacted with file pointers in the assistant's planning context.
 
 ---
 
-## 2. 4-State Sticky Session Machine (`fulcrum/core/runtime.py`)
+## 2. Claude Code conversational sessions (`fulcrum/core/runtime.py`)
 
 ```text
                 ┌───────────────┐
@@ -24,32 +28,32 @@ Fulcrum treats local coding CLIs not as disposable one-shot commands, but as **m
                         │ result (queued_turn_count == 0)
                         ▼
                 ┌───────────────┐   follow-up < 5 min
-                │ warm_standby  │──────────────────────▶ running (<100ms, hot cache)
+                │ warm_standby  │──────────────────────▶ running (reuse process)
                 │  (0..300s)    │
                 └───────┬───────┘
-                        │ idle >= 300s (process exits, 0 MB RAM)
+                        │ idle >= 300s (release idle CLI process)
                         ▼
                 ┌───────────────┐   follow-up < 90 min & < 4MB / 35 turns
                 │  sticky_idle  │────────────────────────────────────────▶ --resume
                 └───────┬───────┘
-                        │ idle > 90m OR >= 4MB/35 turns OR /new
+                        │ expired window, size/turn limit reached, or /new
                         ▼
-                   clean rollover (carryover summary if oversized)
+                   new session (may carry over last result preview)
 ```
 
-Key invariants:
-- **Work-order isolation**: Non-conversational tasks dispatched by Chief (`conversational=False`) never get hijacked by subsequent conversational chats on the same seat.
-- **Channel isolation**: Sticky sessions are scoped by `(seat_id, channel_id)` so separate chats never cross-contaminate.
-- **Coalesced `live_inject` safety**: When Claude Code coalesces a mid-turn injected message into the current turn, it emits a single `result` with `queued_turn_count: 0`. Fulcrum synchronizes `inflight_turns` directly against `queued_turn_count`, eliminating hung-turn deadlocks.
+The diagram uses the default time and size limits.
+
+- **Work orders.** A dispatched task has `conversational=False`. A chat arriving while that task is busy queues on the seat.
+- **Channel matching.** The orchestrator looks for reusable conversations by seat and channel ID. Adapters sharing a kernel should use distinct channel IDs.
+- **Follow-ups.** When a Claude result supplies `queued_turn_count`, the driver uses it to update the number of in-flight turns. Codex queues follow-ups and attempts to resume using the saved thread ID.
 
 ---
 
-## 3. Dual-Gateway High Availability (`fulcrum/core/gateway.py`)
+## 3. Ordered gateway pool (`fulcrum/core/gateway.py`)
 
-- **Standard errors**: HTTP 429, 500/502/503/504, connection timeouts, process crashes.
-- **Synthetic HTTP 200 quota banners**: Some enterprise/proxy gateways return `HTTP 200 OK` (`is_error=false`) with synthetic message IDs (`cost-quota-*`) or short rate-limit banners. Fulcrum intercepts these exclusively on synthetic IDs or short replies (`<= 160` chars), guaranteeing zero false positives on normal engineering reports.
-- **Smart hourly cooldown**: Hourly quota walls keep `/v1/models` returning `200 OK` mid-hour. Fulcrum computes cooldown directly until `:00:15` of the next hour before probing and failing back.
-- **Mid-turn checkpoint resume**: On mid-turn interruption (`num_turns > 1`), Fulcrum switches to `backup`, resumes the existing session, and instructs the agent to continue directly from completed tool calls.
+- **Error detection.** The drivers look for rate-limit, server and connection errors reported by the CLI. The Claude driver also recognizes certain synthetic message IDs and known quota banners in short successful responses.
+- **Cooldown.** Automatic mode selects a protocol-compatible alternative from the ordered pool when a failure is recognized. An hourly-quota signal sets cooldown to the later of two minutes from detection and 15 seconds past the next hour. Gateway selection can probe a higher-priority endpoint after cooldown.
+- **Retry.** A runtime can retry a turn once after a gateway switch. Claude can resume if it finds the saved transcript and includes a continuation instruction after a mid-turn interruption. Codex starts a fresh turn on failover.
 
 ---
 
@@ -57,14 +61,12 @@ Key invariants:
 
 | Tier | Scope | Channel Projection |
 |---|---|---|
-| **L1 Autonomous** | Read-only research, isolated worktree edits/tests, PR creation, low-risk reversible flows | Quietly written to `audit_logs` + broadcast to Web `L1 Autonomous Log` & muted IM audit channel |
-| **L2 Escalation** | Production deploys/rollbacks, irreversible DB/config mutations, multi-option trade-offs, external deadline commitments | Written to `decisions` (`status=pending`) + highlighted in Web `Pending Decisions` & `/todo`; one-click resolve removes from queue |
-| **L3 Hard Guard** | Credential/privacy leaks, force-push protected branches, bypassing verification, untrusted prompt injection | Strictly forbidden regardless of sender |
+| **L1 audit** | An agent or operator records an action and its rationale | Stored in `audit_logs` and exposed to the cockpit and adapter hooks |
+| **L2 decision** | An agent or operator requests a decision, for example before a deployment | Listed in the cockpit and `/todo`. Resolving it saves the decision and an audit entry |
+| **L3 guardrails** | Claude PreToolUse denies matching tool calls and feeds the reason back to the model. Codex stream monitoring observes reported operations. Native permissions and OS sandboxing determine isolation | The kernel records an L3 audit, scrubs recognized secrets from transcripts/logs, returns goal worker failures to the assistant, and escalates standalone sessions terminated by the Codex monitor to L2 |
 
 ---
 
-## 5. Multi-Node Mesh Extension Path (Planned v0.3)
+## 5. Proposed multi-node federation
 
-Because `BaseAgentRuntime` and `ChannelAdapter` are already decoupled via `EventBus` and `types.py`:
-- A **remote worker node** can expose its local `FulcrumKernel` over an outbound authenticated WebSocket tunnel to a central **Fulcrum Hub**.
-- Each node registers its `node_name`, available seats, and workspace tags; the Web Cockpit gains a node selector without changing any core session, gateway, or decision code.
+Version 0.4.0 runs one kernel per workstation. The proposed design would let a remote worker node register its name, seats and workspace tags with a central hub over an authenticated WebSocket connection. This would allow one cockpit to select among several workstations.

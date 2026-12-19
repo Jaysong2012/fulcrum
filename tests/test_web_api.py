@@ -96,6 +96,12 @@ class TestWebCockpitAPI(unittest.TestCase):
         _, ov2 = self._req("GET", "/api/overview")
         self.assertEqual(ov2["fleet"]["pending_decisions_count"], 0)
 
+    def test_remote_listener_requires_token(self):
+        adapter = WebCockpitAdapter(self.kernel, {"host": "0.0.0.0", "port": 0, "auth_token": ""})
+        self.addCleanup(adapter.stop)
+        with self.assertRaisesRegex(ValueError, "adapters.web.auth_token"):
+            adapter.start(self.kernel.handle_inbound)
+
     def test_preflight_settings_solo_chief_and_gateway_crud(self):
         # Preflight reports missing LLM gateway initially (default placeholder key is empty)
         st, pf = self._req("GET", "/api/preflight")

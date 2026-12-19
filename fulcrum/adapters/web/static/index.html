@@ -8,7 +8,8 @@
 </head>
 <body>
   <div id="app" class="shell">
-    <aside class="sidebar">
+    <button id="menu-backdrop" aria-label="关闭导航"></button>
+    <aside class="sidebar" id="navigation">
       <div class="brand">
         <div class="brand-mark">⚡</div>
         <div>
@@ -18,26 +19,31 @@
         <span class="conn-dot" id="sse-dot" title="Realtime SSE status"></span>
       </div>
 
+      <button class="nav-item active" data-view="goals" id="nav-goals">
+        <span class="nav-icon">🎯</span>
+        <span class="nav-title">我的委托</span>
+        <span class="badge badge-warn hidden" id="badge-goals">0</span>
+      </button>
       <div class="nav-section">
-        <div class="nav-label">AGENT FLEET</div>
+        <div class="nav-label">席位对话 (DIRECT SEATS)</div>
         <div id="seat-list" class="nav-list"></div>
       </div>
 
       <div class="nav-section">
-        <div class="nav-label">GOVERNANCE & INFRA</div>
+        <div class="nav-label">治理与基建 (GOVERNANCE)</div>
         <div class="nav-list">
           <button class="nav-item" data-view="decisions" id="nav-decisions">
             <span class="nav-icon">🟠</span>
-            <span class="nav-title">Pending Decisions</span>
+            <span class="nav-title">决策与授权</span>
             <span class="badge badge-warn hidden" id="badge-decisions">0</span>
           </button>
           <button class="nav-item" data-view="audits" id="nav-audits">
             <span class="nav-icon">🟢</span>
-            <span class="nav-title">L1 Autonomous Log</span>
+            <span class="nav-title">L1 自治审计</span>
           </button>
           <button class="nav-item" data-view="gateway" id="nav-gateway">
             <span class="nav-icon">🌐</span>
-            <span class="nav-title">LLM Gateways</span>
+            <span class="nav-title">模型网关池</span>
             <span class="pill" id="gw-pill">primary</span>
           </button>
           <button class="nav-item" data-view="setup" id="nav-setup">
@@ -61,11 +67,13 @@
       </div>
 
       <header class="topbar">
+        <button class="btn-sm" id="mobile-menu" aria-controls="navigation" aria-expanded="false">菜单</button>
         <div class="topbar-left">
-          <h1 id="view-title">Chief of Staff</h1>
-          <span id="view-subtitle" class="subtitle">Coordinator & exception-driven decision proxy</span>
+          <h1 id="view-title">我的委托</h1>
+          <span id="view-subtitle" class="subtitle"></span>
         </div>
-        <div class="topbar-actions" id="seat-actions">
+        <div class="topbar-actions hidden" id="seat-actions">
+          <button class="btn-sm" id="btn-cmd-goals">/goals</button>
           <button class="btn-sm" id="btn-cmd-todo">/todo</button>
           <button class="btn-sm" id="btn-cmd-status">/status</button>
           <button class="btn-sm" id="btn-seat-reset">🧹 /new</button>
@@ -73,14 +81,38 @@
         </div>
       </header>
 
+      <section id="view-goals" class="view active">
+        <div class="panel-pad goal-panel">
+          <form id="goal-form" class="card grid-form">
+            <label class="span-2"><span>委托目标</span>
+              <textarea id="goal-brief" rows="3" required placeholder="希望助理完成什么？怎样算完成？"></textarea>
+            </label>
+            <label class="span-2"><span>授权范围（选填）</span>
+              <textarea id="goal-boundary" rows="2" placeholder="例如：可以修改代码、运行测试，发布前需要我授权。"></textarea>
+            </label>
+            <div class="span-2 form-actions"><button class="btn-primary" type="submit">交给助理</button>
+              <span id="goal-feedback" role="status"></span>
+            </div>
+          </form>
+          <h2>委托记录</h2>
+          <div id="goal-list" class="card-stack"></div>
+          <dialog id="goal-report" aria-labelledby="goal-report-title">
+            <h2 id="goal-report-title">工单报告</h2>
+            <pre id="goal-report-text" class="goal-text"></pre>
+            <form method="dialog"><button class="btn-sm">关闭</button></form>
+          </dialog>
+          <button id="goals-prev" type="button" class="btn-sm hidden">上一页</button>
+          <button id="goals-next" type="button" class="btn-sm hidden">下一页</button>
+        </div>
+      </section>
       <!-- Chat View -->
-      <section id="view-chat" class="view active">
+      <section id="view-chat" class="view">
         <div id="chat-messages" class="chat-messages"></div>
         <form id="chat-form" class="chat-composer">
           <textarea
             id="chat-input"
             rows="2"
-            placeholder="Dispatch a task, ask a question, or type /todo /status /gateway ... (Cmd/Ctrl+Enter to send)"
+            placeholder="直接与该席位对话，或输入 /goals /goal /todo /approve /status /gateway ... (Cmd/Ctrl+Enter 发送)"
           ></textarea>
           <button type="submit" class="btn-primary">Send</button>
         </form>
@@ -91,8 +123,8 @@
         <div class="panel-pad">
           <div class="panel-header">
             <div>
-              <h2>Pending Decisions (Inbox Zero)</h2>
-              <p class="muted">Only high-risk or multi-option L2 escalations appear here. Approve with one click.</p>
+              <h2>决策与授权</h2>
+              <p class="muted">查看助理提交的问题、建议和已记录的答复。</p>
             </div>
             <button class="btn-sm" id="btn-new-decision">+ New Decision</button>
           </div>
@@ -136,6 +168,9 @@
             </div>
             <form id="gw-form" class="grid-form">
               <input type="hidden" id="gw-id" />
+              <label>网关协议
+                <select id="gw-provider"><option value="claude-code">Anthropic Messages</option><option value="codex">OpenAI Responses</option><option value="both">两种协议</option></select>
+              </label>
               <label>
                 <span>Label *</span>
                 <input id="gw-label" type="text" placeholder="e.g. Primary Anthropic / Backup Proxy" required />
@@ -187,6 +222,11 @@
           </div>
 
           <div id="preflight-checks" class="card-stack"></div>
+          <details class="card inventory">
+            <summary>当前席位的执行配置</summary>
+            <div id="seat-inventory"></div>
+            <p class="muted">通信渠道：Web 已接入 · 微信、飞书待接入</p>
+          </details>
 
           <div class="card form-card" style="margin-top: 16px;">
             <div class="card-title">
@@ -218,9 +258,21 @@
                 <span>Enforce Programmatic L3 Guardrails (Secret Redaction + Dangerous Command Block)</span>
               </label>
               <label>
-                <span>Chief of Staff Name</span>
-                <input id="set-chief-name" type="text" placeholder="Chief of Staff" />
+                <span>个人助理名称</span>
+                <input id="set-chief-name" type="text" placeholder="Personal Assistant" />
               </label>
+              <label><span>助理职责</span><input id="set-chief-role" /></label>
+              <label><span>助理运行时</span><select id="set-chief-engine">
+                <option value="">继承默认运行时</option><option value="claude-code">Claude Code</option><option value="codex">Codex</option>
+              </select></label>
+              <label><span>助理权限模式</span><select id="set-chief-permission">
+                <option value="">继承默认权限</option><option value="read_only">Read only</option>
+                <option value="safe">Safe</option><option value="full_auto">Full auto</option>
+              </select></label>
+              <label><span>助理首选网关</span><select id="set-chief-gateway"></select></label>
+              <label><span>助理工作目录</span><input id="set-chief-workspace" placeholder="继承全局工作目录" /></label>
+              <label class="span-2"><span>助理系统提示词</span><textarea id="set-chief-prompt" rows="3" placeholder="描述助理职责和可自行决定的事项"></textarea></label>
+              <label class="span-2"><span>助理提示词文件（内联提示词为空时使用）</span><input id="set-chief-file" placeholder="~/prompts/assistant.md" /></label>
               <label>
                 <span>Warm Standby TTL (seconds)</span>
                 <input id="set-warm-sec" type="number" min="0" max="3600" value="300" />

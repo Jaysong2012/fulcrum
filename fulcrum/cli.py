@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import shutil
@@ -88,7 +89,11 @@ def cmd_serve(args: argparse.Namespace) -> int:
     signal.signal(signal.SIGINT, _on_sig)
     signal.signal(signal.SIGTERM, _on_sig)
 
-    kernel.start()
+    try:
+        kernel.start()
+    except (ValueError, OSError) as exc:
+        print(f"Cannot start Fulcrum: {exc}", file=sys.stderr)
+        return 1
     pf = kernel.preflight()
     print(f"⚡ Fulcrum v{__version__} started (node={cfg.node_name})")
     print(f"   Config    : {cfg.config_path} (mode 0600)")
@@ -123,6 +128,10 @@ def cmd_status(args: argparse.Namespace) -> int:
         gw = fleet["gateway"]
         print(f"⚡ Fulcrum Node `{fleet['node_name']}` (LIVE)")
         print(f"   Gateway  : {gw['active_slot']} (mode={gw['mode']}, switches={gw['switch_count']})")
+        print(
+            f"   Goals    : {fleet.get('active_goals_count', 0)} active, "
+            f"{fleet.get('waiting_goals_count', 0)} waiting"
+        )
         print(f"   Pending  : {fleet['pending_decisions_count']} L2 decision(s)")
         for s in fleet["seats"]:
             lt = s.get("latest_task")
@@ -133,9 +142,13 @@ def cmd_status(args: argparse.Namespace) -> int:
     store = StateStore(cfg.db_path)
     gw = GatewayManager(cfg).status_dict(do_live_probe=False)
     pending = len(store.list_decisions(status="pending"))
+    counts = store.goal_counts()
+    active_g = sum(counts.get(status, 0) for status in ("queued", "running", "working"))
+    waiting_g = counts.get("waiting", 0)
     print(f"Fulcrum Node `{cfg.node_name}` (daemon offline)")
     print(f"   DB       : {cfg.db_path}")
     print(f"   Gateway  : {gw['active_slot']} (mode={gw['mode']})")
+    print(f"   Goals    : {active_g} active, {waiting_g} waiting ({sum(counts.values())} total)")
     print(f"   Pending  : {pending} L2 decision(s)")
     store.close()
     return 0
@@ -178,10 +191,11 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
 
 def cmd_worktree(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
-    wt = WorktreeManager(cfg.workspace_root, cfg.worktrees_root)
-    rpath, wt_path, br = wt.prepare(args.task_id, args.repo, args.branch)
     store = StateStore(cfg.db_path)
     rec = store.get_session(args.task_id)
+    seat = cfg.get_seat(rec.seat_id) if rec else None
+    wt = WorktreeManager(cfg.workspace_for(seat) if seat else cfg.workspace_root, cfg.worktrees_root)
+    rpath, wt_path, br = wt.prepare(args.task_id, args.repo, args.branch)
     if rec:
         rname = os.path.basename(rpath)
         rec.worktrees[rname] = {"repo_path": rpath, "worktree_path": wt_path, "branch": br}
@@ -193,19 +207,32 @@ def cmd_worktree(args: argparse.Namespace) -> int:
 
 def cmd_worktree_clean(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
-    wt = WorktreeManager(cfg.workspace_root, cfg.worktrees_root)
-    store = StateStore(cfg.db_path)
-    rec = store.get_session(args.task_id)
-    wt_map = rec.worktrees if rec and rec.worktrees else {}
-    if not wt_map:
-        for item in wt.list_worktrees():
-            if item["task_id"] == args.task_id:
-                wt_map[item["repo"]] = {"repo_path": "", "worktree_path": item["worktree_path"], "branch": item["branch"]}
-    wt.cleanup(args.task_id, wt_map, force=args.force)
-    if rec:
-        rec.worktrees = {}
-        store.upsert_session(rec)
-    store.close()
+    import urllib.parse
+
+    q = "?force=1" if args.force else ""
+    try:
+        tid = urllib.parse.quote(args.task_id, safe="")
+        live = _api_request(cfg, "DELETE", f"/api/worktrees/{tid}{q}")
+    except RuntimeError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    if live is not None:
+        print(json.dumps({"ok": True, "cleaned_task_id": args.task_id}, ensure_ascii=False))
+        return 0
+    with open(os.path.join(cfg.data_dir, "kernel.lock"), "a") as owner:
+        try:
+            fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("内核正在运行，但 Web API 不可用。请恢复连接后清理。", file=sys.stderr)
+            return 1
+        kernel = FulcrumKernel(cfg)
+        try:
+            kernel.cleanup_worktree(args.task_id, force=args.force)
+        except RuntimeError as exc:
+            print(exc, file=sys.stderr)
+            return 1
+        finally:
+            kernel.store.close()
     print(json.dumps({"ok": True, "cleaned_task_id": args.task_id}, ensure_ascii=False))
     return 0
 
@@ -238,6 +265,7 @@ def cmd_decision(args: argparse.Namespace) -> int:
             "alternatives": args.alternatives,
             "context": args.context,
             "source_seat": args.seat_id,
+            "source_task_id": os.getenv("FULCRUM_TASK_ID", ""),
         }
         res = _api_request(cfg, "POST", "/api/decisions", payload)
         if res is None:
@@ -249,7 +277,10 @@ def cmd_decision(args: argparse.Namespace) -> int:
         return 0
 
     if args.dec_cmd == "resolve-l2":
-        payload = {"resolution": args.resolution, "status": args.status, "notify_chief": False}
+        if os.getenv("FULCRUM_TASK_ID"):
+            print("需要用户通过待决卡片签批。", file=sys.stderr)
+            return 1
+        payload = {"resolution": args.resolution, "status": args.status}
         res = _api_request(cfg, "POST", f"/api/decisions/{args.decision_id}/resolve", payload)
         if res is None:
             store = StateStore(cfg.db_path)
@@ -258,6 +289,83 @@ def cmd_decision(args: argparse.Namespace) -> int:
             )
             store.close()
             res = {"ok": True, "decision": item.to_dict()}
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+
+    return 1
+
+
+def cmd_goal(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    if args.goal_cmd == "list":
+        live = _api_request(cfg, "GET", "/api/goals")
+        if live is not None:
+            goals = live.get("goals") or []
+            while live.get("has_more"):
+                live = _api_request(cfg, "GET", f"/api/goals?offset={len(goals)}")
+                if live is None:
+                    raise RuntimeError("Kernel disconnected while listing goals")
+                goals.extend(live["goals"])
+        else:
+            store = StateStore(cfg.db_path)
+            goals = store.list_goals()
+            store.close()
+        if args.json:
+            print(json.dumps({"goals": goals}, ensure_ascii=False, indent=2))
+            return 0
+        if not goals:
+            print("No delegated goals found.")
+            return 0
+        for g in goals:
+            tasks = g.get("tasks") or []
+            done_n = sum(1 for t in tasks if t.get("status") == "done")
+            print(f"[{g['id']}] ({g['status']}) tasks={done_n}/{len(tasks)} — {g['brief'][:100]}")
+        return 0
+
+    if args.goal_cmd == "show":
+        live = _api_request(cfg, "GET", f"/api/goals/{args.goal_id}")
+        if live is not None:
+            goal = live["goal"]
+        else:
+            store = StateStore(cfg.db_path)
+            try:
+                goal = store.get_goal(args.goal_id)
+            finally:
+                store.close()
+        print(json.dumps(goal, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.goal_cmd == "create":
+        res = _api_request(
+            cfg,
+            "POST",
+            "/api/goals",
+            {"brief": args.brief, "boundary": args.boundary, "request_id": args.request_id},
+        )
+        if res is None:
+            print("Fulcrum server is not running. Start it with `python3 -m fulcrum serve`.", file=sys.stderr)
+            return 1
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.goal_cmd == "note":
+        res = _api_request(
+            cfg,
+            "POST",
+            f"/api/goals/{args.goal_id}/notes",
+            {"text": args.text, "request_id": args.request_id},
+        )
+        if res is None:
+            print("Fulcrum server is not running. Start it with `python3 -m fulcrum serve`.", file=sys.stderr)
+            return 1
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.goal_cmd in ("pause", "resume"):
+        res = _api_request(cfg, "POST", f"/api/goals/{args.goal_id}/{args.goal_cmd}", {})
+        if res is None:
+            print("Fulcrum server is not running. Start it with `python3 -m fulcrum serve`.", file=sys.stderr)
+            return 1
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
 
@@ -279,8 +387,7 @@ def cmd_setup(args: argparse.Namespace) -> int:
     """Runs the interactive bootstrapper script to install Claude Code / Codex CLI and write ~/.fulcrum/config.json."""
     import subprocess
 
-    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    script = os.path.join(repo_root, "scripts", "bootstrap.sh")
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bootstrap.sh")
     if not os.path.isfile(script):
         print(f"Bootstrap script not found at {script}", file=sys.stderr)
         return 1
@@ -297,7 +404,7 @@ def cmd_setup(args: argparse.Namespace) -> int:
         cmd.append("--skip-install")
     if args.non_interactive:
         cmd.append("--non-interactive")
-    return subprocess.call(cmd)
+    return subprocess.call(cmd, env={**os.environ, "FULCRUM_BOOTSTRAP_PYTHON": sys.executable})
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
@@ -336,6 +443,37 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_td = sub.add_parser("todo", help="List all pending L2 decisions (Inbox Zero)")
     p_td.set_defaults(func=cmd_todo)
+
+    p_goal = sub.add_parser("goal", help="Create, inspect, update, pause, or resume delegated goals")
+    gsub = p_goal.add_subparsers(dest="goal_cmd", required=True)
+
+    p_glist = gsub.add_parser("list", help="List delegated goals")
+    p_glist.add_argument("--json", action="store_true")
+    p_glist.set_defaults(func=cmd_goal)
+
+    p_gshow = gsub.add_parser("show", help="Show full detail for a goal")
+    p_gshow.add_argument("goal_id")
+    p_gshow.set_defaults(func=cmd_goal)
+
+    p_gcreate = gsub.add_parser("create", help="Delegate a new goal to the personal assistant")
+    p_gcreate.add_argument("--brief", required=True)
+    p_gcreate.add_argument("--boundary", default="")
+    p_gcreate.add_argument("--request-id", default="")
+    p_gcreate.set_defaults(func=cmd_goal)
+
+    p_gnote = gsub.add_parser("note", help="Append owner instructions to a goal")
+    p_gnote.add_argument("goal_id")
+    p_gnote.add_argument("--text", required=True)
+    p_gnote.add_argument("--request-id", default="")
+    p_gnote.set_defaults(func=cmd_goal)
+
+    p_gpause = gsub.add_parser("pause", help="Pause an executing goal")
+    p_gpause.add_argument("goal_id")
+    p_gpause.set_defaults(func=cmd_goal)
+
+    p_gresume = gsub.add_parser("resume", help="Resume an interrupted or failed goal")
+    p_gresume.add_argument("goal_id")
+    p_gresume.set_defaults(func=cmd_goal)
 
     p_dp = sub.add_parser("dispatch", help="Dispatch an isolated work order to an idle engineer")
     p_dp.add_argument("--worker", default="auto", help="auto | A | B | C")

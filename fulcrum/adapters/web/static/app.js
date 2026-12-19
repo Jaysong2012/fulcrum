@@ -1,7 +1,12 @@
 (() => {
   const state = {
     token: new URLSearchParams(location.search).get("token") || localStorage.getItem("fulcrum_token") || "",
-    view: "chat", // chat | decisions | audits | gateway | setup
+    view: "goals",
+    goals: [],
+    goalsOffset: 0,
+    moreGoals: false,
+    activeGoals: 0,
+    settingsDirty: false,
     activeSeatId: "chief",
     preflight: { ready: true, missing: [], checks: [], settings: {} },
     fleet: { node_name: "", seats: [], gateway: { pool: [] }, pending_decisions_count: 0 },
@@ -86,6 +91,13 @@
     badge.textContent = String(pending);
     badge.classList.toggle("hidden", pending === 0);
 
+    const activeGoals = state.activeGoals;
+    const gBadge = $("badge-goals");
+    if (gBadge) {
+      gBadge.textContent = String(activeGoals);
+      gBadge.classList.toggle("hidden", activeGoals === 0);
+    }
+
     const gwSlot = (state.fleet.gateway && state.fleet.gateway.active_slot) || "none";
     $("gw-pill").textContent = gwSlot;
 
@@ -138,18 +150,21 @@
       $("view-subtitle").textContent = seat
         ? `${seat.role} · ${seat.runtime_provider || "claude-code"} · ${seat.permission_mode || "safe"} · ${seat.state}`
         : "Agent workspace";
+    } else if (state.view === "goals") {
+      $("view-title").textContent = "我的委托";
+      $("view-subtitle").textContent = (state.preflight.settings.chief || {}).name || "个人助理";
     } else if (state.view === "decisions") {
-      $("view-title").textContent = "Pending Decisions";
-      $("view-subtitle").textContent = "Exception-driven L2 Inbox Zero";
+      $("view-title").textContent = "决策与授权";
+      $("view-subtitle").textContent = "";
     } else if (state.view === "audits") {
-      $("view-title").textContent = "L1 Autonomous Log";
-      $("view-subtitle").textContent = "Zero-interruption decision audit trail";
+      $("view-title").textContent = "L1 自治审计";
+      $("view-subtitle").textContent = "无需打扰用户的自治执行与安全拦截记录";
     } else if (state.view === "gateway") {
-      $("view-title").textContent = "LLM Gateways";
-      $("view-subtitle").textContent = "Multi-gateway failover pool & hot reload";
+      $("view-title").textContent = "模型网关池";
+      $("view-subtitle").textContent = "有序故障切换与热重载";
     } else if (state.view === "setup") {
       $("view-title").textContent = "Setup & Readiness";
-      $("view-subtitle").textContent = "Auto-detected environment checks & local configuration";
+      $("view-subtitle").textContent = "本机环境就绪检查与席位编排配置";
     }
 
     document.querySelectorAll(".view").forEach((v) => v.classList.remove("active"));
@@ -181,30 +196,151 @@
     el.scrollTop = el.scrollHeight;
   }
 
+  const goalStates = {
+    queued: "排队中", running: "执行中", working: "工单处理中", waiting: "等待你的答复",
+    completed: "已交付", done: "已完成", failed: "失败", rejected: "已拒绝",
+    interrupted: "已中断", cancelled: "已取消", pending: "待答复", resolved: "已答复",
+  };
+
+  function renderGoals() {
+    $("goals-prev").classList.toggle("hidden", !state.goalsOffset);
+    $("goals-next").classList.toggle("hidden", !state.moreGoals);
+    const list = $("goal-list");
+    const expanded = new Set(Array.from(list.querySelectorAll("details[open]"), (el) => el.dataset.id));
+    list.innerHTML = state.goals.map((goal) => {
+      const request = goal.decisions.find((item) => item.status === "pending");
+      const tasks = goal.tasks.map((task) => `
+        <li><strong>${escapeHtml(task.title)}</strong>
+          <small>${escapeHtml(task.seat || task.worker)} · ${escapeHtml(goalStates[task.status])}</small>
+          <div class="goal-text">${escapeHtml(task.result || task.prompt)}</div>
+          ${task.workspace && !Object.keys(task.worktrees || {}).length
+            ? `<div class="goal-text muted">执行目录 <code>${escapeHtml(task.workspace)}</code></div>` : ""}
+          ${Object.values(task.worktrees || {}).map((wt) => `
+            <div class="goal-text muted">分支 <code>${escapeHtml(wt.branch)}</code><br>工作树 <code>${escapeHtml(wt.worktree_path)}</code></div>
+          `).join("")}
+          ${task.result_truncated ? `<button type="button" class="btn-sm" data-report="${escapeHtml(task.id)}">查看完整报告</button>` : ""}
+          ${task.report_path ? `<div class="goal-text muted">归档报告 <code>${escapeHtml(task.report_path)}</code></div>` : ""}
+        </li>`).join("");
+      const notes = (goal.notes || []).map((n) => `<li>用户补充 · ${escapeHtml(n.text)}</li>`).join("");
+      const decisions = goal.decisions.map((d) => `
+        <li><strong>${d.kind === "authorization" ? "授权" : "决策"} · ${escapeHtml(d.question)}</strong>
+          <div class="goal-text">${escapeHtml(d.resolution || d.recommend)}</div></li>`).join("");
+      return `<article class="card goal-card" data-goal="${escapeHtml(goal.id)}">
+        <header><strong>${escapeHtml(goal.brief)}</strong><span class="pill">${escapeHtml(goalStates[goal.status])}</span></header>
+        ${goal.boundary ? `<p class="muted">授权范围 · ${escapeHtml(goal.boundary)}</p>` : ""}
+        ${goal.result ? `<div class="goal-text">${renderRichText(goal.result)}</div>` : ""}
+        ${goal.evidence ? `<p class="goal-text"><strong>验收依据</strong>　${escapeHtml(goal.evidence)}</p>` : ""}
+        ${tasks || decisions || notes ? `<details data-id="${escapeHtml(goal.id)}" ${expanded.has(goal.id) ? "open" : ""}>
+          <summary>执行记录 · ${goal.tasks.length} 个工单，${goal.decisions.length} 个请求</summary>
+          <ul>${notes}${tasks}${decisions}</ul></details>` : ""}
+        <footer><small>${escapeHtml(goal.id)} · ${fmtTime(goal.updated_at)}</small>
+          ${goal.status !== "rejected" ? '<button class="btn-sm" data-goal-action="notes">补充要求</button>' : ""}
+          ${request ? `<button class="btn-sm btn-warn" data-request="${escapeHtml(request.id)}">处理请求</button>` : ""}
+          ${["failed", "interrupted"].includes(goal.status) ? '<button class="btn-sm" data-goal-action="resume">核查后继续</button>' : ""}
+          ${["queued", "working", "running"].includes(goal.status) ? '<button class="btn-sm" data-goal-action="pause">暂停</button>' : ""}
+        </footer></article>`;
+    }).join("") || '<p class="muted">还没有委托。</p>';
+  }
+
+  $("goals-prev").onclick = () => { state.goalsOffset = Math.max(0, state.goalsOffset - 30); refreshGoals().catch(console.error); };
+  $("goals-next").onclick = () => { state.goalsOffset += 30; refreshGoals().catch(console.error); };
+  let goalsFetch = 0;
+  async function refreshGoals() {
+    const seq = ++goalsFetch;
+    const data = await api(`/api/goals?offset=${state.goalsOffset}`);
+    if (seq !== goalsFetch) return;
+    state.goals = data.goals;
+    state.moreGoals = data.has_more;
+    state.activeGoals = data.active;
+    renderSidebar();
+    if (state.view === "goals") renderGoals();
+  }
+
+  $("goal-list").onclick = async (event) => {
+    const button = event.target.closest("button");
+    if (!button) return;
+    try {
+      if (button.dataset.request) {
+        await selectView("decisions");
+        await loadOverview();
+        const card = $("decision-" + button.dataset.request);
+        if (card) card.scrollIntoView({ block: "center" });
+        return;
+      }
+      button.disabled = true;
+      const id = button.closest("[data-goal]").dataset.goal;
+      if (button.dataset.report) {
+        const data = await api(`/api/goals/${encodeURIComponent(id)}?report=${encodeURIComponent(button.dataset.report)}`);
+        $("goal-report-text").textContent = data.report;
+        $("goal-report").showModal();
+        button.disabled = false;
+        return;
+      }
+      const action = button.dataset.goalAction;
+      let payload = {};
+      if (action === "notes") {
+        const note = prompt("补充给助理的要求，将在下次决策时读取");
+        if (!note || !note.trim()) { button.disabled = false; return; }
+        payload = { text: note, request_id: String(Date.now()) };
+      }
+      await api(`/api/goals/${encodeURIComponent(id)}/${action}`, { method: "POST", body: JSON.stringify(payload) });
+      await refreshGoals();
+    } catch (err) {
+      button.disabled = false;
+      $("goal-feedback").textContent = err.message;
+    }
+  };
+
+  let goalRequestId = "";
+  $("goal-form").oninput = () => { goalRequestId = ""; };
+  $("goal-form").onsubmit = async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const button = form.querySelector("button");
+    if (button.disabled) return;
+    button.disabled = true;
+    goalRequestId ||= Array.from(crypto.getRandomValues(new Uint32Array(4)), (n) => n.toString(16)).join("-");
+    try {
+      await api("/api/goals", { method: "POST", body: JSON.stringify({
+        brief: $("goal-brief").value.trim(), boundary: $("goal-boundary").value.trim(), request_id: goalRequestId,
+      }) });
+      goalRequestId = "";
+      form.reset();
+      $("goal-feedback").textContent = "委托已保存";
+      await refreshGoals();
+    } catch (err) {
+      $("goal-feedback").textContent = err.message;
+    } finally {
+      button.disabled = false;
+    }
+  };
+
   function renderDecisions() {
     const el = $("decisions-list");
     if (!state.decisions.length) {
-      el.innerHTML = `<div class="card">🎉 <strong>0 pending decisions.</strong> Everything is running autonomously.</div>`;
+      el.innerHTML = '<div class="card">当前没有需要答复的请求。</div>';
       return;
     }
     el.innerHTML = state.decisions
       .map((d) => {
         const isPending = d.status === "pending";
+        const link = (d.links || []).find((item) => item.goal_id);
+        const kind = link && link.kind === "authorization" ? "需要授权" : "需要决策";
         return `
-        <div class="card ${isPending ? "pending" : "resolved"}">
+        <div class="card ${isPending ? "pending" : "resolved"}" id="decision-${escapeHtml(d.decision_id)}">
           <div class="card-title">
-            <span>${isPending ? "🟠" : "✅"} ${escapeHtml(d.title)}</span>
-            <span class="pill">${escapeHtml(d.decision_id)} · ${escapeHtml(d.status)}</span>
+            <span>${isPending ? kind : "已答复"} · ${escapeHtml(d.title)}</span>
+            <span class="pill">${escapeHtml(d.decision_id)} · ${escapeHtml(goalStates[d.status] || d.status)}</span>
           </div>
-          <div class="card-body"><strong>Question:</strong> ${renderRichText(d.question)}
-${d.context ? `\n<strong>Context:</strong> ${renderRichText(d.context)}` : ""}
-<strong>✅ Recommended:</strong> ${renderRichText(d.recommend)}${d.alternatives ? `\n<strong>🔀 Alternative:</strong> ${renderRichText(d.alternatives)}` : ""}${d.resolution ? `\n<strong>Resolution:</strong> ${renderRichText(d.resolution)}` : ""}</div>
+          <div class="card-body">${d.question !== d.title ? renderRichText(d.question) : ""}${d.context ? `\n<strong>背景</strong>　${renderRichText(d.context)}` : ""}
+<strong>助理建议</strong>　${renderRichText(d.recommend)}${d.alternatives ? `\n<strong>备选方案</strong>　${renderRichText(d.alternatives)}` : ""}${d.resolution ? `\n<strong>你的答复</strong>　${renderRichText(d.resolution)}` : ""}</div>
           ${
             isPending
               ? `<div class="card-actions">
-                  <button class="btn-sm btn-success" data-resolve-id="${escapeHtml(d.decision_id)}" data-resolve-choice="recommend">✅ Approve Recommended</button>
-                  ${d.alternatives ? `<button class="btn-sm" data-resolve-id="${escapeHtml(d.decision_id)}" data-resolve-choice="alt">🔀 Pick Alternative</button>` : ""}
-                  <button class="btn-sm" data-resolve-id="${escapeHtml(d.decision_id)}" data-resolve-choice="custom">💬 Custom Reply</button>
+                  <button class="btn-sm btn-success" data-resolve-id="${escapeHtml(d.decision_id)}" data-resolve-choice="recommend">${link && link.kind === "authorization" ? "同意本次授权" : "采用建议"}</button>
+                  ${d.alternatives ? `<button class="btn-sm" data-resolve-id="${escapeHtml(d.decision_id)}" data-resolve-choice="alt">采用备选方案</button>` : ""}
+                  ${link && link.kind === "authorization" ? "" : `<button class="btn-sm" data-resolve-id="${escapeHtml(d.decision_id)}" data-resolve-choice="custom">自行答复</button>`}
+                  <button class="btn-sm btn-danger" data-resolve-id="${escapeHtml(d.decision_id)}" data-resolve-choice="reject">拒绝</button>
                 </div>`
               : ""
           }
@@ -219,17 +355,24 @@ ${d.context ? `\n<strong>Context:</strong> ${renderRichText(d.context)}` : ""}
         const item = state.decisions.find((x) => x.decision_id === id);
         if (!item) return;
         let resolution = item.recommend;
+        if (choice === "reject") resolution = "用户拒绝了此请求。";
         if (choice === "alt") resolution = item.alternatives;
         if (choice === "custom") {
-          const custom = prompt(`Enter your decision for "${item.title}":`, item.recommend);
+          const custom = prompt(`你对“${item.title}”的决定是？`, item.recommend);
           if (!custom) return;
           resolution = custom;
         }
-        await api(`/api/decisions/${encodeURIComponent(id)}/resolve`, {
-          method: "POST",
-          body: JSON.stringify({ resolution, status: "resolved", notify_chief: true }),
-        });
-        await loadOverview();
+        btn.disabled = true;
+        try {
+          await api(`/api/decisions/${encodeURIComponent(id)}/resolve`, {
+            method: "POST",
+            body: JSON.stringify({ resolution, status: choice === "reject" ? "rejected" : "resolved", notify_chief: true }),
+          });
+          await loadOverview();
+        } catch (err) {
+          btn.disabled = false;
+          window.alert(err.message);
+        }
       };
     });
   }
@@ -268,6 +411,7 @@ ${d.context ? `\n<strong>Context:</strong> ${renderRichText(d.context)}` : ""}
 
   function resetGatewayForm() {
     $("gw-id").value = "";
+    $("gw-provider").value = state.preflight.settings.runtime_provider || "claude-code";
     $("gw-label").value = "";
     $("gw-model").value = "claude-sonnet-4-5";
     $("gw-url").value = "";
@@ -282,6 +426,7 @@ ${d.context ? `\n<strong>Context:</strong> ${renderRichText(d.context)}` : ""}
 
   function populateGatewayEdit(g) {
     $("gw-id").value = g.id;
+    $("gw-provider").value = g.provider;
     $("gw-label").value = g.label || "";
     $("gw-model").value = g.model || "claude-sonnet-4-5";
     $("gw-url").value = g.base_url || "";
@@ -323,7 +468,7 @@ ${d.context ? `\n<strong>Context:</strong> ${renderRichText(d.context)}` : ""}
             <span class="pill">${!g.enabled ? "disabled" : g.configured ? "ready" : "missing key/url"}</span>
           </div>
           <div class="card-body">Base URL: <code>${escapeHtml(g.base_url || "(unset)")}</code>
-Model: <code>${escapeHtml(g.model)}</code> · Key: <code>${escapeHtml(g.api_key_masked)}</code>${g.proxy ? ` · Proxy: <code>${escapeHtml(g.proxy)}</code>` : ""}
+Model: <code>${escapeHtml(g.model)}</code> · ${escapeHtml(g.provider)} · Key: <code>${escapeHtml(g.api_key_masked)}</code>${g.proxy ? ` · Proxy: <code>${escapeHtml(g.proxy)}</code>` : ""}
 Cooldown: <code>${g.cooldown_remaining_sec || 0}s</code> · Probe: <span id="probe-res-${escapeHtml(g.id)}">${probe}</span></div>
           <div class="card-actions">
             ${g.configured ? `<button class="btn-sm btn-success" data-gw-pin="${escapeHtml(g.id)}">📌 Pin Active</button>` : ""}
@@ -428,6 +573,9 @@ Cooldown: <code>${g.cooldown_remaining_sec || 0}s</code> · Probe: <span id="pro
             <option value="full_auto" ${cur.permission_mode === "full_auto" ? "selected" : ""}>⚠️ Full-Auto</option>
           </select>
           <select class="w-gw">${gwOpts(cur.gateway_id || "")}</select>
+          <label class="worker-field"><span>工作目录</span><input class="w-workspace" value="${escapeHtml(cur.workspace)}" placeholder="继承全局工作目录" /></label>
+          <label class="worker-field"><span>提示词文件</span><input class="w-file" value="${escapeHtml(cur.system_prompt_file)}" placeholder="~/prompts/worker.md" /></label>
+          <label class="worker-prompt"><span>系统提示词</span><textarea class="w-prompt" rows="2">${escapeHtml(cur.system_prompt)}</textarea></label>
         </div>`);
     }
     box.innerHTML = `<div class="muted" style="margin-bottom:4px;">Per-Seat Heterogeneous Specialization (Name · Role · Engine · Sandbox · Gateway):</div>` + rows.join("");
@@ -444,17 +592,32 @@ Cooldown: <code>${g.cooldown_remaining_sec || 0}s</code> · Probe: <span id="pro
         role: row.querySelector(".w-role").value.trim(),
         runtime_provider: row.querySelector(".w-rt").value,
         permission_mode: row.querySelector(".w-perm").value,
+        workspace: row.querySelector(".w-workspace").value.trim(),
+        system_prompt_file: row.querySelector(".w-file").value.trim(),
+        system_prompt: row.querySelector(".w-prompt").value.trim(),
         gateway_id: row.querySelector(".w-gw").value,
       });
     });
     return out;
   }
 
+  let worktreeRequest = 0;
+  let worktreeRefresh;
+  function scheduleWorktreeRefresh() {
+    if (state.view !== "setup" || worktreeRefresh) return;
+    worktreeRefresh = setTimeout(() => {
+      worktreeRefresh = null;
+      if (state.view === "setup") renderWorktrees();
+    }, 100);
+  }
+
   async function renderWorktrees() {
+    const request = ++worktreeRequest;
     const el = $("worktrees-list");
     if (!el) return;
     try {
       const data = await api("/api/worktrees");
+      if (request !== worktreeRequest) return;
       const items = data.worktrees || [];
       if (!items.length) {
         el.innerHTML = `<div class="muted">No active isolated git worktrees on disk.</div>`;
@@ -466,11 +629,11 @@ Cooldown: <code>${g.cooldown_remaining_sec || 0}s</code> · Probe: <span id="pro
         <div class="card" style="padding:10px 12px;">
           <div class="card-title" style="margin-bottom:4px;">
             <span>🌿 <code>${escapeHtml(w.branch || "HEAD")}</code> @ <strong>${escapeHtml(w.repo)}</strong></span>
-            <span class="pill">${escapeHtml(w.task_id)} · ${escapeHtml(w.status)}</span>
+            <span class="pill">${escapeHtml(w.active_task_id || w.task_id)} · ${escapeHtml(w.seat_name || w.seat_id)} · ${escapeHtml(w.status)}</span>
           </div>
           <div class="muted" style="margin-bottom:8px;">${escapeHtml(w.worktree_path)}</div>
           <div class="card-actions">
-            <button type="button" class="btn-sm btn-danger" data-clean-wt="${escapeHtml(w.task_id)}">🧹 Clean Worktree</button>
+            <button type="button" class="btn-sm btn-danger" data-clean-wt="${escapeHtml(w.task_id)}" ${w.active_task_id ? "disabled" : ""}>清理此任务的工作树</button>
           </div>
         </div>`
         )
@@ -478,12 +641,17 @@ Cooldown: <code>${g.cooldown_remaining_sec || 0}s</code> · Probe: <span id="pro
       el.querySelectorAll("[data-clean-wt]").forEach((btn) => {
         btn.onclick = async () => {
           const tid = btn.dataset.cleanWt;
-          if (!confirm(`Remove isolated worktree for task "${tid}"?`)) return;
-          await api(`/api/worktrees/${encodeURIComponent(tid)}?force=1`, { method: "DELETE" });
+          if (!confirm(`清理任务 ${tid} 的工作树？Git 会保留有未提交改动的工作树。`)) return;
+          try {
+            await api(`/api/worktrees/${encodeURIComponent(tid)}`, { method: "DELETE" });
+          } catch (err) {
+            alert(err.message);
+          }
           await renderWorktrees();
         };
       });
     } catch {
+      if (request !== worktreeRequest) return;
       el.innerHTML = `<div class="muted">Unable to load worktrees.</div>`;
     }
   }
@@ -493,24 +661,28 @@ Cooldown: <code>${g.cooldown_remaining_sec || 0}s</code> · Probe: <span id="pro
     const el = $("worker-mode-hint");
     if (!el) return;
     if (n === 0) {
-      el.textContent = "Solo Chief Mode: Chief of Staff executes all tasks directly without delegation.";
+      el.textContent = "由个人助理执行任务。";
     } else {
-      const names = ["A", "B", "C", "D", "E", "F", "G", "H"].slice(0, n).join(", ");
-      el.textContent = `1 Chief + ${n} customizable seat(s): ${names} (each can use its own engine, sandbox, and gateway).`;
+      el.textContent = `个人助理和 ${n} 个工作席位`;
     }
   }
 
-  function renderSetup() {
-    const pf = state.preflight || { ready: false, checks: [], settings: {} };
-    $("btn-enter-cockpit").classList.toggle("hidden", !pf.ready);
-
-    const s = pf.settings || {};
-    $("setup-config-path").textContent = s.config_path || "~/.fulcrum/config.json";
+  function renderSettingsFields(s) {
     $("set-node-name").value = s.node_name || "";
     $("set-runtime-provider").value = s.runtime_provider || "claude-code";
     $("set-permission-mode").value = s.permission_mode || "safe";
     $("set-l3-guardrails").checked = s.l3_guardrails !== false;
-    $("set-chief-name").value = (s.chief && s.chief.name) || "Chief of Staff";
+    const chief = s.chief || {};
+    $("set-chief-name").value = chief.name || "Personal Assistant";
+    $("set-chief-role").value = chief.role || "";
+    $("set-chief-engine").value = chief.runtime_provider || "";
+    $("set-chief-permission").value = chief.permission_mode || "";
+    $("set-chief-gateway").replaceChildren(new Option("自动选择", ""),
+      ...(state.fleet.gateway.pool || []).map((g) => new Option(g.label || g.id, g.id)));
+    $("set-chief-gateway").value = chief.gateway_id || "";
+    $("set-chief-workspace").value = chief.workspace || "";
+    $("set-chief-prompt").value = chief.system_prompt || "";
+    $("set-chief-file").value = chief.system_prompt_file || "";
     $("set-workspace").value = s.workspace_root || "";
     $("set-claude-bin").value = s.claude_bin || "";
     $("set-codex-bin").value = s.codex_bin || "";
@@ -518,6 +690,20 @@ Cooldown: <code>${g.cooldown_remaining_sec || 0}s</code> · Probe: <span id="pro
     $("set-worker-count").value = String(s.worker_count ?? 3);
     updateWorkerHint(s.worker_count ?? 3);
     renderHeteroWorkersEditor(s.worker_count ?? 3, s.workers || []);
+  }
+
+  function renderSetup() {
+    const pf = state.preflight || { ready: false, checks: [], settings: {} };
+    $("btn-enter-cockpit").classList.toggle("hidden", !pf.ready);
+
+    const s = pf.settings || {};
+    $("seat-inventory").innerHTML = (state.fleet.seats || []).map((seat) => `
+      <div><strong>${escapeHtml(seat.name)}</strong> · ${escapeHtml(seat.role)}
+      <br>运行时 ${escapeHtml(seat.runtime_provider)} · 权限 ${escapeHtml(seat.permission_mode)} · 网关 ${escapeHtml(seat.gateway_id || "自动选择")}
+      <br>工作目录 <code>${escapeHtml(seat.workspace)}</code>
+      <br>提示词来源 <code>${escapeHtml(seat.prompt_source)}</code></div>`).join("");
+    $("setup-config-path").textContent = s.config_path || "~/.fulcrum/config.json";
+    if (!state.settingsDirty) renderSettingsFields(s);
     renderWorktrees();
 
     const el = $("preflight-checks");
@@ -561,6 +747,7 @@ Cooldown: <code>${g.cooldown_remaining_sec || 0}s</code> · Probe: <span id="pro
   }
 
   async function selectSeat(seatId) {
+    setMobileMenu(false);
     state.view = "chat";
     state.activeSeatId = seatId;
     renderSidebar();
@@ -571,14 +758,18 @@ Cooldown: <code>${g.cooldown_remaining_sec || 0}s</code> · Probe: <span id="pro
   }
 
   async function selectView(viewName) {
+    setMobileMenu(false);
     state.view = viewName;
     renderSidebar();
     renderTopbar();
+    if (viewName === "goals") await refreshGoals();
     if (viewName === "decisions") renderDecisions();
     if (viewName === "audits") renderAudits();
     if (viewName === "gateway") renderGateway(await api("/api/gateway?probe=0"));
     if (viewName === "setup") {
+      renderSetup();
       state.preflight = await api("/api/preflight");
+      if (state.view !== "setup") return;
       renderSetup();
       renderSetupBanner();
     }
@@ -588,7 +779,13 @@ Cooldown: <code>${g.cooldown_remaining_sec || 0}s</code> · Probe: <span id="pro
     const data = await api("/api/overview");
     state.preflight = data.preflight || state.preflight;
     state.fleet = data.fleet;
+    state.activeGoals = data.fleet.active_goals_count + data.fleet.waiting_goals_count;
     state.decisions = data.decisions || [];
+    if (!state.goalsOffset) {
+      state.goals = data.goals || [];
+      state.moreGoals = data.has_more;
+    }
+    if (state.view === "goals") renderGoals();
     state.audits = data.audits || [];
     state.stream = data.stream || [];
     renderSidebar();
@@ -597,7 +794,7 @@ Cooldown: <code>${g.cooldown_remaining_sec || 0}s</code> · Probe: <span id="pro
     if (state.view === "decisions") renderDecisions();
     if (state.view === "audits") renderAudits();
     if (state.view === "gateway") renderGateway(state.fleet.gateway);
-    if (state.view === "setup") renderSetup();
+    if (state.view === "setup" && !state.settingsDirty) renderSetup();
   }
 
   function connectSSE() {
@@ -605,13 +802,16 @@ Cooldown: <code>${g.cooldown_remaining_sec || 0}s</code> · Probe: <span id="pro
     const url = state.token ? `/api/events?token=${encodeURIComponent(state.token)}` : "/api/events";
     const es = new EventSource(url);
     state.sse = es;
-    es.onopen = () => { $("sse-dot").className = "conn-dot ok"; };
+    es.onopen = () => { $("sse-dot").className = "conn-dot ok"; loadOverview().catch(console.error); };
     es.onerror = () => { $("sse-dot").className = "conn-dot err"; };
     es.onmessage = (evt) => {
       let msg;
       try { msg = JSON.parse(evt.data); } catch { return; }
       const { topic, data } = msg;
-      if (topic === "stream.event" && data) {
+      if (topic === "seat.updated" || topic === "goal.updated") scheduleWorktreeRefresh();
+      if (topic === "goal.updated") {
+        refreshGoals().catch(console.error);
+      } else if (topic === "stream.event" && data) {
         state.stream.push(data);
         if (state.stream.length > 200) state.stream.shift();
         renderTelemetry();
@@ -653,6 +853,14 @@ Cooldown: <code>${g.cooldown_remaining_sec || 0}s</code> · Probe: <span id="pro
     }
   }
 
+  function setMobileMenu(open) {
+    $("app").classList.toggle("menu-open", open);
+    $("mobile-menu").setAttribute("aria-expanded", String(open));
+  }
+  $("mobile-menu").onclick = () => setMobileMenu(!$("app").classList.contains("menu-open"));
+  $("menu-backdrop").onclick = () => setMobileMenu(false);
+  document.addEventListener("keydown", (event) => { if (event.key === "Escape") setMobileMenu(false); });
+
   // Event Bindings
   $("chat-form").onsubmit = async (e) => {
     e.preventDefault();
@@ -667,13 +875,14 @@ Cooldown: <code>${g.cooldown_remaining_sec || 0}s</code> · Probe: <span id="pro
     if ((e.metaKey || e.ctrlKey) && e.key === "Enter") $("chat-form").requestSubmit();
   });
 
+  if ($("btn-cmd-goals")) $("btn-cmd-goals").onclick = () => sendChatText("/goals");
   $("btn-cmd-todo").onclick = () => sendChatText("/todo");
   $("btn-cmd-status").onclick = () => sendChatText("/status");
   $("btn-seat-reset").onclick = () => sendChatText("/new");
   $("btn-seat-stop").onclick = () => sendChatText("/stop");
   $("btn-banner-fix").onclick = () => selectView("setup");
   $("btn-goto-gateways").onclick = () => selectView("gateway");
-  $("btn-enter-cockpit").onclick = () => selectSeat("chief");
+  $("btn-enter-cockpit").onclick = () => selectView("goals");
   $("btn-recheck-preflight").onclick = async () => {
     state.preflight = await api("/api/preflight");
     renderSetup();
@@ -693,6 +902,7 @@ Cooldown: <code>${g.cooldown_remaining_sec || 0}s</code> · Probe: <span id="pro
   });
   $("btn-refresh-worktrees").onclick = renderWorktrees;
 
+  $("settings-form").oninput = () => { state.settingsDirty = true; };
   $("settings-form").onsubmit = async (e) => {
     e.preventDefault();
     const stEl = $("settings-status");
@@ -707,7 +917,16 @@ Cooldown: <code>${g.cooldown_remaining_sec || 0}s</code> · Probe: <span id="pro
           runtime_provider: $("set-runtime-provider").value,
           permission_mode: $("set-permission-mode").value,
           l3_guardrails: $("set-l3-guardrails").checked,
-          chief_name: $("set-chief-name").value.trim(),
+          chief: {
+            name: $("set-chief-name").value.trim(),
+            role: $("set-chief-role").value.trim(),
+            runtime_provider: $("set-chief-engine").value,
+            permission_mode: $("set-chief-permission").value,
+            gateway_id: $("set-chief-gateway").value,
+            workspace: $("set-chief-workspace").value.trim(),
+            system_prompt: $("set-chief-prompt").value.trim(),
+            system_prompt_file: $("set-chief-file").value.trim(),
+          },
           worker_count: workerCount,
           workers: workerCount === 0 ? [] : collectHeteroWorkers(),
           workspace_root: $("set-workspace").value.trim(),
@@ -723,6 +942,7 @@ Cooldown: <code>${g.cooldown_remaining_sec || 0}s</code> · Probe: <span id="pro
       if (!(state.fleet.seats || []).some((s) => s.id === state.activeSeatId)) {
         state.activeSeatId = "chief";
       }
+      state.settingsDirty = false;
       renderSetup();
       renderSidebar();
       stEl.textContent = "✅ Saved & hot-reloaded";
@@ -765,6 +985,7 @@ Cooldown: <code>${g.cooldown_remaining_sec || 0}s</code> · Probe: <span id="pro
         method: "POST",
         body: JSON.stringify({
           id: $("gw-id").value.trim(),
+          provider: $("gw-provider").value,
           label: $("gw-label").value.trim(),
           model: $("gw-model").value.trim(),
           base_url: $("gw-url").value.trim(),
@@ -831,7 +1052,7 @@ Cooldown: <code>${g.cooldown_remaining_sec || 0}s</code> · Probe: <span id="pro
         if (state.preflight && !state.preflight.ready) {
           await selectView("setup");
         } else {
-          await selectSeat(state.activeSeatId);
+          await selectView("goals");
         }
       }
       connectSSE();

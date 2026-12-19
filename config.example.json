@@ -14,8 +14,7 @@
     "idle_warm_sec": 300,
     "max_session_mb": 4.0,
     "max_turns": 35,
-    "auto_compact_turns": 25,
-    "auto_compact_mb": 2.0,
+    "max_planning_turns": 15,
     "extra_env": {
       "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS": "0"
     }
@@ -23,9 +22,11 @@
   "fleet": {
     "chief": {
       "id": "chief",
-      "name": "Chief of Staff",
-      "role": "Coordinator & exception-driven decision proxy",
-      "system_prompt_file": ""
+      "name": "Personal Assistant",
+      "role": "Manages delegated goals and requests owner decisions when needed",
+      "system_prompt_file": "",
+      "system_prompt": "",
+      "workspace": ""
     },
     "workers": [
       {
@@ -54,6 +55,7 @@
         "id": "primary",
         "label": "Primary Anthropic Gateway",
         "model": "claude-sonnet-4-5",
+        "provider": "claude-code",
         "base_url": "https://api.anthropic.com",
         "api_key": "${ANTHROPIC_API_KEY}",
         "proxy": "",
@@ -64,6 +66,7 @@
         "id": "backup-1",
         "label": "Backup Failover Gateway",
         "model": "claude-sonnet-4-5",
+        "provider": "claude-code",
         "base_url": "",
         "api_key": "",
         "proxy": "",

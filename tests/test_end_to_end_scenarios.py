@@ -27,6 +27,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from fulcrum.adapters.web import WebCockpitAdapter
 from fulcrum.config import load_config, persist_config, write_json_secure
 from fulcrum.core.gateway import probe_endpoint
+from fulcrum.core.guardrails import check_tool_invocation, collect_protected_paths
 from fulcrum.core.orchestrator import FulcrumKernel
 from fulcrum.core.runtime import build_claude_permission_flags, build_codex_permission_flags
 from fulcrum.core.types import InboundMessage
@@ -36,7 +37,7 @@ MOCK_CODEX_SCRIPT = r"""#!/usr/bin/env python3
 import json, os, sys, time
 
 argv = sys.argv[1:]
-raw_prompt = argv[-1] if argv else ""
+raw_prompt = sys.stdin.read() if argv and argv[-1] == "-" else ""
 prompt = raw_prompt.split("[User Instruction]\n", 1)[1] if "[User Instruction]\n" in raw_prompt else raw_prompt
 
 # Record invoked flags for heterogeneous / permission-mode assertions
@@ -142,6 +143,7 @@ class TestEndToEndScenarios(unittest.TestCase):
         base = {
             "data_dir": os.path.join(self._tmp.name, f"data_{time.time_ns()}"),
             "workspace_root": self.ws_dir,
+            "worktrees_root": os.path.join(self._tmp.name, "worktrees"),
             "runtime": {
                 "provider": "codex",
                 "permission_mode": "safe",
@@ -218,6 +220,25 @@ class TestEndToEndScenarios(unittest.TestCase):
                 )
             )
             self.assertTrue(got_cb, "Chief must receive explicit Worker Failed Callback")
+        finally:
+            kernel.stop()
+
+    def test_codex_large_prompt_on_stdin_and_protected_file_alias(self):
+        kernel = self._make_kernel()
+        try:
+            marker = "stdin-fixture"
+            res = kernel.submit_to_seat(seat_id="B", prompt=marker + "x" * 200000)
+            self.assertTrue(res["ok"])
+            self.assertTrue(_wait_until(lambda: kernel.store.get_session(res["task_id"]).status == "done"))
+            with open(self.mock_log, encoding="utf-8") as f:
+                invocation = json.loads(f.readline())
+            self.assertEqual(invocation["argv"][-1], "-")
+            self.assertNotIn(marker, " ".join(invocation["argv"]))
+            self.assertIn(marker, kernel.store.get_session(res["task_id"]).last_result_preview)
+            alias = os.path.join(self.ws_dir, "fixture-link")
+            os.symlink(kernel.config.config_path, alias)
+            self.assertIsNotNone(check_tool_invocation("Read", {"file_path":"fixture-link"},
+                                                       collect_protected_paths(kernel.config), cwd=self.ws_dir))
         finally:
             kernel.stop()
 
@@ -402,6 +423,8 @@ class TestEndToEndScenarios(unittest.TestCase):
             self.assertNotIn("--dangerously-skip-permissions", claude_inv["argv"])
             self.assertEqual(claude_inv["base_url"], "https://alt.example.com")
             self.assertIn("read-only", codex_inv["argv"])
+            self.assertIn('model_provider="fulcrum"', codex_inv["argv"])
+            self.assertIn('model_providers.fulcrum.base_url="https://main.example.com/v1"', codex_inv["argv"])
             self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", codex_inv["argv"])
             self.assertEqual(codex_inv["base_url"], "https://main.example.com/v1")
         finally:
@@ -500,6 +523,65 @@ class TestEndToEndScenarios(unittest.TestCase):
                 opener.open(req_evil, timeout=5)
             self.assertEqual(ctx2.exception.code, 403)
 
+            # DNS Rebinding GET attack (spoofed Host on read/SSE endpoints when auth_token is empty) -> 403 Forbidden
+            req_rebind_get = urllib.request.Request(
+                f"{base_url}/api/overview",
+                headers={"Host": f"rebind.attacker.example:{web.bound_port}"},
+                method="GET",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx_rebind:
+                opener.open(req_rebind_get, timeout=5)
+            self.assertEqual(ctx_rebind.exception.code, 403)
+
+            # L3 file-tool protection + synchronous PreToolUse hook verification
+            protected = collect_protected_paths(kernel.config)
+            self.assertIsNotNone(check_tool_invocation("Read", {"file_path": kernel.config.config_path}, protected))
+            self.assertIsNotNone(check_tool_invocation("Edit", {"file_path": "~/.fulcrum/config.json"}, protected))
+            self.assertIsNone(
+                check_tool_invocation(
+                    "Bash",
+                    {"command": f'python3 -m fulcrum --config "{kernel.config.config_path}" status'},
+                    protected,
+                )
+            )
+            self.assertIsNone(check_tool_invocation("Bash", {"command": (
+                f'python3 -m fulcrum --config "{kernel.config.config_path}" goal create --brief "Compare teams A & B"'
+            )}, protected))
+            self.assertIsNotNone(check_tool_invocation("Bash", {"command": (
+                f'python3 -m fulcrum --config "{kernel.config.config_path}" dispatch --prompt-file "{protected[0]}"'
+            )}, protected))
+            # Multi-line newline-chained bypass attempt MUST still be caught by L3
+            self.assertIsNotNone(
+                check_tool_invocation(
+                    "Bash",
+                    {"command": f'python3 -m fulcrum status\ncat "{kernel.config.config_path}"'},
+                    protected,
+                )
+            )
+            run_dir = os.path.join(self._tmp.name, "hook_verify_run")
+            _, _, settings_file, _ = kernel.gateway.materialize_runtime(run_dir, provider="claude-code")
+            with open(settings_file, "r", encoding="utf-8") as sfh:
+                settings_obj = json.load(sfh)
+            hook_path = os.path.join(run_dir, ".claude", "l3_pretool_hook.py")
+            self.assertIn("PreToolUse", settings_obj.get("hooks", {}))
+            self.assertTrue(os.path.isfile(hook_path))
+            blocked_hook = subprocess.run(
+                [hook_path],
+                input=json.dumps({"tool_name": "Read", "tool_input": {"file_path": kernel.config.config_path}}),
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertEqual(blocked_hook.returncode, 2)
+            safe_hook = subprocess.run(
+                [hook_path],
+                input=json.dumps({"tool_name": "Read", "tool_input": {"file_path": os.path.join(self.ws_dir, "README.md")}}),
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertEqual(safe_hook.returncode, 0)
+
             # 4. Worktree L3 protected branch block + local no-remote prepare + API list & cleanup
             repo_dir = os.path.join(self.ws_dir, "demo-repo")
             os.makedirs(repo_dir, exist_ok=True)
@@ -524,7 +606,16 @@ class TestEndToEndScenarios(unittest.TestCase):
                 self.assertEqual(len(wts), 1)
                 self.assertEqual(wts[0]["task_id"], "t-good")
 
-            del_req = urllib.request.Request(f"{base_url}/api/worktrees/t-good?force=1", method="DELETE")
+            dirty_file = os.path.join(wt_path, "unreviewed.txt")
+            with open(dirty_file, "w", encoding="utf-8") as fh:
+                fh.write("Review this delivery first")
+            del_req = urllib.request.Request(f"{base_url}/api/worktrees/t-good", method="DELETE")
+            with self.assertRaises(urllib.error.HTTPError) as refused:
+                opener.open(del_req, timeout=5)
+            self.assertEqual(refused.exception.code, 409)
+            self.assertTrue(json.load(refused.exception)["error"])
+            self.assertTrue(os.path.isfile(dirty_file))
+            os.unlink(dirty_file)
             with opener.open(del_req, timeout=5) as resp:
                 res_del = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(res_del["ok"])

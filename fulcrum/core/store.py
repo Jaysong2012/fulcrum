@@ -7,7 +7,7 @@ import os
 import sqlite3
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from fulcrum.core.types import AuditLogEntry, DecisionItem, SessionRecord, StreamEvent
 
@@ -37,6 +37,14 @@ CREATE TABLE IF NOT EXISTS sessions (
     updated_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_seat_updated ON sessions(seat_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS goals (
+    id TEXT PRIMARY KEY,
+    status TEXT NOT NULL,
+    updated_at REAL NOT NULL,
+    document TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_goals_status ON goals(status, updated_at);
 
 CREATE TABLE IF NOT EXISTS messages (
     message_id TEXT PRIMARY KEY,
@@ -70,6 +78,10 @@ CREATE TABLE IF NOT EXISTS decisions (
     updated_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_decisions_status_updated ON decisions(status, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS decision_continuations (
+    decision_id TEXT PRIMARY KEY REFERENCES decisions(decision_id)
+);
 
 CREATE TABLE IF NOT EXISTS audit_logs (
     audit_id TEXT PRIMARY KEY,
@@ -119,10 +131,65 @@ class StateStore:
         with self._lock:
             self._conn.close()
 
+    def save_goal(self, goal: Dict[str, Any]) -> None:
+        goal["updated_at"] = time.time()
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO goals (id, status, updated_at, document) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET status=excluded.status, "
+                "updated_at=excluded.updated_at, document=excluded.document",
+                (goal["id"], goal["status"], goal["updated_at"], json.dumps(goal, ensure_ascii=False)),
+            )
+
+    def migrate_goal_reports(self, compact: Callable) -> None:
+        """Shrink pre-0.4 records at startup, preserving their order and in-flight state."""
+        with self._lock:
+            if self._conn.execute("PRAGMA user_version").fetchone()[0] >= 1:
+                return
+            ids = self._conn.execute("SELECT id FROM goals WHERE length(document) > 4000").fetchall()
+            complete = True
+            for row in ids:
+                goal = self.get_goal(row[0])
+                changed, archived = compact(goal)
+                if changed:
+                    with self._conn:
+                        self._conn.execute("UPDATE goals SET document=? WHERE id=?",
+                                           (json.dumps(goal, ensure_ascii=False), goal["id"]))
+                complete = complete and archived
+            if complete:
+                with self._conn:
+                    self._conn.execute("PRAGMA user_version=1")
+
+    def goal_counts(self) -> Dict[str, int]:
+        with self._lock:
+            return dict(self._conn.execute("SELECT status, COUNT(*) FROM goals GROUP BY status").fetchall())
+
+    def get_goal(self, goal_id: str) -> Dict[str, Any]:
+        with self._lock:
+            row = self._conn.execute("SELECT document FROM goals WHERE id=?", (goal_id,)).fetchone()
+        if not row:
+            raise KeyError(goal_id)
+        return json.loads(row[0])
+
+    def list_goals(self, statuses: tuple = (), *, limit: int = -1, offset: int = 0) -> List[Dict[str, Any]]:
+        sql = "SELECT document FROM goals"
+        if statuses:
+            sql += " WHERE status IN (" + ",".join("?" for _ in statuses) + ")"
+        with self._lock:
+            rows = self._conn.execute(sql + " ORDER BY updated_at DESC, id LIMIT ? OFFSET ?",
+                                      (*statuses, limit, offset)).fetchall()
+        return [json.loads(row[0]) for row in rows]
+
     # ── Sessions ──────────────────────────────────────────────────────────────
 
-    def upsert_session(self, rec: SessionRecord) -> None:
-        with self._lock:
+    def upsert_session(self, rec: SessionRecord, *, continuation_id: str = "") -> None:
+        with self._lock, self._conn:
+            if continuation_id:
+                claimed = self._conn.execute(
+                    "DELETE FROM decision_continuations WHERE decision_id=?", (continuation_id,)
+                ).rowcount
+                if not claimed:
+                    raise ValueError("Decision continuation already dispatched")
             self._conn.execute(
                 """
                 INSERT INTO sessions (
@@ -172,7 +239,6 @@ class StateStore:
                     rec.updated_at,
                 ),
             )
-            self._conn.commit()
 
     def _row_to_session(self, row: sqlite3.Row) -> SessionRecord:
         return SessionRecord(
@@ -216,6 +282,11 @@ class StateStore:
                 ).fetchall()
             return [self._row_to_session(r) for r in rows]
 
+    def active_sessions(self) -> List[SessionRecord]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM sessions WHERE status IN ('starting','running')").fetchall()
+            return [self._row_to_session(row) for row in rows]
+
     def mark_seat_sessions_closed(self, seat_id: str, channel_id: str = "") -> None:
         with self._lock:
             if channel_id:
@@ -235,7 +306,10 @@ class StateStore:
             cur = self._conn.execute(
                 """
                 UPDATE sessions
-                SET status = 'done', last_step = 'Recovered after kernel restart', updated_at = ?
+                SET status = CASE status WHEN 'warm_standby' THEN 'done' ELSE 'interrupted' END,
+                    last_step = CASE status WHEN 'warm_standby' THEN 'Idle process released on restart'
+                                ELSE 'Interrupted by kernel restart; verify progress before resuming' END,
+                    updated_at = ?
                 WHERE status IN ('starting', 'running', 'warm_standby')
                 """,
                 (time.time(),),
@@ -286,10 +360,13 @@ class StateStore:
             )
             self._conn.commit()
 
-    def list_messages(self, seat_id: Optional[str] = None, channel_id: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
+    def list_messages(self, seat_id: Optional[str] = None, channel_id: Optional[str] = None, limit: int = 100,
+                      include_internal: bool = True) -> List[Dict[str, Any]]:
         with self._lock:
             clauses = []
             params: List[Any] = []
+            if not include_internal:
+                clauses.append("source != 'internal'")
             if seat_id:
                 clauses.append("seat_id = ?")
                 params.append(seat_id)
@@ -324,25 +401,20 @@ class StateStore:
 
     # ── Decisions (L2 Inbox Zero) ─────────────────────────────────────────────
 
-    def upsert_decision(self, item: DecisionItem) -> None:
+    def upsert_decision(self, item: DecisionItem, *, create_only: bool = False) -> bool:
         with self._lock:
-            self._conn.execute(
+            changed = self._conn.execute(
                 """
                 INSERT INTO decisions (
                     decision_id, title, question, recommend, alternatives, context,
                     status, resolution, source_seat, links_json, created_at, updated_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(decision_id) DO UPDATE SET
-                    title=excluded.title,
-                    question=excluded.question,
-                    recommend=excluded.recommend,
-                    alternatives=excluded.alternatives,
-                    context=excluded.context,
-                    status=excluded.status,
-                    resolution=excluded.resolution,
-                    source_seat=excluded.source_seat,
-                    links_json=excluded.links_json,
-                    updated_at=excluded.updated_at
+                    title=excluded.title, question=excluded.question, recommend=excluded.recommend,
+                    alternatives=excluded.alternatives, context=excluded.context, status=excluded.status,
+                    resolution=excluded.resolution, source_seat=excluded.source_seat,
+                    links_json=excluded.links_json, updated_at=excluded.updated_at
+                WHERE ? = 0
                 """,
                 (
                     item.decision_id,
@@ -357,9 +429,11 @@ class StateStore:
                     json.dumps(item.links, ensure_ascii=False),
                     item.created_at,
                     item.updated_at,
+                    int(create_only),
                 ),
             )
             self._conn.commit()
+            return bool(changed.rowcount)
 
     def _row_to_decision(self, row: sqlite3.Row) -> DecisionItem:
         return DecisionItem(
@@ -400,27 +474,48 @@ class StateStore:
 
     # ── L1 Audit Logs ─────────────────────────────────────────────────────────
 
-    def append_audit(self, entry: AuditLogEntry) -> None:
+    def finish_decision(self, item: DecisionItem, audit: AuditLogEntry, *, notify: bool) -> bool:
+        with self._lock, self._conn:
+            changed = self._conn.execute(
+                "UPDATE decisions SET status=?, resolution=?, updated_at=? WHERE decision_id=? AND status='pending'",
+                (item.status, item.resolution, item.updated_at, item.decision_id),
+            ).rowcount
+            if changed:
+                self._insert_audit(audit)
+                if notify:
+                    self._conn.execute("INSERT INTO decision_continuations VALUES (?)", (item.decision_id,))
+            return bool(changed)
+
+    def pending_continuations(self) -> List[DecisionItem]:
         with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO audit_logs (
-                    audit_id, level, title, action, reason, seat_id, decision_id, links_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    entry.audit_id,
-                    entry.level,
-                    entry.title,
-                    entry.action,
-                    entry.reason,
-                    entry.seat_id,
-                    entry.decision_id,
-                    json.dumps(entry.links, ensure_ascii=False),
-                    entry.created_at,
-                ),
-            )
-            self._conn.commit()
+            rows = self._conn.execute(
+                "SELECT d.* FROM decision_continuations c JOIN decisions d USING(decision_id) ORDER BY c.rowid"
+            ).fetchall()
+            return [self._row_to_decision(row) for row in rows]
+
+    def append_audit(self, entry: AuditLogEntry) -> None:
+        with self._lock, self._conn:
+            self._insert_audit(entry)
+
+    def _insert_audit(self, entry: AuditLogEntry) -> None:
+        self._conn.execute(
+            """
+            INSERT INTO audit_logs (
+                audit_id, level, title, action, reason, seat_id, decision_id, links_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                entry.audit_id,
+                entry.level,
+                entry.title,
+                entry.action,
+                entry.reason,
+                entry.seat_id,
+                entry.decision_id,
+                json.dumps(entry.links, ensure_ascii=False),
+                entry.created_at,
+            ),
+        )
 
     def list_audits(self, limit: int = 100) -> List[AuditLogEntry]:
         with self._lock:
@@ -447,7 +542,7 @@ class StateStore:
 
     def append_stream_event(self, ev: StreamEvent) -> None:
         with self._lock:
-            self._conn.execute(
+            cur = self._conn.execute(
                 """
                 INSERT INTO stream_events (seat_id, seat_name, task_id, kind, summary, detail_json, timestamp)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -462,10 +557,9 @@ class StateStore:
                     ev.timestamp,
                 ),
             )
-            # Keep table bounded (~3000 latest events)
-            self._conn.execute(
-                "DELETE FROM stream_events WHERE id NOT IN (SELECT id FROM stream_events ORDER BY id DESC LIMIT 3000)"
-            )
+            last_id = cur.lastrowid or 0
+            if last_id % 100 == 0 and last_id > 3000:
+                self._conn.execute("DELETE FROM stream_events WHERE id <= ?", (last_id - 3000,))
             self._conn.commit()
 
     def list_stream_events(self, seat_id: Optional[str] = None, limit: int = 80) -> List[Dict[str, Any]]:

@@ -1,166 +1,132 @@
 # ⚡ Fulcrum
 
-> *"Give me a fulcrum, and I shall move the world."*
->
-> **Pluggable Multi-Agent OS Kernel & Web Cockpit** — turn local AI coding CLIs (**Claude Code** & **OpenAI Codex CLI**) into a coordinated, self-healing **1 Chief of Staff + 0..N Full-Stack Engineers** fleet that runs across any Web UI, IM channel, or multi-node workstation setup.
+English · [简体中文](README.zh-CN.md)
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Python 3.9+](https://img.shields.io/badge/python-3.9+-green.svg)](pyproject.toml)
-[![Zero Dependencies](https://img.shields.io/badge/dependencies-zero%20(stdlib)-brightgreen.svg)](pyproject.toml)
+> “Give me a fulcrum, and I shall move the world.”
 
----
+Fulcrum is a **Personal Chief-of-Staff Agent Kernel** built on top of local Coding CLIs (Claude Code and Codex). Individual coding agents are already capable; the real bottleneck has shifted to **human attention**—juggling terminal tabs, copying context across steps, and babysitting prompts. Fulcrum replaces terminal micromanagement with **Exception-Driven Delegation**: you state the objective and authority boundary; your assistant decomposes work, assigns specialized seats, carries code changes forward across sequential worktree batches, handles recoverable setbacks, and verifies deliverables quietly (L1). It contacts you proactively only for genuine owner decisions or additional authorization (L2), and applies L3 safety checks to recognized risky commands and sensitive paths.
 
-## Why Fulcrum?
+For example, you might ask, “Check that the client and server can ship together. Fix any compatibility issues and ask me before releasing.” The assistant can assign the investigations, coordinate interface changes on a shared goal feature branch, and arrange an integration test. You retain the release decision and can ask for progress at any time via Web, CLI, or chat.
 
-Modern AI coding CLIs (like Claude Code) are extraordinarily capable inside a single terminal, yet running them at real engineering scale hits four structural walls:
+The web interface is the built-in communication channel, and the kernel natively handles channel-agnostic delegation and sign-off commands (`/goal`, `/goals`, `/approve`, `/reject`). Any attached IM `ChannelAdapter` (such as future WeChat or Feishu plugins) automatically inherits deduplicated decision cards, in-chat sign-off, and completion delivery backed by the workstation kernel.
 
-1. **Single-thread bottleneck**: One long refactor or test suite blocks every other question and task.
-2. **Session lifecycle dilemma**: Spawning a fresh session on every message wastes cold-start latency and loses context; keeping one session forever hits context bloat, cold-cache token spikes, and `Prompt is too long` deadlocks.
-3. **Branch & worktree collisions**: Parallel coding tasks inside one checkout constantly trample each other's git state.
-4. **Channel & gateway fragility**: Your agent fleet shouldn't be locked to one IM app or die whenever a single LLM gateway hits hourly rate limits / 504 timeouts.
+[![MIT license](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-blue.svg)](pyproject.toml)
 
-**Fulcrum separates the Multi-Agent Kernel from the Channel Surface**:
+## Quick start
 
-```text
-   ┌───────────────────────────┐       ┌───────────────────────────┐       ┌───────────────────────────┐
-   │  Built-in Web Cockpit     │       │  Custom / Private IM      │       │  Future Mesh Hub / CLI    │
-   │  (Zero-build SPA + SSE)   │       │  Plugin (ChannelAdapter)  │       │  (Multi-Node Federation)  │
-   └─────────────┬─────────────┘       └─────────────┬─────────────┘       └─────────────┬─────────────┘
-                 └─────────────────────────┬─────────┴───────────────────────────────────┘
-                                           │  Normalized InboundMessage / OutboundMessage / StreamEvent
-                                           ▼
-   ┌───────────────────────────────────────────────────────────────────────────────────────────────────┐
-   │                                  Fulcrum Core Kernel (Platform-Agnostic)                          │
-   │                                                                                                   │
-   │  • Fleet Orchestrator  : 1 Chief of Staff + N Homogeneous Engineers (LRU dispatch + callbacks)    │
-   │  • 4-State Session FSM : live_inject → 5m warm_standby → 90m sticky --resume → clean rollover     │
-   │  • Worktree Isolation  : On-demand multi-repo git worktrees (<worktrees>/<task_id>/<repo>)        │
-   │  • LLM Gateway HA      : Primary ⇄ Backup failover, synthetic-200 quota detection, hourly probe   │
-   │  • Decision Center     : L1 Autonomous Audit Log / L2 Pending Decisions (Inbox Zero) / L3 Guard   │
-   │  • SQLite WAL Store    : Durable single source of truth + in-process EventBus                     │
-   └───────────────────────────────────────────────────────────────────────────────────────────────────┘
-```
+From a source checkout on macOS or Linux, Python 3.9+ is enough to open the cockpit. Fulcrum uses the Python standard library and serves its own HTML, CSS and JavaScript.
 
----
-
-## Key Capabilities
-
-- **Zero External Dependencies**: Runs out-of-the-box on Python 3.9+ standard library (`sqlite3`, `ThreadingHTTPServer`, SSE, `subprocess`) with a built-in zero-build Web Cockpit.
-- **Heterogeneous `1 Chief + 0..8 Seats` Fleet (`Claude Code` + `OpenAI Codex CLI`)**:
-  - **Solo Chief Mode (`0` workers)**: Run a single autonomous Chief of Staff with zero delegation overhead.
-  - **Mixed Specialist Fleet (`1..8` workers)**: Assign each seat its own **Name**, **Role**, **Runtime Engine** (`claude-code` or `codex`), **Sandbox Permission Mode** (`safe` / `read_only` / `full_auto`), and **Preferred LLM Gateway** directly in the Web UI.
-- **Trustworthy Unattended Execution (Verified via Real Subprocess E2E Tests)**:
-  - **Zero False-Done**: Any non-zero exit code or `turn.failed` / `error` event is strictly marked `failed` (`needs_attention` red badge in UI + explicit `❌ Worker Failed Callback` to Chief), preserving partial progress alongside the exact error.
-  - **Strict Cross-Channel Session Isolation**: Busy workers running background work orders NEVER cross-contaminate with direct follow-ups from another channel — incoming cross-channel messages queue cleanly in FIFO order and run in their own isolated session automatically.
-  - **Programmatic L3 Guardrails & Sandboxes**: Defaults to safe execution (`--permission-mode acceptEdits` / `--sandbox workspace-write`, or `read_only` for reviewers) instead of blanket approval bypass; live secret redaction scrubs configured keys from all streams; dangerous shell commands (e.g., `git push --force origin main`, `rm -rf /`, reading `~/.fulcrum/config.json`) kill the subprocess in real time, log an L3 audit, and escalate an L2 decision card.
-  - **Localhost CSRF & Worktree Safety**: Enforces `Host` / `Origin` / `Content-Type: application/json` guards on localhost Web APIs; blocks creating worktrees directly on `main`/`master`; provides Web UI & CLI (`fulcrum worktree-clean`) cleanup.
-- **Auto-Preflight & Closed-Loop Web Setup Wizard**: Launch `python3 -m fulcrum serve` directly — if your CLI binary, workspace directory, or LLM gateway is missing, the Web Cockpit automatically opens **⚙️ Setup & Readiness** to guide you through configuration, live connection testing, and hot-reload persistence (`~/.fulcrum/config.json`, `0600`, preserving `${ENV_VAR}` placeholders).
-- **4-State Elastic Session Lifecycle**:
-  - `live_inject`: Inject follow-ups directly into an active turn's `stream-json` stdin without spawning a duplicate process (aligned via `queued_turn_count`).
-  - `warm_standby`: Keep processes warm for 5 minutes (aligned with Prompt Cache TTL) for `<100ms` follow-ups; auto-retire to `0 MB` RAM when idle.
-  - `sticky --resume`: Automatically resume same-channel sessions within 90 minutes while under size/turn caps (never hijacking closed background work orders).
-  - Auto-healing rollover: Automatically rotates on `Prompt is too long` or volume caps with carryover summaries.
-- **On-Demand Multi-Repo Git Worktrees**: Pure Q&A creates zero directories; code edits spin up isolated `~/.fulcrum/worktrees/<task_id>/<repo>` branches from `origin/main` or `origin/master`.
-- **Ordered N-Gateway High Availability Pool**: Configure any number of prioritized LLM gateways directly in the Web UI (add / edit / delete / reorder ↑↓ / live probe). Seamless cascading failover on 429/5xx/timeouts *and* disguised HTTP 200 hourly quota banners, smart cooldown until `:00:15` of the next hour, and `/v1/models` health-probed failback.
-- **Exception-Driven Decision Governance (L1 / L2 / L3)**:
-  - **L1 Autonomous Log**: Low-risk actions finish quietly and record an auditable trace (`title + action + reason`) without spamming your inbox.
-  - **L2 Pending Decisions (Inbox Zero)**: High-risk or multi-option trade-offs appear in the Web Cockpit's **Pending Decisions** panel (and `/todo`) with one-click Approve / Alternative / Custom actions.
-- **Pluggable `ChannelAdapter` Architecture**: Run the open-source Web Cockpit standalone on your personal machine, or drop any custom/private IM adapter into `adapters.plugins` to run multiple channels in parallel on the exact same Kernel.
-
----
-
-## Quick Start (Zero-Friction Closed Loop)
-
-### Option A: One-Command Interactive Bootstrap (Recommended)
-
-Installs your chosen coding agent CLI (**Claude Code** and/or **OpenAI Codex CLI**), creates your workspace directory, lets you pick **`0..8` worker seats** (`0` = Solo Chief mode), configures your **1..N LLM Gateways**, and saves everything locally into `~/.fulcrum/config.json` (`chmod 0600`, strictly outside git):
-
-```bash
-git clone https://github.com/Jaysong2012/fulcrum.git
-cd fulcrum
-bash scripts/bootstrap.sh
-# or: python3 -m fulcrum setup
-```
-
-> Non-interactive example (e.g., Codex CLI + Solo Chief mode `0` workers):
-> ```bash
-> bash scripts/bootstrap.sh --runtime codex --workers 0 --workspace ~/workspace --non-interactive
-> ```
-
-### Option B: Launch Web Cockpit Directly & Configure in Browser
-
-```bash
+```sh
 git clone https://github.com/Jaysong2012/fulcrum.git
 cd fulcrum
 python3 -m fulcrum serve
 ```
 
-1. Open **`http://127.0.0.1:7788`** in your browser.
-2. On first run, Fulcrum automatically detects your local environment and opens **⚙️ Setup & Readiness** if any prerequisite is missing.
-3. Choose your **Runtime Engine** (`Claude Code` / `Codex`), set **Worker Count (`0` = Solo Chief, `1–8` = Fleet)**, set your **Workspace Directory**, and add/test your **LLM Gateways** right in the browser — all changes save securely to `~/.fulcrum/config.json` (`0600`) and take effect immediately without restarting.
+For a remote server, run the same commands there, then run `ssh -N -L 7788:127.0.0.1:7788 user@server` on your computer. Open the local address below while the tunnel is running. Binding the server directly to an external interface requires `adapters.web.auth_token`.
 
-Optional editable install for the global `fulcrum` CLI command:
+1. Open **http://127.0.0.1:7788**. On first load, the cockpit opens **Setup & Readiness** if required settings are missing.
+2. Choose the default runtime and workspace in **Setup & Readiness**. Set individual prompts and workspace overrides as needed. Readiness checks cover the CLIs, directories and prompt files used by the configured seats.
+3. Add an enabled gateway with a base URL, API key and model. Claude Code requires a Messages-compatible service. Codex requires a Responses API base URL, commonly ending in `/v1`. Mixed fleets can select a compatible preferred gateway per seat. **Test Connection** probes the models endpoint. A short goal verifies the execution path.
+4. Open **我的委托** (Goals), enter the objective and authority granted, then select **交给助理** (Delegate). The assistant can work directly or assign up to eight workers. Expand the execution record to inspect results. Answer requests in **决策与授权** (Decisions and authorization). Approval continues the same goal. Rejection ends it.
 
-```bash
-pip install -e .
-fulcrum doctor
-fulcrum serve
+For interactive installation, run `bash scripts/bootstrap.sh` from the checkout, or use `python3 -m fulcrum setup`. The script can install the selected CLIs via npm, create the workspace and write the configuration. Run `python3 -m fulcrum doctor` to check readiness. An editable install (`python3 -m pip install -e .`) also makes the `fulcrum` command available from other directories.
+
+The CLI checks `--config` first, followed by `FULCRUM_CONFIG`, an existing `./config.json`, then `~/.fulcrum/config.json`. Fulcrum writes the configuration with mode `0600` and supports environment references such as `${ANTHROPIC_API_KEY}` for gateway keys. [Example configuration](config.example.json)
+
+### Customize the assistant
+
+Configure each seat in the web setup or under `fleet.chief` and `fleet.workers[]`. An inline `system_prompt` takes precedence over `system_prompt_file`. Leaving both empty selects the built-in charter. Both accept `{seat_name}` and `{task_id}`. For delegated goals the kernel appends its action protocol.
+
+Set `workspace` on a seat to override the global `workspace_root`. Work orders naming a repository resolve it under the assigned seat’s workspace and run in the resulting worktree. Seats can use different CLIs. [Assistant kernel design and capability inventory (Chinese)](docs/ASSISTANT_KERNEL.zh-CN.md)
+
+## Delegate a goal or work order from the CLI
+
+With the server running (`python3 -m fulcrum serve`), you can delegate a durable multi-step goal to the assistant or dispatch a single standalone work order:
+
+```sh
+# Recommended: delegate a durable goal managed end-to-end by your personal assistant
+python3 -m fulcrum goal create \
+  --brief "Audit test coverage in my-repo and add tests for critical gaps" \
+  --boundary "Edit tests and run the suite on an isolated branch; ask before merging"
+
+python3 -m fulcrum goal list
+
+# Or: dispatch one standalone work order directly to an idle worker
+python3 -m fulcrum dispatch --worker auto --task-id review-tests \
+  --repo my-repo --title "Review test coverage" \
+  --prompt "Inspect the tests and report one important untested behavior."
 ```
 
----
+Within a delegated goal, sequential tasks targeting the same repository automatically reuse the goal's feature branch and worktree, while concurrent tasks on the same repository isolate onto separate worktrees. Before the next batch the kernel applies each child’s file changes to the goal worktree. Conflicts require a verified integration work order before delivery. After reviewing changes, run `python3 -m fulcrum worktree-clean --task-id <task_id>` to remove a completed worktree.
 
-## Built-in Slash Commands (0-Token)
+## How it works
 
-Available in the Web Cockpit and any connected `ChannelAdapter`:
+| Component | Current behavior |
+| --- | --- |
+| Seats and channels | Each worker can have its own role, runtime, permission mode and preferred gateway. Conversations are matched by seat and channel ID. A message for a different channel queues in memory when its seat is busy. Use distinct channel IDs across adapters. |
+| Claude Code | On worker seats the runtime can inject a same-session follow-up into a running process, keep it warm after a conversational turn (five minutes by default), and resume a saved session. The default reuse window is 90 minutes, with rotation at 35 turns or 4 MB of Claude session history. |
+| Codex CLI | Each turn sends its prompt on stdin to `codex exec --json`. Chats and goal planners resume their own threads. The kernel supplies current goal state on each planning turn and refreshes the status snapshot on each assistant chat turn. |
+| Gateways | The cockpit can add, edit, reorder, pin and probe gateways. In automatic mode, recognized errors can put a gateway on cooldown and trigger one failover retry for the turn. The Claude driver also checks for known quota messages in otherwise successful responses. |
+| Decisions and L3 | L1 records audits. L2 records owner decisions and authorizations. On Claude Code, a native `PreToolUse` hook blocks dangerous commands and secret-file reads synchronously before execution; stream monitoring and secret redaction cover all runtimes. |
+| Storage and context | SQLite in WAL mode persists state; full worker reports are archived to `0600` files under `reports/` with bounded context summaries fed to the assistant. SSE streams live updates to the cockpit. |
+
+The assistant can turn an owner's chat message into a durable goal without shell access. Solo goals open a feature worktree when the assistant's workspace is a Git checkout. From a directory containing repositories, the assistant can select the target before editing. A goal pauses after `runtime.max_planning_turns` planning turns (default 15). Resuming grants another planning budget.
+
+Set each gateway's `provider` to `claude-code` (Messages), `codex` (Responses), or `both` for a proxy that serves both protocols. Automatic failover uses compatible endpoints. Older configurations infer the protocol from seat pins, recognizable model names, then the default runtime. HTTP 404 or 405 on the model listing establishes reachability. A completed model turn verifies inference.
+
+Claude's `safe` mode preapproves specific common verification commands, including `git status`, `pytest -q`, `python3 -m unittest discover -s tests` and `npm test`. Running tests executes the workspace's code. Read-only seats keep Bash disabled.
+
+### Local chat commands
+
+The kernel handles these commands directly for messages marked as coming from the owner across Web and any attached IM adapter.
 
 | Command | Effect |
-|---|---|
-| `/todo` | List all pending L2 decisions (Inbox Zero) |
-| `/status` | Fleet health, active gateway, pending count, loaded adapters |
-| `/workers` | Live status of Chief + all Engineer seats (`running` / `warm_standby` / `idle`) |
-| `/gateway [auto\|primary\|backup]` | Live `/v1/models` probe or manual gateway pinning |
-| `/stop` | Immediately abort the active turn on the current seat |
-| `/new` | Seal current sticky session and start fresh |
+| --- | --- |
+| `/goal <brief> \| <scope>` | Delegate a new durable goal from the current chat channel. |
+| `/goals` | List recent delegated goals, task progress and pending request IDs. |
+| `/todo` | List pending L2 decisions and authorizations. |
+| `/approve <id> [note]`, `/reject <id> [reason]` | Sign off (defaults to recommendation) or reject a pending L2 item directly in chat. |
+| `/status` | Show seats, goal counts, loaded adapters, active gateway and pending decision count. |
+| `/workers` | Show each seat's activity and latest task. |
+| `/gateway`, `/gateway auto`, `/gateway <id>` | Probe gateways, restore automatic selection, or pin the pool to a configured gateway. |
+| `/stop` | Stop the selected seat (pausing any active goal turn) and clear its queued messages. |
+| `/new` | Stop the selected seat, clear its queue and start fresh in the current channel. |
 
----
+### Connect another channel
 
-## Writing a Custom or Private Channel Adapter
+The Web Cockpit is the bundled channel. To connect an IM service, implement `ChannelAdapter` to translate incoming messages and deliver replies. The example has hooks for polling and sending. Supply the calls to your service's API. [Example adapter](examples/custom_adapter_example.py)
 
-Fulcrum's core stays 100% open-source and vendor-neutral. To connect Slack, Telegram, Lark, Discord, or a private enterprise IM platform, implement `ChannelAdapter` (see [`examples/custom_adapter_example.py`](examples/custom_adapter_example.py)) and register it in `config.json`:
+To load the example when starting from the repository root, include this fragment in your configuration and restart Fulcrum.
 
 ```json
 {
   "adapters": {
-    "web": { "enabled": true, "host": "127.0.0.1", "port": 7788, "auth_token": "..." },
-    "plugins": [
-      {
-        "name": "my-private-im",
-        "enabled": true,
-        "entrypoint": "~/.fulcrum/plugins/my_im_adapter.py:MyIMAdapter",
-        "settings": { "poll_interval_sec": 15 }
-      }
-    ]
+    "plugins": [{
+      "name": "example-im",
+      "enabled": true,
+      "entrypoint": "examples/custom_adapter_example.py:ExampleCustomIMAdapter",
+      "settings": { "poll_interval_sec": 15 }
+    }]
   }
 }
 ```
 
-Both the built-in Web Cockpit and your custom IM plugin run **in parallel** on the same Kernel, sharing sessions, L1/L2 decision state, telemetry streams, and gateway failover.
+## Operational limits
 
----
+- **Restart recovery.** Goals and pending requests persist in SQLite. A step interrupted during execution requires inspection before resuming. The temporary queue for direct seat chat is in memory.
+- **Permissions and logs.** An authorization answer preserves the configured CLI sandbox. Claude’s PreToolUse hook denies matching calls before execution and returns feedback to the model. Codex monitoring reacts to CLI events and an operation may already have started. These checks cover recognized patterns. Filesystem and process isolation depend on the CLI sandbox and OS permissions. With guardrails enabled Fulcrum filters recognized secrets from its transcripts and stderr logs. Model clients and repositories manage their own files.
 
-## Roadmap
+## Tests and roadmap
 
-- [x] **v0.1 — Pluggable Kernel + Open-Source Web Cockpit**: 1 Chief + N Engineers, 4-state sticky sessions, multi-repo worktrees, dual-gateway HA, L1/L2 decision governance, SSE live `xwatch` stream, dynamic external plugin loader.
-- [ ] **v0.2 — Multi-Runtime Providers**: Pluggable `BaseAgentRuntime` drivers for Codex CLI, OpenCode, and Gemini CLI alongside Claude Code.
-- [ ] **v0.3 — Multi-Node Mesh Federation**: Outbound WebSocket worker-node registration so one Web Cockpit can orchestrate multiple personal workstations and cloud Linux nodes securely.
-- [ ] **v0.4 — Cron & Event Triggers**: Built-in scheduled jobs, webhook triggers, and PR/CI event pipelines.
+```sh
+python3 -m unittest discover -s tests -v
+```
 
----
+The suite exercises dispatch, channel queues, failure callbacks, gateway selection, the Web API and worktree cleanup. The subprocess scenarios launch local scripts that emit representative Claude and Codex events. When Claude Code is installed, the suite also runs its native permission engine against a loopback Messages endpoint. These tests run without paid model calls. [Native CLI test](tests/test_claude_permissions.py) · [End-to-end scenarios](tests/test_end_to_end_scenarios.py)
 
-## Architecture Deep Dive
-
-See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full kernel specification, session state machine, and security boundaries.
+The current kernel runs on one workstation. Web is available. WeChat and Feishu are pending integrations. Multi-node federation, additional runtimes, scheduled jobs and webhook triggers are roadmap items. [Architecture notes](docs/ARCHITECTURE.md)
 
 ## License
 
-MIT © [Jaysong2012](https://github.com/Jaysong2012)
+[MIT © 2026 Jaysong2012](LICENSE)

@@ -5,34 +5,83 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import tempfile
 import time
-from typing import Dict, Tuple
+from typing import Dict, List, Optional, Tuple
+
+
+def _git_env() -> Dict[str, str]:
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
 
 
 class WorktreeManager:
     """Creates isolated `<worktrees_root>/<task_id>/<repo_name>` worktrees without touching main checkouts."""
+
+    PROTECTED_BRANCHES = frozenset({"main", "master", "head"})
 
     def __init__(self, workspace_root: str, worktrees_root: str) -> None:
         self.workspace_root = os.path.abspath(os.path.expanduser(workspace_root))
         self.worktrees_root = os.path.abspath(os.path.expanduser(worktrees_root))
 
     def resolve_repo(self, repo_arg: str) -> str:
-        if os.path.isabs(repo_arg) and os.path.exists(os.path.join(repo_arg, ".git")):
-            return os.path.abspath(repo_arg)
-        cand = os.path.join(self.workspace_root, repo_arg)
+        arg = (repo_arg or "").strip()
+        if not arg:
+            raise FileNotFoundError("Repository name is empty")
+        if os.path.isabs(arg) and os.path.exists(os.path.join(arg, ".git")):
+            return os.path.abspath(arg)
+        cand = os.path.abspath(os.path.join(self.workspace_root, arg))
         if os.path.exists(os.path.join(cand, ".git")):
             return cand
-        # One level nested search under workspace_root
+        if arg == os.path.basename(self.workspace_root) and os.path.exists(os.path.join(self.workspace_root, ".git")):
+            return self.workspace_root
         if os.path.isdir(self.workspace_root):
             for entry in sorted(os.listdir(self.workspace_root)):
-                sub = os.path.join(self.workspace_root, entry, repo_arg)
+                sub = os.path.join(self.workspace_root, entry, arg)
                 if os.path.exists(os.path.join(sub, ".git")):
-                    return sub
+                    return os.path.abspath(sub)
         raise FileNotFoundError(f"Git repository not found: {repo_arg} (under {self.workspace_root})")
 
-    PROTECTED_BRANCHES = frozenset({"main", "master", "head"})
+    def _task_root(self, task_id: str) -> str:
+        if task_id in ("", ".", "..") or task_id != os.path.basename(task_id):
+            raise ValueError("Invalid worktree task ID")
+        return os.path.join(self.worktrees_root, task_id)
 
-    def prepare(self, task_id: str, repo_arg: str, branch_name: str = "") -> Tuple[str, str, str]:
+    @staticmethod
+    def _current_branch(repo_or_wt_path: str) -> str:
+        try:
+            res = subprocess.run(
+                ["git", "-C", repo_or_wt_path, "rev-parse", "--abbrev-ref", "HEAD"],
+                capture_output=True,
+                text=True,
+                env=_git_env(),
+                timeout=4,
+            )
+            if res.returncode == 0:
+                return (res.stdout or "").strip()
+        except Exception:
+            pass
+        return ""
+
+    @staticmethod
+    def _resolve_base_ref(repo_path: str, base_ref: str = "") -> str:
+        cand = (base_ref or "").strip()
+        if cand:
+            chk = subprocess.run(
+                ["git", "-C", repo_path, "rev-parse", "--verify", "--quiet", cand],
+                capture_output=True,
+                text=True,
+                env=_git_env(),
+                timeout=5,
+            )
+            if chk.returncode == 0:
+                return cand
+        return "HEAD"
+
+    def prepare(
+        self, task_id: str, repo_arg: str, branch_name: str = "", base_ref: str = ""
+    ) -> Tuple[str, str, str]:
         repo_path = self.resolve_repo(repo_arg)
         repo_name = os.path.basename(os.path.normpath(repo_path))
         branch = (branch_name or f"feat/{task_id}-{time.strftime('%Y%m%d')}").strip()
@@ -42,61 +91,62 @@ class WorktreeManager:
                 "Use an isolated feature branch such as 'feat/...'."
             )
 
-        task_root = os.path.join(self.worktrees_root, task_id)
+        task_root = self._task_root(task_id)
         os.makedirs(task_root, mode=0o700, exist_ok=True)
         wt_path = os.path.join(task_root, repo_name)
         if os.path.exists(os.path.join(wt_path, ".git")):
-            return repo_path, wt_path, branch
+            actual_br = self._current_branch(wt_path) or branch
+            return repo_path, wt_path, actual_br
 
-        base_ref = self._detect_default_base_ref(repo_path)
+        resolved_base = self._resolve_base_ref(repo_path, base_ref)
         br_exists = (
             subprocess.run(
-                ["git", "-C", repo_path, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"]
+                ["git", "-C", repo_path, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"],
+                env=_git_env(),
+                timeout=5,
             ).returncode
             == 0
         )
         if br_exists:
             cmd = ["git", "-C", repo_path, "worktree", "add", wt_path, branch]
         else:
-            cmd = ["git", "-C", repo_path, "worktree", "add", "-b", branch, wt_path, base_ref]
+            cmd = ["git", "-C", repo_path, "worktree", "add", "-b", branch, wt_path, resolved_base]
 
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        res = subprocess.run(cmd, capture_output=True, text=True, env=_git_env(), timeout=30)
         if res.returncode != 0:
             raise RuntimeError(f"git worktree add failed: {res.stderr.strip() or res.stdout.strip()}")
         return repo_path, wt_path, branch
 
-    def _detect_default_base_ref(self, repo_path: str) -> str:
-        remotes = subprocess.run(
-            ["git", "-C", repo_path, "remote"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        has_origin = remotes.returncode == 0 and "origin" in (remotes.stdout or "").splitlines()
-        if has_origin:
-            for remote_branch in ("origin/main", "origin/master"):
-                try:
-                    subprocess.run(
-                        ["git", "-C", repo_path, "fetch", "origin", remote_branch.split("/", 1)[1]],
-                        capture_output=True,
-                        text=True,
-                        timeout=10,
-                    )
-                except subprocess.TimeoutExpired:
-                    pass
-                chk = subprocess.run(
-                    ["git", "-C", repo_path, "rev-parse", "--verify", remote_branch],
-                    capture_output=True,
-                    text=True,
-                    timeout=5,
-                )
-                if chk.returncode == 0:
-                    return remote_branch
-        return "HEAD"
+    @staticmethod
+    def _git(path: str, *args: str, env=None, data=None) -> bytes:
+        res = subprocess.run(["git", "-C", path, *args], env=env or _git_env(), input=data,
+                             capture_output=True, timeout=60)
+        if res.returncode:
+            raise RuntimeError(res.stderr.decode(errors="replace").strip() or f"git {args[0]} failed")
+        return res.stdout
 
-    def list_worktrees(self) -> list:
+    def snapshot(self, path: str) -> Tuple[str, str]:
+        """Capture the visible files, including untracked additions, without changing the real index."""
+        head = self._git(path, "rev-parse", "HEAD").decode().strip()
+        with tempfile.TemporaryDirectory() as tmp:
+            index = os.path.join(tmp, "index")
+            original = os.fsdecode(self._git(path, "rev-parse", "--git-path", "index").rstrip(b"\n"))
+            shutil.copyfile(os.path.join(path, original), index)
+            env = dict(_git_env(), GIT_INDEX_FILE=index)
+            self._git(path, "add", "-A", "--", ".", env=env)
+            tree = self._git(path, "write-tree", env=env).decode().strip()
+        return head, tree
+
+    def apply_tree_delta(self, path: str, base: str, result: str) -> None:
+        patch = self._git(path, "diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv",
+                          "--no-renames", "--src-prefix=a/", "--dst-prefix=b/", base, result, "--")
+        if patch:
+            # Plain git apply checks the entire patch before writing and leaves the index alone.
+            self._git(path, "apply", "--whitespace=nowarn", "-", data=patch)
+
+    def list_worktrees(self) -> List[Dict[str, str]]:
         """Lists active task worktrees currently present on disk under `worktrees_root`."""
-        items = []
+        items: List[Dict[str, str]] = []
         if not os.path.isdir(self.worktrees_root):
             return items
         for tid in sorted(os.listdir(self.worktrees_root)):
@@ -107,39 +157,35 @@ class WorktreeManager:
                 wdir = os.path.join(tdir, rname)
                 if not os.path.isdir(wdir) or not os.path.exists(os.path.join(wdir, ".git")):
                     continue
-                branch = ""
-                try:
-                    br = subprocess.run(
-                        ["git", "-C", wdir, "rev-parse", "--abbrev-ref", "HEAD"],
-                        capture_output=True,
-                        text=True,
-                        timeout=4,
-                    )
-                    if br.returncode == 0:
-                        branch = (br.stdout or "").strip()
-                except Exception:
-                    pass
+                branch = self._current_branch(wdir)
                 items.append({"task_id": tid, "repo": rname, "worktree_path": wdir, "branch": branch})
         return items
 
     def cleanup(self, task_id: str, worktrees: Dict[str, Dict[str, str]], force: bool = False) -> None:
+        parent: Optional[str] = None
+        try:
+            parent = self._task_root(task_id)
+        except ValueError:
+            parent = None
         for info in (worktrees or {}).values():
-            repo_path = info.get("repo_path") or ""
             wt_path = info.get("worktree_path") or ""
+            repo_path = info.get("repo_path") or ""
             if wt_path and os.path.exists(wt_path):
-                if repo_path and os.path.exists(repo_path) and os.path.exists(os.path.join(wt_path, ".git")):
-                    cmd = ["git", "-C", repo_path, "worktree", "remove"]
-                    if force:
-                        cmd.append("--force")
-                    cmd.append(wt_path)
-                    res = subprocess.run(cmd, capture_output=True, text=True)
-                    if res.returncode != 0:
-                        raise RuntimeError(f"Failed removing worktree {wt_path}: {res.stderr.strip()}")
-                elif force:
-                    shutil.rmtree(wt_path, ignore_errors=True)
+                git_dir = repo_path if (repo_path and os.path.isdir(repo_path)) else wt_path
+                cmd = ["git", "-C", git_dir, "worktree", "remove"]
+                if force:
+                    cmd.append("--force")
+                res = subprocess.run([*cmd, wt_path], capture_output=True, text=True, env=_git_env(), timeout=20)
+                if res.returncode != 0:
+                    raise RuntimeError(f"Failed removing worktree {wt_path}: {res.stderr.strip()}")
+                wt_parent = os.path.dirname(os.path.abspath(wt_path))
+                if os.path.isdir(wt_parent) and not os.listdir(wt_parent):
+                    try:
+                        os.rmdir(wt_parent)
+                    except OSError:
+                        pass
 
-        parent = os.path.join(self.worktrees_root, task_id)
-        if os.path.isdir(parent) and not os.listdir(parent):
+        if parent and os.path.isdir(parent) and not os.listdir(parent):
             try:
                 os.rmdir(parent)
             except OSError:

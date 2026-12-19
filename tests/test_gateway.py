@@ -2,18 +2,84 @@
 
 import json
 import os
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from fulcrum.config import load_config, write_json_secure
 from fulcrum.core.gateway import (
     GatewayManager,
     compute_smart_cooldown_until,
     is_gateway_failover_error,
+    probe_endpoint,
 )
 
 
 class TestGatewayFailover(unittest.TestCase):
+    def test_seat_credentials_use_selected_gateway_and_stay_with_the_runtime(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "config.json")
+            write_json_secure(path, {
+                "data_dir": tmp,
+                "gateways": {"pool": [
+                    {"id": "one", "base_url": "https://one.example", "api_key": "first-fixture-key"},
+                    {"id": "two", "provider": "both", "base_url": "https://two.example/v1", "api_key": "second-fixture-key"},
+                ]},
+            })
+            manager = GatewayManager(load_config(path))
+            with patch.dict(os.environ, {"CODEX_API_KEY": "old-login", "OPENAI_API_KEY": "old-key"}):
+                slot, _, settings, env = manager.materialize_runtime(tmp, preferred_slot="two", provider="codex")
+                self.assertEqual(slot, "two")
+                self.assertEqual(env["OPENAI_API_KEY"], "second-fixture-key")
+                self.assertEqual(env["CODEX_API_KEY"], env["OPENAI_API_KEY"])
+                self.assertEqual(env["OPENAI_BASE_URL"], "https://two.example/v1")
+                self.assertNotIn("ANTHROPIC_API_KEY", env)
+                self.assertFalse(settings)
+                self.assertFalse(os.path.exists(os.path.join(tmp, ".claude")))
+
+                manager.config.gateways["two"].extra_env["OPENAI_API_KEY"] = "legacy-gateway-key"
+                _, _, _, env = manager.materialize_runtime(tmp, preferred_slot="two", provider="codex")
+                self.assertEqual(env["CODEX_API_KEY"], "legacy-gateway-key")
+                _, _, settings, env = manager.materialize_runtime(tmp, preferred_slot="two")
+                with open(settings, encoding="utf-8") as fh:
+                    configured = json.load(fh)["env"]
+                for payload in (env, configured):
+                    self.assertEqual(payload["ANTHROPIC_API_KEY"], "second-fixture-key")
+                    self.assertNotIn("CODEX_API_KEY", payload)
+                    self.assertNotIn("OPENAI_API_KEY", payload)
+
+    def test_failover_filters_protocol_and_recovers_without_a_model_listing(self):
+        class Proxy(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(404)
+                self.end_headers()
+            def log_message(self, *args):
+                pass
+        server = HTTPServer(("127.0.0.1", 0), Proxy)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_port}"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "config.json")
+            pool = [dict(id=gid, provider=p, api_key="fixture-key", base_url=url)
+                    for gid, p in (("a","claude-code"), ("x","codex"), ("b","claude-code"))]
+            write_json_secure(path, {"data_dir":tmp, "gateways":{"pool":pool}})
+            gw = GatewayManager(load_config(path))
+            self.assertEqual(gw.record_failure("a", "timeout", provider="claude-code")[0], "b")
+            self.assertEqual(gw.materialize_runtime(tmp, preferred_slot="a")[0], "b")
+            self.assertEqual(gw.materialize_runtime(tmp, provider="codex")[0], "x")
+            ok, desc, _ = probe_endpoint(url, "fixture")
+            self.assertTrue(ok)
+            self.assertIn("404", desc)
+            gw._state["cooldowns"]["a"] = 1
+            self.assertEqual(gw.select_active(provider="claude-code")[0], "a")
+            gw.config.gateways["x"].enabled = False
+            with self.assertRaisesRegex(ValueError, "supports codex"):
+                gw.materialize_runtime(tmp, provider="codex")
+
     def test_synthetic_200_quota_msg_id(self):
         ev = {
             "type": "result",

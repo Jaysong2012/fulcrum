@@ -97,7 +97,7 @@ printf "${DIM}All secrets are written strictly to your local config file (chmod 
 title "Step 1/5 — Checking Base Dependencies"
 
 PYTHON_BIN=""
-for py in python3 python; do
+for py in "${FULCRUM_BOOTSTRAP_PYTHON:-python3}" python; do
   if command -v "$py" >/dev/null 2>&1; then
     if "$py" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' 2>/dev/null; then
       PYTHON_BIN="$(command -v "$py")"
@@ -222,7 +222,7 @@ if [[ -z "$NODE_NAME" ]]; then
 fi
 
 if [[ -z "$WORKER_COUNT" ]]; then
-  printf "${DIM}Tip: Enter 0 for Solo Chief mode (only Chief of Staff, no delegation), or 1-8 for multi-agent engineers.${NC}\n"
+  printf "${DIM}Choose 0 to let the personal assistant work directly, or 1-8 to add worker seats.${NC}\n"
   WORKER_COUNT="$(prompt_default "Number of worker engineers (0-8)" "3")"
 fi
 if ! [[ "$WORKER_COUNT" =~ ^[0-8]$ ]]; then
@@ -230,9 +230,9 @@ if ! [[ "$WORKER_COUNT" =~ ^[0-8]$ ]]; then
   WORKER_COUNT="3"
 fi
 if [[ "$WORKER_COUNT" == "0" ]]; then
-  ok "Fleet Topology: Solo Chief Mode (1 Chief + 0 workers)"
+  ok "Fleet Topology: personal assistant working directly"
 else
-  ok "Fleet Topology: 1 Chief of Staff + ${WORKER_COUNT} autonomous engineer(s)"
+  ok "Fleet Topology: 1 personal assistant + ${WORKER_COUNT} worker seat(s)"
 fi
 
 if [[ -z "$WORKSPACE_DIR" ]]; then
@@ -352,6 +352,7 @@ if raw_lines:
                 id=gid,
                 label=d["label"],
                 model=d["model"],
+                provider=cfg.runtime["provider"],
                 base_url=d["base_url"],
                 api_key=d["api_key"],
                 proxy=d.get("proxy", ""),

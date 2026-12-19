@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
+import sys
 import threading
 import time
 import urllib.error
@@ -19,6 +21,7 @@ from fulcrum.config import (
     write_json_secure,
 )
 from fulcrum.core.event_bus import EventBus
+from fulcrum.core.guardrails import collect_protected_paths, write_claude_pretool_hook
 
 MANAGED_LLM_ENV_KEYS = (
     "ANTHROPIC_BASE_URL",
@@ -32,6 +35,7 @@ MANAGED_LLM_ENV_KEYS = (
     "ANTHROPIC_SMALL_FAST_MODEL",
     "OPENAI_BASE_URL",
     "OPENAI_API_KEY",
+    "CODEX_API_KEY",
     "OPENAI_ORG_ID",
     "OPENAI_PROJECT",
     "CLAUDE_CODE_SUBAGENT_MODEL",
@@ -200,8 +204,8 @@ def probe_endpoint(
         if he.code in (401, 403):
             return False, f"Auth rejected (HTTP {he.code})", ms
         # Some Anthropic-compatible proxies reject /v1/models with 405 Method Not Allowed while reachable
-        if he.code == 405:
-            return True, f"Reachable (HTTP 405 on {models_url})", ms
+        if he.code in (404, 405):
+            return True, f"Reachable; model listing unavailable (HTTP {he.code})", ms
         return False, f"HTTP {he.code} on {models_url}", ms
     except Exception as exc:
         return False, str(exc)[:90], int((time.time() - t0) * 1000)
@@ -251,8 +255,8 @@ class GatewayManager:
     def _save_state_locked(self) -> None:
         write_json_secure(self._state_path, self._state)
 
-    def configured_pool(self) -> List[GatewayProfile]:
-        return [g for g in self.config.gateway_pool if g.configured]
+    def configured_pool(self, provider: str = "") -> List[GatewayProfile]:
+        return [g for g in self.config.gateway_pool if g.configured and (not provider or g.supports(provider))]
 
     def has_failover_peer(self) -> bool:
         return len(self.configured_pool()) >= 2
@@ -272,9 +276,11 @@ class GatewayManager:
             return mode[4:].strip()
         return None
 
-    def select_active(self, allow_probe: bool = True) -> Tuple[str, GatewayProfile, Optional[str]]:
-        pool = self.configured_pool()
+    def select_active(self, allow_probe: bool = True, *, provider: str = "") -> Tuple[str, GatewayProfile, Optional[str]]:
+        pool = self.configured_pool(provider)
         if not pool:
+            if provider:
+                raise ValueError(f"No configured gateway supports {provider}")
             fallback = self.config.gateway_pool[0]
             return fallback.id, fallback, None
 
@@ -282,17 +288,19 @@ class GatewayManager:
         probe_candidates: List[GatewayProfile] = []
 
         with self._lock:
+            active = self._state.setdefault("active_by_provider", {}) if provider else self._state
+            key = provider or "active_slot"
             mode = str(self._state.get("mode") or "auto")
             pinned_id = self._pinned_id(mode)
             if pinned_id and pinned_id in {g.id for g in pool}:
                 chosen = self.config.gateways[pinned_id]
-                if self._state.get("active_slot") != chosen.id:
-                    self._state["active_slot"] = chosen.id
+                if active.get(key) != chosen.id:
+                    active[key] = self._state["active_slot"] = chosen.id
                     self._save_state_locked()
                 return chosen.id, chosen, None
 
             cooldowns: Dict[str, float] = self._state.setdefault("cooldowns", {})
-            cur_id = str(self._state.get("active_slot") or pool[0].id)
+            cur_id = str(active.get(key) or pool[0].id)
             cur_idx = next((i for i, g in enumerate(pool) if g.id == cur_id), len(pool))
 
             # Check if any higher-priority gateway's cooldown has just expired
@@ -304,8 +312,8 @@ class GatewayManager:
             if not probe_candidates or not allow_probe:
                 for g in pool:
                     if now >= float(cooldowns.get(g.id) or 0.0):
-                        if self._state.get("active_slot") != g.id:
-                            self._state["active_slot"] = g.id
+                        if active.get(key) != g.id:
+                            active[key] = self._state["active_slot"] = g.id
                             self._save_state_locked()
                         return g.id, g, None
                 # All gateways cooling down -> pick the one whose cooldown expires earliest
@@ -319,7 +327,7 @@ class GatewayManager:
                 cooldowns = self._state.setdefault("cooldowns", {})
                 if ok:
                     cooldowns[cand.id] = 0.0
-                    self._state["active_slot"] = cand.id
+                    active[key] = self._state["active_slot"] = cand.id
                     self._state["last_switch_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
                     self._state["last_switch_reason"] = f"{cand.id} recovered ({detail}, {ms}ms); failed back"
                     self._save_state_locked()
@@ -330,10 +338,10 @@ class GatewayManager:
                 self._state["last_switch_reason"] = f"{cand.id} still unhealthy ({detail}); extended +{ext}s"
                 self._save_state_locked()
 
-        return self.select_active(allow_probe=False)
+        return self.select_active(allow_probe=False, provider=provider)
 
-    def record_failure(self, failed_id: str, reason: str) -> Tuple[str, GatewayProfile, bool]:
-        pool = self.configured_pool()
+    def record_failure(self, failed_id: str, reason: str, *, provider: str = "") -> Tuple[str, GatewayProfile, bool]:
+        pool = self.configured_pool(provider)
         if len(pool) < 2:
             fb = pool[0] if pool else self.config.gateway_pool[0]
             return fb.id, fb, False
@@ -369,6 +377,8 @@ class GatewayManager:
                 cooldowns[next_gw.id] = 0.0
 
             delta = max(1, int(cd_until - now))
+            if provider:
+                self._state.setdefault("active_by_provider", {})[provider] = next_gw.id
             self._state["active_slot"] = next_gw.id
             self._state["last_switch_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
             self._state["last_switch_reason"] = f"{failed_id} tripped ({reason[:90]}, cooldown {delta}s) -> {next_gw.id}"
@@ -421,9 +431,12 @@ class GatewayManager:
         api_key: str = "",
         model: str = "claude-sonnet-4-5",
         proxy: str = "",
+        provider: str = "",
         enabled: bool = True,
         extra_env: Optional[Dict[str, str]] = None,
     ) -> GatewayProfile:
+        if provider and provider not in ("claude-code", "codex", "both"):
+            raise ValueError(f"Unknown gateway provider: {provider}")
         clean_url = (base_url or "").strip().rstrip("/")
         if not clean_url or not (clean_url.startswith("http://") or clean_url.startswith("https://")):
             raise ValueError("base_url must start with http:// or https://")
@@ -441,6 +454,7 @@ class GatewayManager:
                 existing.model = (model or existing.model).strip()
                 existing.proxy = (proxy or "").strip()
                 existing.enabled = bool(enabled)
+                existing.provider = provider or existing.provider
                 if extra_env is not None:
                     existing.extra_env = {str(k): str(v) for k, v in extra_env.items()}
                 target = existing
@@ -464,6 +478,7 @@ class GatewayManager:
                     enabled=bool(enabled),
                     extra_env={str(k): str(v) for k, v in (extra_env or {}).items()},
                     raw_api_key=api_key.strip(),
+                    provider=provider or self.config.runtime.get("provider", "claude-code"),
                 )
                 self.config.gateway_pool.append(target)
 
@@ -527,52 +542,63 @@ class GatewayManager:
     # ── Subprocess Runtime Materialization ────────────────────────────────────
 
     def materialize_runtime(
-        self, run_dir: str, slot: Optional[str] = None, preferred_slot: str = ""
+        self, run_dir: str, slot: Optional[str] = None, preferred_slot: str = "",
+        *, provider: str = "claude-code", permission_mode: str = "safe",
     ) -> Tuple[str, str, str, Dict[str, str]]:
         prof: Optional[GatewayProfile] = None
-        if slot and slot in self.config.gateways:
-            prof = self.config.gateways[slot]
+        if slot:
+            prof = self.config.gateways.get(slot)
+            if not prof or not prof.configured or not prof.supports(provider):
+                raise ValueError(f"Gateway {slot} is unavailable for {provider}")
         elif preferred_slot and preferred_slot in self.config.gateways:
             cand = self.config.gateways[preferred_slot]
             with self._lock:
                 cd = float((self._state.get("cooldowns") or {}).get(cand.id) or 0.0)
-            if cand.configured and time.time() >= cd:
+            if cand.configured and cand.supports(provider) and time.time() >= cd:
                 prof = cand
         if prof is None:
-            _, prof, _ = self.select_active()
+            _, prof, _ = self.select_active(provider=provider)
 
-        env_payload: Dict[str, str] = {}
-        if prof.base_url:
-            env_payload["ANTHROPIC_BASE_URL"] = prof.base_url
-            env_payload["OPENAI_BASE_URL"] = prof.base_url
-        if prof.api_key:
-            env_payload["ANTHROPIC_AUTH_TOKEN"] = prof.api_key
-            env_payload["ANTHROPIC_API_KEY"] = prof.api_key
-            env_payload["OPENAI_API_KEY"] = prof.api_key
-        if prof.model:
-            env_payload["ANTHROPIC_MODEL"] = prof.model
-        env_payload.update(prof.extra_env)
-
-        cdir = os.path.join(run_dir, ".claude")
-        os.makedirs(cdir, mode=0o700, exist_ok=True)
-        settings_obj = {
-            "env": env_payload,
-            "model": prof.model,
-            "autoCompactWindow": 500000,
-            "permissions": {
-                "allow": ["Bash", "Read", "Edit", "Write", "WebFetch"],
-                "defaultMode": "bypassPermissions",
-            },
-            "skipDangerousModePermissionPrompt": True,
-        }
-        settings_path = os.path.join(cdir, "runtime_gateway_settings.json")
-        write_json_secure(settings_path, settings_obj)
+        settings_path = ""
+        if provider == "codex":
+            env_payload = {"OPENAI_BASE_URL": prof.base_url, "OPENAI_API_KEY": prof.api_key, **prof.extra_env}
+            env_payload.setdefault("CODEX_API_KEY", env_payload["OPENAI_API_KEY"])
+            excluded = ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_CUSTOM_HEADERS")
+        else:
+            env_payload = {
+                "ANTHROPIC_BASE_URL": prof.base_url, "ANTHROPIC_MODEL": prof.model,
+                "ANTHROPIC_AUTH_TOKEN": prof.api_key, "ANTHROPIC_API_KEY": prof.api_key,
+                **prof.extra_env,
+            }
+            excluded = ("OPENAI_API_KEY", "CODEX_API_KEY")
+            cdir = os.path.join(run_dir, ".claude")
+            os.makedirs(cdir, mode=0o700, exist_ok=True)
+            settings_path = os.path.join(cdir, "runtime_gateway_settings.json")
+            settings_payload: Dict[str, Any] = {
+                "env": {k: v for k, v in env_payload.items() if k not in excluded},
+                "model": prof.model,
+                "autoCompactWindow": 500000,
+            }
+            if permission_mode == "safe":
+                commands = ("git status", "git status --short", "git diff --stat", "pytest", "pytest -q",
+                            "python3 -m pytest", "python3 -m pytest -q", "python3 -m unittest discover -s tests",
+                            "python3 -m unittest discover -s tests -v", "npm test")
+                settings_payload["permissions"] = {"allow": [f"Bash({cmd})" for cmd in commands]}
+            if bool(self.config.runtime.get("l3_guardrails", True)):
+                hook_path = write_claude_pretool_hook(cdir, collect_protected_paths(self.config))
+                hook_cmd = f"{shlex.quote(sys.executable)} {shlex.quote(hook_path)}"
+                settings_payload["hooks"] = {
+                    "PreToolUse": [{"hooks": [{"type": "command", "command": hook_cmd}]}]
+                }
+            write_json_secure(settings_path, settings_payload)
 
         proc_env = os.environ.copy()
         for k in MANAGED_LLM_ENV_KEYS:
             proc_env.pop(k, None)
         proc_env.update(self.config.runtime.get("extra_env") or {})
         proc_env.update(env_payload)
+        for k in excluded:
+            proc_env.pop(k, None)
 
         if prof.proxy:
             proc_env["http_proxy"] = prof.proxy
@@ -598,6 +624,7 @@ class GatewayManager:
             entry: Dict[str, Any] = {
                 "id": prof.id,
                 "slot": prof.id,
+                "provider": prof.provider,
                 "priority": idx + 1,
                 "label": prof.label,
                 "model": prof.model,

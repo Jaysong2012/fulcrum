@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hmac
+import ipaddress
 import json
 import mimetypes
 import os
@@ -27,6 +28,12 @@ class _FulcrumHTTPServer(ThreadingHTTPServer):
     def __init__(self, server_address, handler_cls, adapter: "WebCockpitAdapter") -> None:
         self.adapter = adapter
         super().__init__(server_address, handler_cls)
+
+    def server_activate(self) -> None:
+        # Validate the actual bound address before listen(), including hosts resolved via DNS.
+        if not self.adapter.auth_token and not ipaddress.ip_address(self.server_address[0]).is_loopback:
+            raise ValueError("Set adapters.web.auth_token to listen outside loopback, or bind to 127.0.0.1.")
+        super().server_activate()
 
 
 class _WebRequestHandler(BaseHTTPRequestHandler):
@@ -75,20 +82,27 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
             raise ValueError("JSON body must be an object")
         return data
 
-    def _check_host_and_origin(self, *, require_json_ct: bool = False) -> Optional[str]:
+    def _check_host_and_origin(
+        self, parsed: urllib.parse.ParseResult, *, require_json_ct: bool = False
+    ) -> Optional[str]:
         """Protects localhost Web Cockpit against DNS Rebinding & cross-site CSRF even when auth_token is empty."""
         host_hdr = (self.headers.get("Host") or "").strip().lower()
         host_only = host_hdr.split(":")[0] if not host_hdr.startswith("[") else host_hdr.split("]")[0] + "]"
-        allowed_hosts = {"127.0.0.1", "localhost", "[::1]", self.adapter.host.lower()}
+        bind_host = self.adapter.host.lower()
+        wildcard_bind = bind_host in ("0.0.0.0", "::", "[::]")
+        allowed_hosts = {"127.0.0.1", "localhost", "[::1]", bind_host}
         if host_only and host_only not in allowed_hosts:
-            return f"forbidden host: {host_only}"
+            if not (wildcard_bind and self.adapter.auth_token):
+                return f"forbidden host: {host_only}"
 
         origin = (self.headers.get("Origin") or "").strip()
         if origin:
             orig_parsed = urllib.parse.urlparse(origin)
             orig_host = (orig_parsed.hostname or "").lower()
-            if orig_host not in {"127.0.0.1", "localhost", "::1", self.adapter.host.lower()}:
-                return f"cross-origin request rejected: {origin}"
+            orig_netloc = (orig_parsed.netloc or "").lower()
+            if orig_host not in {"127.0.0.1", "localhost", "::1", bind_host}:
+                if not (wildcard_bind and self.adapter.auth_token and orig_netloc == host_hdr):
+                    return f"cross-origin request rejected: {origin}"
 
         if require_json_ct:
             ct = (self.headers.get("Content-Type") or "").lower()
@@ -148,6 +162,10 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
+        sec_err = self._check_host_and_origin(parsed, require_json_ct=False)
+        if sec_err:
+            self._send_json({"error": sec_err}, HTTPStatus.FORBIDDEN)
+            return
 
         if path == "/api/health":
             self._send_json({"ok": True, "node": self.adapter.kernel.config.node_name, "auth_required": bool(self.adapter.auth_token)})
@@ -168,13 +186,39 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/preflight":
             self._send_json(k.preflight())
             return
+        if path == "/api/goals":
+            try:
+                limit = min(100, max(1, int(qs.get("limit", ["30"])[0])))
+                offset = max(0, int(qs.get("offset", ["0"])[0]))
+            except ValueError:
+                self._send_json({"error": "Invalid pagination"}, HTTPStatus.BAD_REQUEST)
+                return
+            goals = k.store.list_goals(limit=limit + 1, offset=offset)
+            counts = k.store.goal_counts()
+            active = sum(counts.get(status, 0) for status in ("queued", "running", "working", "waiting"))
+            self._send_json({"goals": goals[:limit], "has_more": len(goals) > limit, "active": active})
+            return
+        if path.startswith("/api/goals/") and len(path.split("/")) == 4:
+            gid = urllib.parse.unquote(path.split("/")[3])
+            try:
+                if "report" in qs:
+                    self._send_json({"report": k.goals.report(gid, qs["report"][0])})
+                else:
+                    self._send_json({"goal": k.store.get_goal(gid)})
+            except (OSError, UnicodeError):
+                self._send_json({"error": "Archived report unavailable"}, HTTPStatus.NOT_FOUND)
+            except KeyError:
+                self._send_json({"error": f"Goal not found: {gid}"}, HTTPStatus.NOT_FOUND)
+            return
         if path == "/api/overview":
+            goals = k.store.list_goals(limit=31)
             self._send_json(
                 {
                     "preflight": k.preflight(),
                     "fleet": k.fleet_snapshot(),
                     "decisions": [d.to_dict() for d in k.decisions.list_decisions()],
                     "audits": [a.to_dict() for a in k.decisions.list_audits(limit=60)],
+                    "goals": goals[:30], "has_more": len(goals) > 30,
                     "stream": k.store.list_stream_events(limit=80),
                 }
             )
@@ -182,7 +226,7 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/messages":
             seat_id = (qs.get("seat_id") or [""])[0] or None
             limit = min(200, max(1, int((qs.get("limit") or ["80"])[0])))
-            self._send_json({"messages": k.store.list_messages(seat_id=seat_id, limit=limit)})
+            self._send_json({"messages": k.store.list_messages(seat_id=seat_id, limit=limit, include_internal=False)})
             return
         if path == "/api/decisions":
             st = (qs.get("status") or [""])[0] or None
@@ -210,7 +254,7 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
-        sec_err = self._check_host_and_origin(require_json_ct=True)
+        sec_err = self._check_host_and_origin(parsed, require_json_ct=True)
         if sec_err:
             self._send_json({"error": sec_err}, HTTPStatus.FORBIDDEN)
             return
@@ -226,6 +270,20 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
 
         k = self.adapter.kernel
         try:
+            if path == "/api/goals":
+                goal = k.goals.create(body.get("brief"), str(body.get("boundary") or ""),
+                                      request_id=str(body.get("request_id") or ""))
+                self._send_json({"goal": goal}, HTTPStatus.CREATED)
+                return
+            if path.startswith("/api/goals/") and path.endswith("/notes"):
+                goal = k.goals.add_note(path.split("/")[3], body.get("text"), str(body.get("request_id") or ""))
+                self._send_json({"goal": goal})
+                return
+            if path.startswith("/api/goals/") and path.endswith(("/resume", "/pause")):
+                gid, action = path.split("/")[3:5]
+                goal = k.goals.resume(gid) if action == "resume" else k.goals.pause(gid)
+                self._send_json({"goal": goal})
+                return
             if path == "/api/chat":
                 seat_id = str(body.get("seat_id") or k.config.chief.id)
                 text = str(body.get("text") or "").strip()
@@ -286,6 +344,7 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                     alternatives=str(body.get("alternatives") or ""),
                     context=str(body.get("context") or ""),
                     source_seat=str(body.get("source_seat") or k.config.chief.id),
+                    source_task_id=str(body.get("source_task_id") or ""),
                     links=body.get("links") or [],
                 )
                 self._send_json({"ok": True, "decision": item.to_dict()}, HTTPStatus.CREATED)
@@ -302,23 +361,9 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                     resolution=resolution,
                     status=str(body.get("status") or "resolved"),
                     actor="owner@web",
+                    notify_chief=body.get("notify_chief", True),
                 )
-                if body.get("notify_chief", True):
-                    k.handle_inbound(
-                        InboundMessage(
-                            source=self.adapter.name,
-                            channel_id=f"web:{k.config.chief.id}",
-                            target_seat=k.config.chief.id,
-                            text=(
-                                f"[Decision Signed Off: {item.decision_id} — {item.title}]\n"
-                                f"Owner Decision: {item.resolution}\n"
-                                "Proceed with execution immediately."
-                            ),
-                            sender_id="owner",
-                            sender_name="Owner",
-                            is_owner=True,
-                        )
-                    )
+                k.goals.wake.set()
                 self._send_json({"ok": True, "decision": item.to_dict()})
                 return
 
@@ -356,6 +401,7 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/gateways":
                 prof = k.gateway.upsert_gateway(
                     gateway_id=str(body.get("id") or ""),
+                    provider=str(body.get("provider") or ""),
                     label=str(body.get("label") or ""),
                     base_url=str(body.get("base_url") or ""),
                     api_key=str(body.get("api_key") or ""),
@@ -422,7 +468,7 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
-        sec_err = self._check_host_and_origin(require_json_ct=False)
+        sec_err = self._check_host_and_origin(parsed, require_json_ct=False)
         if sec_err:
             self._send_json({"error": sec_err}, HTTPStatus.FORBIDDEN)
             return
@@ -445,7 +491,14 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
             if path.startswith("/api/worktrees/"):
                 tid = urllib.parse.unquote(path.split("/")[3])
                 force = (qs.get("force") or ["0"])[0] in ("1", "true", "yes")
-                k.cleanup_worktree(tid, force=force)
+                try:
+                    k.cleanup_worktree(tid, force=force)
+                except RuntimeError as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.CONFLICT)
+                    return
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                    return
                 self._send_json({"ok": True, "task_id": tid, "worktrees": k.list_worktrees()})
                 return
             self._send_json({"error": "not_found"}, HTTPStatus.NOT_FOUND)
@@ -463,7 +516,7 @@ class WebCockpitAdapter(ChannelAdapter):
     def __init__(self, kernel: Any, settings: Dict[str, Any]) -> None:
         super().__init__(kernel, settings)
         self.host = str(self.settings.get("host") or "127.0.0.1")
-        self.port = int(self.settings.get("port") or 7788)
+        self.port = int(self.settings.get("port", 7788))
         self.auth_token = str(self.settings.get("auth_token") or "").strip()
         self.stop_event = threading.Event()
         self._on_message: Optional[Callable[[InboundMessage], Dict[str, Any]]] = None

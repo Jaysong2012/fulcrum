@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fulcrum-os"
-version = "0.3.0"
-description = "Fulcrum — Pluggable Multi-Agent OS Kernel & Web Cockpit for orchestrating local coding CLI fleets across channels and nodes."
+version = "0.4.0"
+description = "Fulcrum — An agent kernel for a personal assistant that manages delegated work using local coding CLIs and pluggable communication channels."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.9"
@@ -30,4 +30,5 @@ fulcrum = "fulcrum.cli:main"
 include = ["fulcrum*"]
 
 [tool.setuptools.package-data]
+"fulcrum" = ["bootstrap.sh"]
 "fulcrum.adapters.web" = ["static/*"]

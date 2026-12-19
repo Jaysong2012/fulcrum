@@ -8,7 +8,6 @@ import os
 import re
 import secrets
 import shutil
-import subprocess
 import tempfile
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
@@ -135,8 +134,7 @@ def default_config_dict() -> Dict[str, Any]:
             "idle_warm_sec": 300,
             "max_session_mb": 4.0,
             "max_turns": 35,
-            "auto_compact_turns": 25,
-            "auto_compact_mb": 2.0,
+            "max_planning_turns": 15,
             "extra_env": {
                 "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS": "0",
             },
@@ -144,8 +142,8 @@ def default_config_dict() -> Dict[str, Any]:
         "fleet": {
             "chief": {
                 "id": "chief",
-                "name": "Chief of Staff",
-                "role": "Coordinator & exception-driven decision proxy",
+                "name": "Personal Assistant",
+                "role": "Manages delegated goals and requests owner decisions when needed",
                 "system_prompt_file": "",
             },
             "workers": [
@@ -204,12 +202,17 @@ class AgentSeatConfig:
     gateway_id: str = ""        # "" = global failover pool | specific preferred gateway id
     permission_mode: str = ""   # "" = inherit global | "safe" | "read_only" | "full_auto"
 
+    workspace: str = ""
+    system_prompt: str = ""
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "id": self.id,
             "name": self.name,
             "role": self.role,
             "system_prompt_file": self.system_prompt_file,
+            "system_prompt": self.system_prompt,
+            "workspace": self.workspace,
             "runtime_provider": self.runtime_provider,
             "gateway_id": self.gateway_id,
             "permission_mode": self.permission_mode,
@@ -228,6 +231,11 @@ class GatewayProfile:
     extra_env: Dict[str, str] = field(default_factory=dict)
     raw_api_key: str = ""  # Preserves unexpanded ${ENV_VAR} syntax across persist_config()
 
+    provider: str = "claude-code"
+
+    def supports(self, engine: str) -> bool:
+        return self.provider in (engine, "both")
+
     @property
     def slot(self) -> str:
         return self.id
@@ -242,6 +250,7 @@ class GatewayProfile:
             "label": self.label,
             "model": self.model,
             "base_url": self.base_url,
+            "provider": self.provider,
             "api_key": self.raw_api_key if self.raw_api_key else self.api_key,
             "proxy": self.proxy,
             "enabled": self.enabled,
@@ -269,12 +278,19 @@ class FulcrumConfig:
     plugins: List[Dict[str, Any]]
 
     @property
+    def reports_dir(self) -> str:
+        return os.path.join(self.data_dir, "reports")
+
+    @property
     def gateways(self) -> Dict[str, GatewayProfile]:
         """Dict view keyed by gateway id for backward compatibility and O(1) lookup."""
         return {g.id: g for g in self.gateway_pool}
 
     def all_seats(self) -> List[AgentSeatConfig]:
         return [self.chief, *self.workers]
+
+    def workspace_for(self, seat: AgentSeatConfig) -> str:
+        return os.path.abspath(os.path.expanduser(seat.workspace or self.workspace_root))
 
     def get_seat(self, seat_id: str) -> Optional[AgentSeatConfig]:
         key = (seat_id or "").strip().lower()
@@ -308,7 +324,8 @@ def init_config_file(path: Optional[str] = None, force: bool = False, with_token
 
 
 def _parse_gateway_pool(
-    gw_raw: Dict[str, Any], unexpanded_gw_raw: Optional[Dict[str, Any]] = None
+    gw_raw: Dict[str, Any], unexpanded_gw_raw: Dict[str, Any], *,
+    seats: List[AgentSeatConfig], default_engine: str,
 ) -> List[GatewayProfile]:
     """Parses ordered `gateways.pool` list; transparently migrates legacy `primary`/`backup` keys."""
     unexp = unexpanded_gw_raw or {}
@@ -349,6 +366,20 @@ def _parse_gateway_pool(
         seen.add(gid)
         expanded_key = str(g.get("api_key") or "").strip()
         raw_key = unexp_by_id.get(gid, expanded_key)
+        provider = str(g.get("provider") or "").strip().lower()
+        if not provider:
+            pins = {seat.runtime_provider or default_engine for seat in seats if seat.gateway_id == gid}
+            model = str(g.get("model") or "").lower()
+            if pins:
+                provider = next(iter(pins)) if len(pins) == 1 else "both"
+            elif model.startswith(("gpt-", "codex-", "o1", "o3", "o4")):
+                provider = "codex"
+            elif model.startswith("claude-"):
+                provider = "claude-code"
+            else:
+                provider = default_engine
+        if provider not in ("claude-code", "codex", "both"):
+            raise ValueError(f"Unknown gateway provider for {gid}: {provider}")
         result.append(
             GatewayProfile(
                 id=gid,
@@ -360,6 +391,7 @@ def _parse_gateway_pool(
                 enabled=bool(g.get("enabled", True)),
                 extra_env={str(k): str(v) for k, v in (g.get("extra_env") or {}).items()},
                 raw_api_key=raw_key,
+                provider=provider,
             )
         )
     if not result:
@@ -394,6 +426,12 @@ def load_config(explicit_path: Optional[str] = None) -> FulcrumConfig:
 
     expanded = expand_env_vars(merged)
 
+    for raw, parsed in zip(merged["fleet"].get("workers") or [], expanded["fleet"].get("workers") or []):
+        if isinstance(raw, dict) and "system_prompt" in raw:
+            parsed["system_prompt"] = raw["system_prompt"]
+    if "system_prompt" in merged["fleet"]["chief"]:
+        expanded["fleet"]["chief"]["system_prompt"] = merged["fleet"]["chief"]["system_prompt"]
+
     data_dir = os.path.abspath(os.path.expanduser(expanded.get("data_dir") or "~/.fulcrum"))
     workspace_root = os.path.abspath(os.path.expanduser(expanded.get("workspace_root") or "~/workspace"))
     worktrees_root = os.path.abspath(
@@ -406,10 +444,12 @@ def load_config(explicit_path: Optional[str] = None) -> FulcrumConfig:
     chief_raw = fleet_raw.get("chief") or {}
     chief = AgentSeatConfig(
         id=str(chief_raw.get("id") or "chief"),
-        name=str(chief_raw.get("name") or "Chief of Staff"),
-        role=str(chief_raw.get("role") or "Coordinator & exception-driven decision proxy"),
+        name=str(chief_raw.get("name") or "Personal Assistant"),
+        role=str(chief_raw.get("role") or "Manages delegated goals and requests owner decisions when needed"),
         is_chief=True,
         system_prompt_file=str(chief_raw.get("system_prompt_file") or ""),
+        system_prompt=str(chief_raw.get("system_prompt") or ""),
+        workspace=str(chief_raw.get("workspace") or ""),
         runtime_provider=str(chief_raw.get("runtime_provider") or "").strip().lower(),
         gateway_id=str(chief_raw.get("gateway_id") or "").strip().lower(),
         permission_mode=str(chief_raw.get("permission_mode") or "").strip().lower(),
@@ -426,6 +466,8 @@ def load_config(explicit_path: Optional[str] = None) -> FulcrumConfig:
                 role=str(item.get("role") or "Full-stack autonomous software engineer"),
                 is_chief=False,
                 system_prompt_file=str(item.get("system_prompt_file") or ""),
+                system_prompt=str(item.get("system_prompt") or ""),
+                workspace=str(item.get("workspace") or ""),
                 runtime_provider=str(item.get("runtime_provider") or "").strip().lower(),
                 gateway_id=str(item.get("gateway_id") or "").strip().lower(),
                 permission_mode=str(item.get("permission_mode") or "").strip().lower(),
@@ -433,7 +475,10 @@ def load_config(explicit_path: Optional[str] = None) -> FulcrumConfig:
         )
 
     gw_raw = expanded.get("gateways") or {}
-    gateway_pool = _parse_gateway_pool(gw_raw, unexpanded_gw_raw=merged.get("gateways") or {})
+    gateway_pool = _parse_gateway_pool(
+        gw_raw, merged.get("gateways") or {}, seats=[chief, *workers],
+        default_engine=str(expanded["runtime"].get("provider") or "claude-code"),
+    )
     gateway_timings = {
         "primary_cooldown_sec": int(gw_raw.get("primary_cooldown_sec") or 600),
         "extend_cooldown_sec": int(gw_raw.get("extend_cooldown_sec") or 300),
@@ -493,7 +538,7 @@ def persist_config(config: FulcrumConfig) -> None:
     write_json_secure(config.config_path, payload)
 
 
-def run_preflight_checks(config: FulcrumConfig) -> Dict[str, Any]:
+def run_preflight_checks(config: FulcrumConfig, seat: Optional[AgentSeatConfig] = None) -> Dict[str, Any]:
     """
     Checks all prerequisites required for closed-loop execution:
     1. Active Agent Runtime CLI binary (Claude Code or OpenAI Codex CLI) available;
@@ -512,72 +557,45 @@ def run_preflight_checks(config: FulcrumConfig) -> Dict[str, Any]:
     configured_codex = str(config.runtime.get("codex_bin") or "codex")
     resolved_codex = detect_codex_binary(configured_codex)
 
-    # 1. Active Runtime CLI
-    active_bin = resolved_codex if provider == "codex" else resolved_claude
-    active_cfg = configured_codex if provider == "codex" else configured_claude
-    active_title = "OpenAI Codex CLI" if provider == "codex" else "Claude Code CLI"
-    active_hint = (
-        "Run `bash scripts/bootstrap.sh` or `npm install -g @openai/codex`, or set codex_bin below."
-        if provider == "codex"
-        else "Run `bash scripts/bootstrap.sh` or `npm install -g @anthropic-ai/claude-code`, or set claude_bin below."
-    )
-    cli_ver = ""
-    if active_bin:
-        try:
-            p = subprocess.run([active_bin, "--version"], capture_output=True, text=True, timeout=4)
-            if p.returncode == 0:
-                lines = (p.stdout or p.stderr or "").strip().splitlines()
-                if lines:
-                    cli_ver = lines[0][:60]
-        except Exception:
-            pass
-    checks.append(
-        {
-            "id": "runtime_cli",
-            "title": active_title,
-            "ok": bool(active_bin),
-            "required": True,
-            "detail": f"{active_bin} ({cli_ver})" if active_bin else f"Not found (`{active_cfg}`)",
-            "fix_hint": active_hint,
-        }
-    )
+    checked_seats = [seat] if seat else config.all_seats()
+    binaries = {"claude-code": resolved_claude, "codex": resolved_codex}
+    for engine in sorted({seat.runtime_provider or provider for seat in checked_seats}):
+        binary = binaries.get(engine)
+        seats = ", ".join(seat.id for seat in checked_seats if (seat.runtime_provider or provider) == engine)
+        checks.append({
+            "id": "runtime_cli" if engine == provider else f"runtime_cli_{engine}",
+            "title": f"{engine} CLI ({seats})", "ok": bool(binary), "required": True,
+            "detail": binary or f"{engine} executable not found",
+            "fix_hint": f"Install {engine} or set the path to its executable.",
+        })
 
-    # 2. Workspace root
-    ws_exists = os.path.isdir(config.workspace_root)
-    repo_count = 0
-    if ws_exists:
-        try:
-            if os.path.exists(os.path.join(config.workspace_root, ".git")):
-                repo_count = 1
-            for name in os.listdir(config.workspace_root):
-                if os.path.exists(os.path.join(config.workspace_root, name, ".git")):
-                    repo_count += 1
-        except OSError:
-            pass
-    checks.append(
-        {
-            "id": "workspace",
-            "title": "Workspace Directory",
-            "ok": ws_exists,
-            "required": True,
-            "detail": (
-                f"{config.workspace_root} ({repo_count} git repo(s) detected)"
-                if ws_exists
-                else f"Directory does not exist: {config.workspace_root}"
-            ),
-            "fix_hint": "Point workspace_root to your local code directory (or check 'Create directory' and save).",
-        }
-    )
+    for workspace in sorted({config.workspace_for(seat) for seat in checked_seats}):
+        seats = ", ".join(seat.id for seat in checked_seats if config.workspace_for(seat) == workspace)
+        checks.append({
+            "id": "workspace" if workspace == config.workspace_root else f"workspace_{seats}",
+            "title": f"Workspace ({seats})", "ok": os.path.isdir(workspace), "required": True,
+            "detail": workspace, "fix_hint": "Choose an existing directory or enable directory creation in setup.",
+        })
+    for seat in checked_seats:
+        if seat.system_prompt_file and not seat.system_prompt:
+            prompt_path = os.path.expanduser(seat.system_prompt_file)
+            checks.append({
+                "id": f"prompt_{seat.id}", "title": f"Prompt file ({seat.name})",
+                "ok": os.path.isfile(prompt_path) and os.access(prompt_path, os.R_OK),
+                "required": True, "detail": prompt_path, "fix_hint": "Choose a readable prompt file or enter a system prompt.",
+            })
 
     # 3. LLM Gateways (at least one ready)
     ready_gws = [g for g in config.gateway_pool if g.configured]
+    missing_engines = sorted({s.runtime_provider or provider for s in checked_seats}
+                             - {e for e in ("claude-code", "codex") if any(g.supports(e) for g in ready_gws)})
     checks.append(
         {
             "id": "llm_gateway",
             "title": "LLM Gateway Pool",
-            "ok": len(ready_gws) > 0,
+            "ok": not missing_engines,
             "required": True,
-            "detail": (
+            "detail": ("Missing compatible gateway for " + ", ".join(missing_engines)) if missing_engines else (
                 f"{len(ready_gws)}/{len(config.gateway_pool)} gateway(s) configured (active priority #1: {ready_gws[0].label})"
                 if ready_gws
                 else "No gateway has both Base URL and API Key configured"

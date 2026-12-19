@@ -70,7 +70,7 @@ class TestStoreAndDecisionCenter(unittest.TestCase):
             self.assertEqual(recovered, 1)
             loaded = store.get_session("task-1")
             self.assertIsNotNone(loaded)
-            self.assertEqual(loaded.status, "done")
+            self.assertEqual(loaded.status, "interrupted")
             store.close()
 
 
