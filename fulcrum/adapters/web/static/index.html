@@ -199,11 +199,23 @@
                 <input id="set-node-name" type="text" placeholder="local-workstation" />
               </label>
               <label>
-                <span>Agent Runtime Engine</span>
+                <span>Default Agent Runtime</span>
                 <select id="set-runtime-provider">
                   <option value="claude-code">Claude Code CLI (stream-json + 5m Warm Standby)</option>
                   <option value="codex">OpenAI Codex CLI (codex exec --json)</option>
                 </select>
+              </label>
+              <label>
+                <span>Default Execution Permission Mode</span>
+                <select id="set-permission-mode">
+                  <option value="safe">🛡️ Safe (Workspace-Write Sandbox / AcceptEdits)</option>
+                  <option value="read_only">👀 Read-Only (Plan / Read-Only Sandbox)</option>
+                  <option value="full_auto">⚠️ Full-Auto (Bypass Approvals — Trusted Sandbox Only)</option>
+                </select>
+              </label>
+              <label class="checkbox-row">
+                <input id="set-l3-guardrails" type="checkbox" checked />
+                <span>Enforce Programmatic L3 Guardrails (Secret Redaction + Dangerous Command Block)</span>
               </label>
               <label>
                 <span>Chief of Staff Name</span>
@@ -214,7 +226,7 @@
                 <input id="set-warm-sec" type="number" min="0" max="3600" value="300" />
               </label>
               <label class="span-2">
-                <span>Worker Seats Count (0 = Solo Chief Mode, 1–8 = Multi-Agent Fleet)</span>
+                <span>Worker Seats Count (0 = Solo Chief Mode, 1–8 = Heterogeneous Fleet)</span>
                 <div class="worker-picker">
                   <input id="set-worker-count" type="number" min="0" max="8" value="3" style="width:80px;" />
                   <div class="btn-row" id="worker-presets">
@@ -228,6 +240,7 @@
                 </div>
                 <small id="worker-mode-hint" class="muted"></small>
               </label>
+              <div class="span-2" id="hetero-workers-box"></div>
               <label class="span-2">
                 <span>Workspace Root Directory (your git repositories)</span>
                 <input id="set-workspace" type="text" placeholder="~/workspace" />
@@ -250,6 +263,14 @@
                 <span id="settings-status" class="form-status"></span>
               </div>
             </form>
+          </div>
+
+          <div class="card form-card" style="margin-top: 16px;">
+            <div class="card-title">
+              <span>🌿 Active Git Worktrees</span>
+              <button type="button" class="btn-sm" id="btn-refresh-worktrees">🔄 Refresh</button>
+            </div>
+            <div id="worktrees-list" class="card-stack"></div>
           </div>
         </div>
       </section>

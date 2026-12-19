@@ -5,6 +5,8 @@
   "worktrees_root": "~/.fulcrum/worktrees",
   "runtime": {
     "provider": "claude-code",
+    "permission_mode": "safe",
+    "l3_guardrails": true,
     "claude_bin": "claude",
     "codex_bin": "codex",
     "timeout_sec": 1800,

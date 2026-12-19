@@ -36,10 +36,12 @@ class DecisionCenter:
         seat_id: str = "chief",
         decision_id: str = "",
         links: Optional[List[Dict[str, str]]] = None,
+        level: str = "L1",
     ) -> AuditLogEntry:
+        lvl = (level or "L1").strip().upper()
         entry = AuditLogEntry(
-            audit_id=new_id("l1"),
-            level="L1",
+            audit_id=new_id(lvl.lower()),
+            level=lvl,
             title=title.strip(),
             action=action.strip(),
             reason=reason.strip(),

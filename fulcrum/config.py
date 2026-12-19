@@ -126,6 +126,8 @@ def default_config_dict() -> Dict[str, Any]:
         "worktrees_root": "~/.fulcrum/worktrees",
         "runtime": {
             "provider": "claude-code",
+            "permission_mode": "safe",
+            "l3_guardrails": True,
             "claude_bin": detect_claude_binary() or "claude",
             "codex_bin": detect_codex_binary() or "codex",
             "timeout_sec": 1800,
@@ -198,6 +200,20 @@ class AgentSeatConfig:
     role: str
     is_chief: bool = False
     system_prompt_file: str = ""
+    runtime_provider: str = ""  # "" = inherit global | "claude-code" | "codex"
+    gateway_id: str = ""        # "" = global failover pool | specific preferred gateway id
+    permission_mode: str = ""   # "" = inherit global | "safe" | "read_only" | "full_auto"
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "role": self.role,
+            "system_prompt_file": self.system_prompt_file,
+            "runtime_provider": self.runtime_provider,
+            "gateway_id": self.gateway_id,
+            "permission_mode": self.permission_mode,
+        }
 
 
 @dataclass
@@ -210,6 +226,7 @@ class GatewayProfile:
     proxy: str = ""
     enabled: bool = True
     extra_env: Dict[str, str] = field(default_factory=dict)
+    raw_api_key: str = ""  # Preserves unexpanded ${ENV_VAR} syntax across persist_config()
 
     @property
     def slot(self) -> str:
@@ -225,7 +242,7 @@ class GatewayProfile:
             "label": self.label,
             "model": self.model,
             "base_url": self.base_url,
-            "api_key": self.api_key,
+            "api_key": self.raw_api_key if self.raw_api_key else self.api_key,
             "proxy": self.proxy,
             "enabled": self.enabled,
             "extra_env": dict(self.extra_env),
@@ -290,8 +307,25 @@ def init_config_file(path: Optional[str] = None, force: bool = False, with_token
     return target
 
 
-def _parse_gateway_pool(gw_raw: Dict[str, Any]) -> List[GatewayProfile]:
+def _parse_gateway_pool(
+    gw_raw: Dict[str, Any], unexpanded_gw_raw: Optional[Dict[str, Any]] = None
+) -> List[GatewayProfile]:
     """Parses ordered `gateways.pool` list; transparently migrates legacy `primary`/`backup` keys."""
+    unexp = unexpanded_gw_raw or {}
+    unexp_by_id: Dict[str, str] = {}
+    if isinstance(unexp.get("pool"), list):
+        for idx, ug in enumerate(unexp["pool"]):
+            if isinstance(ug, dict):
+                ugid = re.sub(r"[^a-zA-Z0-9_-]+", "-", str(ug.get("id") or f"gw-{idx + 1}")).strip("-").lower()
+                if ugid and isinstance(ug.get("api_key"), str):
+                    unexp_by_id[ugid] = ug["api_key"].strip()
+    else:
+        for legacy_key in ("primary", "backup"):
+            ug = unexp.get(legacy_key)
+            if isinstance(ug, dict) and isinstance(ug.get("api_key"), str):
+                ugid = re.sub(r"[^a-zA-Z0-9_-]+", "-", str(ug.get("id") or legacy_key)).strip("-").lower()
+                unexp_by_id[ugid] = ug["api_key"].strip()
+
     pool_raw = gw_raw.get("pool")
     items: List[Dict[str, Any]] = []
     if isinstance(pool_raw, list) and len(pool_raw) > 0:
@@ -313,16 +347,19 @@ def _parse_gateway_pool(gw_raw: Dict[str, Any]) -> List[GatewayProfile]:
         if gid in seen:
             continue
         seen.add(gid)
+        expanded_key = str(g.get("api_key") or "").strip()
+        raw_key = unexp_by_id.get(gid, expanded_key)
         result.append(
             GatewayProfile(
                 id=gid,
                 label=str(g.get("label") or gid.title()),
                 model=str(g.get("model") or "claude-sonnet-4-5"),
                 base_url=str(g.get("base_url") or "").rstrip("/"),
-                api_key=str(g.get("api_key") or "").strip(),
+                api_key=expanded_key,
                 proxy=str(g.get("proxy") or "").strip(),
                 enabled=bool(g.get("enabled", True)),
                 extra_env={str(k): str(v) for k, v in (g.get("extra_env") or {}).items()},
+                raw_api_key=raw_key,
             )
         )
     if not result:
@@ -334,6 +371,7 @@ def _parse_gateway_pool(gw_raw: Dict[str, Any]) -> List[GatewayProfile]:
                 base_url="https://api.anthropic.com",
                 api_key="",
                 enabled=True,
+                raw_api_key="${ANTHROPIC_API_KEY}",
             )
         )
     return result
@@ -372,6 +410,9 @@ def load_config(explicit_path: Optional[str] = None) -> FulcrumConfig:
         role=str(chief_raw.get("role") or "Coordinator & exception-driven decision proxy"),
         is_chief=True,
         system_prompt_file=str(chief_raw.get("system_prompt_file") or ""),
+        runtime_provider=str(chief_raw.get("runtime_provider") or "").strip().lower(),
+        gateway_id=str(chief_raw.get("gateway_id") or "").strip().lower(),
+        permission_mode=str(chief_raw.get("permission_mode") or "").strip().lower(),
     )
 
     workers: List[AgentSeatConfig] = []
@@ -385,11 +426,14 @@ def load_config(explicit_path: Optional[str] = None) -> FulcrumConfig:
                 role=str(item.get("role") or "Full-stack autonomous software engineer"),
                 is_chief=False,
                 system_prompt_file=str(item.get("system_prompt_file") or ""),
+                runtime_provider=str(item.get("runtime_provider") or "").strip().lower(),
+                gateway_id=str(item.get("gateway_id") or "").strip().lower(),
+                permission_mode=str(item.get("permission_mode") or "").strip().lower(),
             )
         )
 
     gw_raw = expanded.get("gateways") or {}
-    gateway_pool = _parse_gateway_pool(gw_raw)
+    gateway_pool = _parse_gateway_pool(gw_raw, unexpanded_gw_raw=merged.get("gateways") or {})
     gateway_timings = {
         "primary_cooldown_sec": int(gw_raw.get("primary_cooldown_sec") or 600),
         "extend_cooldown_sec": int(gw_raw.get("extend_cooldown_sec") or 300),
@@ -428,27 +472,16 @@ def persist_config(config: FulcrumConfig) -> None:
     payload["worktrees_root"] = config.worktrees_root
     payload.setdefault("runtime", {})
     payload["runtime"]["provider"] = str(config.runtime.get("provider") or "claude-code")
+    payload["runtime"]["permission_mode"] = str(config.runtime.get("permission_mode") or "safe")
+    payload["runtime"]["l3_guardrails"] = bool(config.runtime.get("l3_guardrails", True))
     payload["runtime"]["claude_bin"] = config.runtime.get("claude_bin", "claude")
     payload["runtime"]["codex_bin"] = config.runtime.get("codex_bin", "codex")
     payload["runtime"]["idle_warm_sec"] = int(config.runtime.get("idle_warm_sec", 300))
     payload["runtime"]["sticky_window_sec"] = int(config.runtime.get("sticky_window_sec", 5400))
 
     fleet_section = payload.setdefault("fleet", {})
-    fleet_section["chief"] = {
-        "id": config.chief.id,
-        "name": config.chief.name,
-        "role": config.chief.role,
-        "system_prompt_file": config.chief.system_prompt_file,
-    }
-    fleet_section["workers"] = [
-        {
-            "id": w.id,
-            "name": w.name,
-            "role": w.role,
-            "system_prompt_file": w.system_prompt_file,
-        }
-        for w in config.workers
-    ]
+    fleet_section["chief"] = config.chief.to_dict()
+    fleet_section["workers"] = [w.to_dict() for w in config.workers]
 
     gw_section = payload.setdefault("gateways", {})
     gw_section.pop("primary", None)
@@ -576,6 +609,8 @@ def run_preflight_checks(config: FulcrumConfig) -> Dict[str, Any]:
             "node_name": config.node_name,
             "workspace_root": config.workspace_root,
             "runtime_provider": provider,
+            "permission_mode": str(config.runtime.get("permission_mode") or "safe"),
+            "l3_guardrails": bool(config.runtime.get("l3_guardrails", True)),
             "claude_bin": resolved_claude or configured_claude,
             "codex_bin": resolved_codex or configured_codex,
             "detected_runtimes": {
@@ -585,7 +620,7 @@ def run_preflight_checks(config: FulcrumConfig) -> Dict[str, Any]:
             "idle_warm_sec": int(config.runtime.get("idle_warm_sec", 300)),
             "sticky_window_sec": int(config.runtime.get("sticky_window_sec", 5400)),
             "worker_count": len(config.workers),
-            "chief": {"id": config.chief.id, "name": config.chief.name, "role": config.chief.role},
-            "workers": [{"id": w.id, "name": w.name, "role": w.role} for w in config.workers],
+            "chief": config.chief.to_dict(),
+            "workers": [w.to_dict() for w in config.workers],
         },
     }

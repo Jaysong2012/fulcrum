@@ -75,13 +75,38 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
             raise ValueError("JSON body must be an object")
         return data
 
+    def _check_host_and_origin(self, *, require_json_ct: bool = False) -> Optional[str]:
+        """Protects localhost Web Cockpit against DNS Rebinding & cross-site CSRF even when auth_token is empty."""
+        host_hdr = (self.headers.get("Host") or "").strip().lower()
+        host_only = host_hdr.split(":")[0] if not host_hdr.startswith("[") else host_hdr.split("]")[0] + "]"
+        allowed_hosts = {"127.0.0.1", "localhost", "[::1]", self.adapter.host.lower()}
+        if host_only and host_only not in allowed_hosts:
+            return f"forbidden host: {host_only}"
+
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin:
+            orig_parsed = urllib.parse.urlparse(origin)
+            orig_host = (orig_parsed.hostname or "").lower()
+            if orig_host not in {"127.0.0.1", "localhost", "::1", self.adapter.host.lower()}:
+                return f"cross-origin request rejected: {origin}"
+
+        if require_json_ct:
+            ct = (self.headers.get("Content-Type") or "").lower()
+            if not ct.startswith("application/json"):
+                return "Content-Type must be application/json"
+        return None
+
     def _serve_static(self, rel_path: str) -> None:
         clean = rel_path.lstrip("/") or "index.html"
         if ".." in clean or clean.startswith("/"):
             self._send_json({"error": "invalid_path"}, HTTPStatus.BAD_REQUEST)
             return
         full = os.path.abspath(os.path.join(STATIC_DIR, clean))
-        if not full.startswith(STATIC_DIR) or not os.path.isfile(full):
+        try:
+            in_static = os.path.commonpath([full, STATIC_DIR]) == STATIC_DIR
+        except ValueError:
+            in_static = False
+        if not in_static or not os.path.isfile(full):
             self._send_json({"error": "not_found"}, HTTPStatus.NOT_FOUND)
             return
         mime, _ = mimetypes.guess_type(full)
@@ -176,12 +201,19 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
             probe = (qs.get("probe") or ["0"])[0] in ("1", "true", "yes")
             self._send_json(k.gateway.status_dict(do_live_probe=probe))
             return
+        if path == "/api/worktrees":
+            self._send_json({"worktrees": k.list_worktrees()})
+            return
 
         self._send_json({"error": "not_found"}, HTTPStatus.NOT_FOUND)
 
     def do_POST(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+        sec_err = self._check_host_and_origin(require_json_ct=True)
+        if sec_err:
+            self._send_json({"error": sec_err}, HTTPStatus.FORBIDDEN)
+            return
         if not self._check_auth(parsed):
             self._send_json({"error": "unauthorized"}, HTTPStatus.UNAUTHORIZED)
             return
@@ -307,11 +339,14 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                     node_name=body.get("node_name"),
                     workspace_root=body.get("workspace_root"),
                     runtime_provider=body.get("runtime_provider"),
+                    permission_mode=body.get("permission_mode"),
+                    l3_guardrails=body.get("l3_guardrails"),
                     claude_bin=body.get("claude_bin"),
                     codex_bin=body.get("codex_bin"),
                     idle_warm_sec=body.get("idle_warm_sec"),
                     worker_count=body.get("worker_count"),
                     workers=body.get("workers"),
+                    chief=body.get("chief"),
                     chief_name=body.get("chief_name"),
                     create_workspace_dir=bool(body.get("create_workspace_dir", False)),
                 )
@@ -386,6 +421,11 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
     def do_DELETE(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+        sec_err = self._check_host_and_origin(require_json_ct=False)
+        if sec_err:
+            self._send_json({"error": sec_err}, HTTPStatus.FORBIDDEN)
+            return
         if not self._check_auth(parsed):
             self._send_json({"error": "unauthorized"}, HTTPStatus.UNAUTHORIZED)
             return
@@ -401,6 +441,12 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                         "preflight": k.preflight(),
                     }
                 )
+                return
+            if path.startswith("/api/worktrees/"):
+                tid = urllib.parse.unquote(path.split("/")[3])
+                force = (qs.get("force") or ["0"])[0] in ("1", "true", "yes")
+                k.cleanup_worktree(tid, force=force)
+                self._send_json({"ok": True, "task_id": tid, "worktrees": k.list_worktrees()})
                 return
             self._send_json({"error": "not_found"}, HTTPStatus.NOT_FOUND)
         except KeyError as exc:

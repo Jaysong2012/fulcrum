@@ -191,6 +191,25 @@ def cmd_worktree(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_worktree_clean(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    wt = WorktreeManager(cfg.workspace_root, cfg.worktrees_root)
+    store = StateStore(cfg.db_path)
+    rec = store.get_session(args.task_id)
+    wt_map = rec.worktrees if rec and rec.worktrees else {}
+    if not wt_map:
+        for item in wt.list_worktrees():
+            if item["task_id"] == args.task_id:
+                wt_map[item["repo"]] = {"repo_path": "", "worktree_path": item["worktree_path"], "branch": item["branch"]}
+    wt.cleanup(args.task_id, wt_map, force=args.force)
+    if rec:
+        rec.worktrees = {}
+        store.upsert_session(rec)
+    store.close()
+    print(json.dumps({"ok": True, "cleaned_task_id": args.task_id}, ensure_ascii=False))
+    return 0
+
+
 def cmd_decision(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     if args.dec_cmd == "log-l1":
@@ -334,6 +353,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_wt.add_argument("--repo", required=True)
     p_wt.add_argument("--branch", default="")
     p_wt.set_defaults(func=cmd_worktree)
+
+    p_wtc = sub.add_parser("worktree-clean", help="Clean up isolated git worktrees for a completed task")
+    p_wtc.add_argument("--task-id", required=True)
+    p_wtc.add_argument("--force", action="store_true")
+    p_wtc.set_defaults(func=cmd_worktree_clean)
 
     p_dec = sub.add_parser("decision", help="L1/L2 decision governance operations")
     dsub = p_dec.add_subparsers(dest="dec_cmd", required=True)

@@ -46,11 +46,15 @@ Modern AI coding CLIs (like Claude Code) are extraordinarily capable inside a si
 ## Key Capabilities
 
 - **Zero External Dependencies**: Runs out-of-the-box on Python 3.9+ standard library (`sqlite3`, `ThreadingHTTPServer`, SSE, `subprocess`) with a built-in zero-build Web Cockpit.
-- **Dual Local Agent Runtimes**: Native support for both **Claude Code CLI** (`stream-json` + 5m warm standby) and **OpenAI Codex CLI** (`codex exec --json`), hot-switchable from the Web Cockpit.
-- **Flexible `1 Chief + 0..N Engineers` Topology**:
-  - **Solo Chief Mode (`0` workers)**: Run a single autonomous Chief of Staff with full L1/L2/L3 governance, multi-gateway HA, and live `xwatch` streaming — zero delegation overhead.
-  - **Multi-Agent Fleet (`1..8` workers)**: Delegate coding, debugging, code reviews, and docs to parallel full-stack engineers (`A`, `B`, `C`, ...) while keeping your Chief of Staff responsive. Scale up or down live in the Web UI.
-- **Auto-Preflight & Closed-Loop Web Setup Wizard**: Launch `python3 -m fulcrum serve` directly — if your CLI binary, workspace directory, or LLM gateway is missing, the Web Cockpit automatically opens **⚙️ Setup & Readiness** to guide you through configuration, live connection testing, and hot-reload persistence (`~/.fulcrum/config.json`, `0600`).
+- **Heterogeneous `1 Chief + 0..8 Seats` Fleet (`Claude Code` + `OpenAI Codex CLI`)**:
+  - **Solo Chief Mode (`0` workers)**: Run a single autonomous Chief of Staff with zero delegation overhead.
+  - **Mixed Specialist Fleet (`1..8` workers)**: Assign each seat its own **Name**, **Role**, **Runtime Engine** (`claude-code` or `codex`), **Sandbox Permission Mode** (`safe` / `read_only` / `full_auto`), and **Preferred LLM Gateway** directly in the Web UI.
+- **Trustworthy Unattended Execution (Verified via Real Subprocess E2E Tests)**:
+  - **Zero False-Done**: Any non-zero exit code or `turn.failed` / `error` event is strictly marked `failed` (`needs_attention` red badge in UI + explicit `❌ Worker Failed Callback` to Chief), preserving partial progress alongside the exact error.
+  - **Strict Cross-Channel Session Isolation**: Busy workers running background work orders NEVER cross-contaminate with direct follow-ups from another channel — incoming cross-channel messages queue cleanly in FIFO order and run in their own isolated session automatically.
+  - **Programmatic L3 Guardrails & Sandboxes**: Defaults to safe execution (`--permission-mode acceptEdits` / `--sandbox workspace-write`, or `read_only` for reviewers) instead of blanket approval bypass; live secret redaction scrubs configured keys from all streams; dangerous shell commands (e.g., `git push --force origin main`, `rm -rf /`, reading `~/.fulcrum/config.json`) kill the subprocess in real time, log an L3 audit, and escalate an L2 decision card.
+  - **Localhost CSRF & Worktree Safety**: Enforces `Host` / `Origin` / `Content-Type: application/json` guards on localhost Web APIs; blocks creating worktrees directly on `main`/`master`; provides Web UI & CLI (`fulcrum worktree-clean`) cleanup.
+- **Auto-Preflight & Closed-Loop Web Setup Wizard**: Launch `python3 -m fulcrum serve` directly — if your CLI binary, workspace directory, or LLM gateway is missing, the Web Cockpit automatically opens **⚙️ Setup & Readiness** to guide you through configuration, live connection testing, and hot-reload persistence (`~/.fulcrum/config.json`, `0600`, preserving `${ENV_VAR}` placeholders).
 - **4-State Elastic Session Lifecycle**:
   - `live_inject`: Inject follow-ups directly into an active turn's `stream-json` stdin without spawning a duplicate process (aligned via `queued_turn_count`).
   - `warm_standby`: Keep processes warm for 5 minutes (aligned with Prompt Cache TTL) for `<100ms` follow-ups; auto-retire to `0 MB` RAM when idle.

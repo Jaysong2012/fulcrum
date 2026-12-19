@@ -30,6 +30,10 @@ MANAGED_LLM_ENV_KEYS = (
     "ANTHROPIC_DEFAULT_OPUS_MODEL",
     "ANTHROPIC_DEFAULT_SONNET_MODEL",
     "ANTHROPIC_SMALL_FAST_MODEL",
+    "OPENAI_BASE_URL",
+    "OPENAI_API_KEY",
+    "OPENAI_ORG_ID",
+    "OPENAI_PROJECT",
     "CLAUDE_CODE_SUBAGENT_MODEL",
     "CLAUDE_CODE_THINKING_TYPE",
     "CLAUDE_CODE_THINKING_EFFORT",
@@ -179,7 +183,8 @@ def probe_endpoint(
             hk, hv = line.split(":", 1)
             headers[hk.strip()] = hv.strip()
 
-    req = urllib.request.Request(f"{base}/v1/models", headers=headers, method="GET")
+    models_url = f"{base}/models" if base.endswith("/v1") else f"{base}/v1/models"
+    req = urllib.request.Request(models_url, headers=headers, method="GET")
     opener = (
         urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
         if proxy
@@ -192,10 +197,12 @@ def probe_endpoint(
             return (200 <= resp.status < 300), f"HTTP {resp.status}", ms
     except urllib.error.HTTPError as he:
         ms = int((time.time() - t0) * 1000)
-        # Some Anthropic-compatible proxies reject /v1/models with 404/405 while auth works
-        if he.code in (404, 405):
-            return True, f"Reachable (HTTP {he.code} on /v1/models)", ms
-        return False, f"HTTP {he.code}", ms
+        if he.code in (401, 403):
+            return False, f"Auth rejected (HTTP {he.code})", ms
+        # Some Anthropic-compatible proxies reject /v1/models with 405 Method Not Allowed while reachable
+        if he.code == 405:
+            return True, f"Reachable (HTTP 405 on {models_url})", ms
+        return False, f"HTTP {he.code} on {models_url}", ms
     except Exception as exc:
         return False, str(exc)[:90], int((time.time() - t0) * 1000)
 
@@ -424,12 +431,13 @@ class GatewayManager:
         with self._lock:
             existing = self.config.gateways.get(gateway_id.strip().lower()) if gateway_id else None
             if existing:
-                final_key = api_key.strip() if api_key.strip() else existing.api_key
-                if not final_key:
+                if api_key.strip():
+                    existing.api_key = api_key.strip()
+                    existing.raw_api_key = api_key.strip()
+                if not existing.api_key:
                     raise ValueError("api_key is required")
                 existing.label = (label or existing.label).strip()
                 existing.base_url = clean_url
-                existing.api_key = final_key
                 existing.model = (model or existing.model).strip()
                 existing.proxy = (proxy or "").strip()
                 existing.enabled = bool(enabled)
@@ -455,6 +463,7 @@ class GatewayManager:
                     proxy=(proxy or "").strip(),
                     enabled=bool(enabled),
                     extra_env={str(k): str(v) for k, v in (extra_env or {}).items()},
+                    raw_api_key=api_key.strip(),
                 )
                 self.config.gateway_pool.append(target)
 
@@ -517,11 +526,20 @@ class GatewayManager:
 
     # ── Subprocess Runtime Materialization ────────────────────────────────────
 
-    def materialize_runtime(self, run_dir: str, slot: Optional[str] = None) -> Tuple[str, str, str, Dict[str, str]]:
-        if not slot:
-            slot, prof, _ = self.select_active()
-        else:
-            prof = self.config.gateways.get(slot) or self.config.gateway_pool[0]
+    def materialize_runtime(
+        self, run_dir: str, slot: Optional[str] = None, preferred_slot: str = ""
+    ) -> Tuple[str, str, str, Dict[str, str]]:
+        prof: Optional[GatewayProfile] = None
+        if slot and slot in self.config.gateways:
+            prof = self.config.gateways[slot]
+        elif preferred_slot and preferred_slot in self.config.gateways:
+            cand = self.config.gateways[preferred_slot]
+            with self._lock:
+                cd = float((self._state.get("cooldowns") or {}).get(cand.id) or 0.0)
+            if cand.configured and time.time() >= cd:
+                prof = cand
+        if prof is None:
+            _, prof, _ = self.select_active()
 
         env_payload: Dict[str, str] = {}
         if prof.base_url:

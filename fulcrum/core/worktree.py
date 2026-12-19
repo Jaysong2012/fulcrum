@@ -30,10 +30,17 @@ class WorktreeManager:
                     return sub
         raise FileNotFoundError(f"Git repository not found: {repo_arg} (under {self.workspace_root})")
 
+    PROTECTED_BRANCHES = frozenset({"main", "master", "head"})
+
     def prepare(self, task_id: str, repo_arg: str, branch_name: str = "") -> Tuple[str, str, str]:
         repo_path = self.resolve_repo(repo_arg)
         repo_name = os.path.basename(os.path.normpath(repo_path))
-        branch = branch_name or f"feat/{task_id}-{time.strftime('%Y%m%d')}"
+        branch = (branch_name or f"feat/{task_id}-{time.strftime('%Y%m%d')}").strip()
+        if branch.lower() in self.PROTECTED_BRANCHES:
+            raise ValueError(
+                f"L3 guardrail blocked worktree creation directly on protected branch '{branch}'. "
+                "Use an isolated feature branch such as 'feat/...'."
+            )
 
         task_root = os.path.join(self.worktrees_root, task_id)
         os.makedirs(task_root, mode=0o700, exist_ok=True)
@@ -59,21 +66,61 @@ class WorktreeManager:
         return repo_path, wt_path, branch
 
     def _detect_default_base_ref(self, repo_path: str) -> str:
-        for remote_branch in ("origin/main", "origin/master"):
-            subprocess.run(
-                ["git", "-C", repo_path, "fetch", "origin", remote_branch.split("/", 1)[1]],
-                capture_output=True,
-                text=True,
-                timeout=20,
-            )
-            chk = subprocess.run(
-                ["git", "-C", repo_path, "rev-parse", "--verify", remote_branch],
-                capture_output=True,
-                text=True,
-            )
-            if chk.returncode == 0:
-                return remote_branch
+        remotes = subprocess.run(
+            ["git", "-C", repo_path, "remote"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        has_origin = remotes.returncode == 0 and "origin" in (remotes.stdout or "").splitlines()
+        if has_origin:
+            for remote_branch in ("origin/main", "origin/master"):
+                try:
+                    subprocess.run(
+                        ["git", "-C", repo_path, "fetch", "origin", remote_branch.split("/", 1)[1]],
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                except subprocess.TimeoutExpired:
+                    pass
+                chk = subprocess.run(
+                    ["git", "-C", repo_path, "rev-parse", "--verify", remote_branch],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                if chk.returncode == 0:
+                    return remote_branch
         return "HEAD"
+
+    def list_worktrees(self) -> list:
+        """Lists active task worktrees currently present on disk under `worktrees_root`."""
+        items = []
+        if not os.path.isdir(self.worktrees_root):
+            return items
+        for tid in sorted(os.listdir(self.worktrees_root)):
+            tdir = os.path.join(self.worktrees_root, tid)
+            if not os.path.isdir(tdir):
+                continue
+            for rname in sorted(os.listdir(tdir)):
+                wdir = os.path.join(tdir, rname)
+                if not os.path.isdir(wdir) or not os.path.exists(os.path.join(wdir, ".git")):
+                    continue
+                branch = ""
+                try:
+                    br = subprocess.run(
+                        ["git", "-C", wdir, "rev-parse", "--abbrev-ref", "HEAD"],
+                        capture_output=True,
+                        text=True,
+                        timeout=4,
+                    )
+                    if br.returncode == 0:
+                        branch = (br.stdout or "").strip()
+                except Exception:
+                    pass
+                items.append({"task_id": tid, "repo": rname, "worktree_path": wdir, "branch": branch})
+        return items
 
     def cleanup(self, task_id: str, worktrees: Dict[str, Dict[str, str]], force: bool = False) -> None:
         for info in (worktrees or {}).values():

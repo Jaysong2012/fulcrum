@@ -1,8 +1,9 @@
-"""Agent execution runtime abstraction + production Claude Code stream-json runtime."""
+"""Pluggable agent execution runtimes: Claude Code, OpenAI Codex CLI, and Heterogeneous Composite router."""
 
 from __future__ import annotations
 
 import abc
+import collections
 import json
 import os
 import re
@@ -10,10 +11,16 @@ import signal
 import subprocess
 import threading
 import time
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
 from fulcrum.config import AgentSeatConfig, FulcrumConfig, detect_claude_binary, detect_codex_binary
 from fulcrum.core.gateway import GatewayManager, is_gateway_failover_error
+from fulcrum.core.guardrails import (
+    check_dangerous_command,
+    collect_runtime_secrets,
+    normalize_permission_mode,
+    redact_secrets,
+)
 from fulcrum.core.types import SessionRecord, StreamEvent
 
 
@@ -57,6 +64,35 @@ def claude_session_size_mb(run_dir: str, session_id: str) -> float:
     return 0.0
 
 
+def effective_permission_mode(config: FulcrumConfig, seat: AgentSeatConfig) -> str:
+    return normalize_permission_mode(seat.permission_mode or str(config.runtime.get("permission_mode") or "safe"))
+
+
+def effective_runtime_provider(config: FulcrumConfig, seat: AgentSeatConfig) -> str:
+    p = (seat.runtime_provider or str(config.runtime.get("provider") or "claude-code")).strip().lower()
+    return "codex" if p == "codex" else "claude-code"
+
+
+def build_claude_permission_flags(permission_mode: str) -> List[str]:
+    mode = normalize_permission_mode(permission_mode)
+    if mode == "read_only":
+        return ["--permission-mode", "plan", "--disallowedTools", "Bash,Edit,Write,NotebookEdit"]
+    if mode == "full_auto":
+        return ["--dangerously-skip-permissions"]
+    # Default "safe": allow non-interactive workspace edits without disabling safety guardrails
+    return ["--permission-mode", "acceptEdits"]
+
+
+def build_codex_permission_flags(permission_mode: str) -> List[str]:
+    mode = normalize_permission_mode(permission_mode)
+    if mode == "read_only":
+        return ["--sandbox", "read-only"]
+    if mode == "full_auto":
+        return ["--dangerously-bypass-approvals-and-sandbox"]
+    # Default "safe": official Codex workspace-write OS sandbox
+    return ["--sandbox", "workspace-write"]
+
+
 class BaseAgentRuntime(abc.ABC):
     """Pluggable interface for executing local or remote coding CLI runtimes."""
 
@@ -72,7 +108,7 @@ class BaseAgentRuntime(abc.ABC):
         on_event: Callable[[StreamEvent], None],
         on_complete: Callable[[SessionRecord, str, bool], None],
     ) -> str:
-        """Submits a prompt into a seat session; returns mode (`spawn`|`resume`|`warm_wakeup`|`live_inject`)."""
+        """Submits a prompt into a seat session; returns mode (`spawn`|`resume`|`warm_wakeup`|`live_inject`|`queued`)."""
 
     @abc.abstractmethod
     def stop_seat(self, seat_id: str) -> bool:
@@ -106,6 +142,7 @@ class _LiveHandle:
         self.batch_start = awake_clock()
         self.done_ev = threading.Event()
         self.aborted = False
+        self.l3_blocked: Optional[Tuple[str, str]] = None
         self.last_user_prompt = ""
         self.last_assistant_msg_id = ""
         self.failover_retried = False
@@ -118,12 +155,10 @@ class _LiveHandle:
 class ClaudeCodeRuntime(BaseAgentRuntime):
     """
     Production stream-json runtime for Claude Code CLI featuring:
-    - Live stdin injection (`live_inject`) mid-turn without spawning duplicate processes;
+    - Live stdin injection (`live_inject`) for same-session follow-ups;
     - 5-minute warm standby (`warm_standby`) aligned with Prompt Cache TTL for <100ms followups;
-    - 90-minute sticky `--resume` across cold restarts;
-    - `queued_turn_count` alignment so coalesced mid-turn injections never hang;
-    - Transparent dual-gateway failover (including disguised HTTP 200 quota banners) & resume;
-    - Automatic prompt-too-long fresh-session self-healing.
+    - Configurable permission modes (`safe` | `read_only` | `full_auto`) + live L3 command interception;
+    - `queued_turn_count` alignment & transparent N-Gateway failover + secret redaction.
     """
 
     def __init__(self, config: FulcrumConfig, gateway_manager: GatewayManager) -> None:
@@ -197,7 +232,6 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
                         if self._write_stdin_unlocked(existing, payload_txt):
                             existing.inflight_turns += 1
                             return mode
-                # Switching to a different task_id: retire old warm handle
                 self.stop_seat(seat.id)
 
         run_dir = os.path.join(self.config.tasks_dir, session.task_id)
@@ -240,11 +274,14 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
         on_event: Callable[[StreamEvent], None],
         on_complete: Callable[[SessionRecord, str, bool], None],
     ) -> None:
-        gw_slot, gw_model, settings_path, proc_env = self.gateway.materialize_runtime(run_dir)
+        gw_slot, gw_model, settings_path, proc_env = self.gateway.materialize_runtime(
+            run_dir, preferred_slot=seat.gateway_id
+        )
         session.gateway_slot = gw_slot
 
         configured_bin = str(self.config.runtime.get("claude_bin") or "claude")
         claude_bin = detect_claude_binary(configured_bin) or configured_bin
+        perm_mode = effective_permission_mode(self.config, seat)
         cmd = [
             claude_bin,
             "-p",
@@ -261,7 +298,7 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
             system_prompt,
             "--add-dir",
             work_dir,
-            "--dangerously-skip-permissions",
+            *build_claude_permission_flags(perm_mode),
         ]
         if self.config.workspace_root and os.path.isdir(self.config.workspace_root) and self.config.workspace_root != work_dir:
             cmd.extend(["--add-dir", self.config.workspace_root])
@@ -330,8 +367,7 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
                         kill_process_group(h.proc.pid)
                         break
                 else:
-                    # Retire warm standby if global gateway flipped or idle TTL expired
-                    if now - last_gw_check >= 5.0:
+                    if now - last_gw_check >= 5.0 and not h.seat.gateway_id:
                         last_gw_check = now
                         desired, _, _ = self.gateway.select_active(allow_probe=False)
                         if desired != h.gw_slot:
@@ -350,15 +386,21 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
             except Exception:
                 pass
 
+    def _scrub(self, text: str) -> str:
+        if not self.config.runtime.get("l3_guardrails", True):
+            return text
+        return redact_secrets(text, collect_runtime_secrets(self.config))
+
     def _reader_loop(self, h: _LiveHandle, stderr_fh: Any, stderr_path: str) -> None:
         transcript_path = os.path.join(h.run_dir, "stream.jsonl")
-        batch_results = []
-        batch_texts = []
+        batch_results: List[str] = []
+        batch_texts: List[str] = []
         needs_failover = False
         failover_reason = ""
         interrupted_mid_turn = False
         needs_overflow_heal = False
         delivered_current = False
+        guard_enabled = bool(self.config.runtime.get("l3_guardrails", True))
 
         try:
             assert h.proc is not None and h.proc.stdout is not None
@@ -385,15 +427,31 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
                             if btype == "tool_use":
                                 tname = str(blk.get("name") or "tool")
                                 inp = blk.get("input") or {}
-                                desc = inp.get("description") or inp.get("command") or inp.get("file_path") or ""
+                                cmd_str = str(inp.get("command") or "")
+                                if guard_enabled and cmd_str:
+                                    hit = check_dangerous_command(cmd_str)
+                                    if hit:
+                                        h.l3_blocked = hit
+                                        self._emit(
+                                            h,
+                                            "l3_blocked",
+                                            f"L3 guardrail blocked `{hit[0]}`: {self._scrub(hit[1])}",
+                                            {"rule_id": hit[0], "snippet": self._scrub(hit[1])},
+                                        )
+                                        h.done_ev.set()
+                                        kill_process_group(h.proc.pid)
+                                        break
+                                desc = inp.get("description") or cmd_str or inp.get("file_path") or ""
                                 summary = f"{tname}: {' '.join(str(desc).split())[:80]}" if desc else f"Calling {tname}"
-                                self._emit(h, "tool_use", summary, {"tool": tname, "input": str(inp)[:300]})
+                                self._emit(h, "tool_use", self._scrub(summary), {"tool": tname})
                             elif btype == "text" and blk.get("text"):
-                                txt = str(blk["text"]).strip()
+                                txt = self._scrub(str(blk["text"]).strip())
                                 batch_texts.append(txt)
                                 self._emit(h, "text", txt[:180], {})
+                        if h.l3_blocked:
+                            break
                     elif etype == "result":
-                        r_txt = str(ev.get("result") or "").strip()
+                        r_txt = self._scrub(str(ev.get("result") or "").strip())
                         low = r_txt.lower()
                         aid = h.last_assistant_msg_id
                         h.last_assistant_msg_id = ""
@@ -466,6 +524,11 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
                     h.proc.wait(timeout=6)
                 except subprocess.TimeoutExpired:
                     kill_process_group(h.proc.pid)
+                if h.proc.stdout and not h.proc.stdout.closed:
+                    try:
+                        h.proc.stdout.close()
+                    except Exception:
+                        pass
             try:
                 stderr_fh.close()
             except Exception:
@@ -478,14 +541,24 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
         if h.aborted:
             return
 
-        # Process-level crash failover check
+        if h.l3_blocked and h.on_complete:
+            rule_id, snippet = h.l3_blocked
+            h.session.status = "failed"
+            h.on_complete(
+                h.session,
+                f"🛑 [L3 Guardrail Blocked: {rule_id}]\nExecution terminated before dangerous command: `{self._scrub(snippet)}`",
+                True,
+            )
+            return
+
         if not delivered_current and not needs_failover and not needs_overflow_heal and not h.failover_retried:
             rc = h.proc.returncode if h.proc else -1
             if rc not in (0, None):
                 err_tail = ""
                 if os.path.exists(stderr_path):
                     try:
-                        err_tail = open(stderr_path, "r", encoding="utf-8", errors="replace").read()[-1500:]
+                        with open(stderr_path, "r", encoding="utf-8", errors="replace") as fh:
+                            err_tail = fh.read()[-1500:]
                     except Exception:
                         pass
                 is_gw, rsn = is_gateway_failover_error(None, err_tail, rc=rc)
@@ -494,7 +567,7 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
                     failover_reason = rsn
 
         if needs_failover:
-            next_slot, next_prof, flipped = self.gateway.record_failure(h.gw_slot, failover_reason)
+            next_slot, _next_prof, flipped = self.gateway.record_failure(h.gw_slot, failover_reason)
             if flipped:
                 self._emit(h, "system", f"Gateway {h.gw_slot} failed ({failover_reason[:60]}); failing over to {next_slot}", {})
                 retry_prompt = h.last_user_prompt
@@ -546,8 +619,20 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
             return
 
         if not delivered_current and h.on_complete:
+            rc = h.proc.returncode if h.proc else -1
+            err_tail = ""
+            if os.path.exists(stderr_path):
+                try:
+                    with open(stderr_path, "r", encoding="utf-8", errors="replace") as fh:
+                        err_tail = self._scrub(fh.read()[-800:].strip())
+                except Exception:
+                    pass
+            parts = []
+            if batch_texts:
+                parts.append("[Partial progress before failure]\n" + "\n\n".join(batch_texts))
+            parts.append(f"[Execution Error (exit={rc})]\n{err_tail or 'Agent subprocess exited unexpectedly without a result.'}")
             h.session.status = "failed"
-            h.on_complete(h.session, "Agent subprocess exited unexpectedly without producing a result.", True)
+            h.on_complete(h.session, "\n\n".join(parts), True)
 
     @staticmethod
     def _emit(h: _LiveHandle, kind: str, summary: str, detail: Dict[str, Any]) -> None:
@@ -576,22 +661,25 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
 class CodexRuntime(BaseAgentRuntime):
     """
     Production JSONL runtime for OpenAI Codex CLI (`codex exec --json` / `codex exec resume --json`):
-    - Streams live tool/reasoning/command events into Fulcrum's `xwatch` telemetry bus;
-    - Persists Codex `thread_id` onto `session.session_id` for seamless multi-turn continuation;
-    - Shares the exact same N-Gateway ordered failover pool (`OPENAI_BASE_URL` / `OPENAI_API_KEY`).
+    - Per-seat serialized FIFO runner (zero concurrent process races or overwritten handles);
+    - Strict failure semantics: ANY `turn.failed` / `error` event OR non-zero exit code ALWAYS marks `failed` & `is_error=True`,
+      preserving partial progress text alongside the exact error detail;
+    - Configurable OS sandbox (`safe` = `--sandbox workspace-write`, `read_only` = `--sandbox read-only`, `full_auto`);
+    - Real-time L3 dangerous command interception + secret redaction + N-Gateway failover.
     """
 
     def __init__(self, config: FulcrumConfig, gateway_manager: GatewayManager) -> None:
         self.config = config
         self.gateway = gateway_manager
         self._procs: Dict[str, subprocess.Popen] = {}
+        self._active: Dict[str, bool] = {}
         self._aborted: Dict[str, bool] = {}
+        self._queues: Dict[str, Deque[Tuple[Any, ...]]] = collections.defaultdict(collections.deque)
         self._lock = threading.RLock()
 
     def is_seat_busy(self, seat_id: str) -> bool:
         with self._lock:
-            p = self._procs.get(seat_id)
-            return bool(p and p.poll() is None)
+            return bool(self._active.get(seat_id)) or bool(self._queues.get(seat_id))
 
     def is_seat_warm(self, seat_id: str) -> bool:
         return False
@@ -599,17 +687,24 @@ class CodexRuntime(BaseAgentRuntime):
     def stop_seat(self, seat_id: str) -> bool:
         with self._lock:
             self._aborted[seat_id] = True
+            self._queues[seat_id].clear()
             p = self._procs.pop(seat_id, None)
+            was_active = bool(self._active.get(seat_id))
         if p and p.poll() is None:
             kill_process_group(p.pid)
             return True
-        return False
+        return was_active
 
     def shutdown(self) -> None:
         with self._lock:
-            sids = list(self._procs.keys())
+            sids = list(set(self._procs.keys()) | set(self._active.keys()))
         for sid in sids:
             self.stop_seat(sid)
+
+    def _scrub(self, text: str) -> str:
+        if not self.config.runtime.get("l3_guardrails", True):
+            return text
+        return redact_secrets(text, collect_runtime_secrets(self.config))
 
     def submit(
         self,
@@ -624,15 +719,41 @@ class CodexRuntime(BaseAgentRuntime):
     ) -> str:
         run_dir = os.path.join(self.config.tasks_dir, session.task_id)
         os.makedirs(run_dir, mode=0o700, exist_ok=True)
-        use_resume = bool(session.initialized and session.session_id and not session.session_id.startswith("pending-"))
+        job = (seat, session, prompt, system_prompt, work_dir, run_dir, on_event, on_complete)
+        with self._lock:
+            if self._active.get(seat.id):
+                self._queues[seat.id].append(job)
+                return "queued"
+            self._active[seat.id] = True
+            self._aborted[seat.id] = False
+
+        use_resume = bool(session.initialized and session.session_id)
         mode = "resume" if use_resume else "spawn"
         threading.Thread(
-            target=self._run_turn,
-            args=(seat, session, prompt, system_prompt, work_dir, run_dir, use_resume, False, on_event, on_complete),
+            target=self._drain_seat_loop,
+            args=(seat.id, job),
             daemon=True,
             name=f"fulcrum-codex-{seat.id}",
         ).start()
         return mode
+
+    def _drain_seat_loop(self, seat_id: str, first_job: Tuple[Any, ...]) -> None:
+        job: Optional[Tuple[Any, ...]] = first_job
+        try:
+            while job is not None:
+                seat, session, prompt, system_prompt, work_dir, run_dir, on_event, on_complete = job
+                use_resume = bool(session.initialized and session.session_id)
+                self._run_turn(
+                    seat, session, prompt, system_prompt, work_dir, run_dir, use_resume, False, on_event, on_complete
+                )
+                with self._lock:
+                    if self._aborted.get(seat_id) or not self._queues[seat_id]:
+                        self._active[seat_id] = False
+                        break
+                    job = self._queues[seat_id].popleft()
+        finally:
+            with self._lock:
+                self._active[seat_id] = False
 
     def _run_turn(
         self,
@@ -647,11 +768,15 @@ class CodexRuntime(BaseAgentRuntime):
         on_event: Callable[[StreamEvent], None],
         on_complete: Callable[[SessionRecord, str, bool], None],
     ) -> None:
-        gw_slot, gw_model, _settings_path, proc_env = self.gateway.materialize_runtime(run_dir)
+        gw_slot, gw_model, _settings_path, proc_env = self.gateway.materialize_runtime(
+            run_dir, preferred_slot=seat.gateway_id
+        )
         session.gateway_slot = gw_slot
 
         configured_bin = str(self.config.runtime.get("codex_bin") or "codex")
         codex_bin = detect_codex_binary(configured_bin) or configured_bin
+        perm_mode = effective_permission_mode(self.config, seat)
+        perm_flags = build_codex_permission_flags(perm_mode)
         full_prompt = f"[System Charter]\n{system_prompt}\n\n[User Instruction]\n{prompt}" if not use_resume else prompt
 
         if use_resume:
@@ -662,7 +787,7 @@ class CodexRuntime(BaseAgentRuntime):
                 session.session_id,
                 "--json",
                 "--skip-git-repo-check",
-                "--dangerously-bypass-approvals-and-sandbox",
+                *perm_flags,
                 "-m",
                 gw_model,
                 full_prompt,
@@ -673,7 +798,7 @@ class CodexRuntime(BaseAgentRuntime):
                 "exec",
                 "--json",
                 "--skip-git-repo-check",
-                "--dangerously-bypass-approvals-and-sandbox",
+                *perm_flags,
                 "-m",
                 gw_model,
                 "-C",
@@ -683,11 +808,11 @@ class CodexRuntime(BaseAgentRuntime):
 
         stderr_path = os.path.join(run_dir, "codex_stderr.log")
         transcript_path = os.path.join(run_dir, "stream.jsonl")
-        agent_messages = []
-        last_error = ""
-
-        with self._lock:
-            self._aborted[seat.id] = False
+        agent_messages: List[str] = []
+        had_failure_event = False
+        failure_messages: List[str] = []
+        l3_blocked: Optional[Tuple[str, str]] = None
+        guard_enabled = bool(self.config.runtime.get("l3_guardrails", True))
 
         stderr_fh = open(stderr_path, "a", encoding="utf-8")
         proc = subprocess.Popen(
@@ -704,6 +829,7 @@ class CodexRuntime(BaseAgentRuntime):
         with self._lock:
             self._procs[seat.id] = proc
 
+        rc = -1
         try:
             assert proc.stdout is not None
             with open(transcript_path, "a", encoding="utf-8") as tf:
@@ -724,7 +850,7 @@ class CodexRuntime(BaseAgentRuntime):
                         item = ev.get("item") or {}
                         itype = str(item.get("type") or "")
                         if itype == "agent_message" and item.get("text"):
-                            txt = str(item["text"]).strip()
+                            txt = self._scrub(str(item["text"]).strip())
                             agent_messages.append(txt)
                             on_event(
                                 StreamEvent(
@@ -736,20 +862,49 @@ class CodexRuntime(BaseAgentRuntime):
                                 )
                             )
                         elif itype in ("command_execution", "mcp_tool_call", "file_change"):
-                            cmd_str = item.get("command") or item.get("tool") or item.get("path") or itype
+                            cmd_str = str(item.get("command") or item.get("tool") or item.get("path") or itype)
+                            if guard_enabled and itype == "command_execution":
+                                hit = check_dangerous_command(cmd_str)
+                                if hit:
+                                    l3_blocked = hit
+                                    on_event(
+                                        StreamEvent(
+                                            seat_id=seat.id,
+                                            seat_name=seat.name,
+                                            task_id=session.task_id,
+                                            kind="l3_blocked",
+                                            summary=f"L3 guardrail blocked `{hit[0]}`: {self._scrub(hit[1])}",
+                                            detail={"rule_id": hit[0], "snippet": self._scrub(hit[1])},
+                                        )
+                                    )
+                                    kill_process_group(proc.pid)
+                                    break
                             on_event(
                                 StreamEvent(
                                     seat_id=seat.id,
                                     seat_name=seat.name,
                                     task_id=session.task_id,
                                     kind="tool_use",
-                                    summary=f"{itype}: {' '.join(str(cmd_str).split())[:80]}",
+                                    summary=self._scrub(f"{itype}: {' '.join(cmd_str.split())[:80]}"),
                                 )
                             )
                     elif etype in ("error", "turn.failed"):
-                        last_error = str(ev.get("message") or (ev.get("error") or {}).get("message") or ev)[:300]
-            rc = proc.wait(timeout=int(self.config.runtime.get("timeout_sec", 1800)))
+                        had_failure_event = True
+                        msg = str(ev.get("message") or (ev.get("error") or {}).get("message") or ev)[:400]
+                        failure_messages.append(self._scrub(msg))
+            try:
+                rc = proc.wait(timeout=int(self.config.runtime.get("timeout_sec", 1800)))
+            except subprocess.TimeoutExpired:
+                kill_process_group(proc.pid)
+                had_failure_event = True
+                failure_messages.append("Codex execution timed out")
+                rc = -1
         finally:
+            if proc.stdout and not proc.stdout.closed:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
             try:
                 stderr_fh.close()
             except Exception:
@@ -762,15 +917,30 @@ class CodexRuntime(BaseAgentRuntime):
         if self._aborted.get(seat.id):
             return
 
-        err_tail = last_error
+        if l3_blocked:
+            rule_id, snippet = l3_blocked
+            session.status = "failed"
+            on_complete(
+                session,
+                f"🛑 [L3 Guardrail Blocked: {rule_id}]\nExecution terminated before dangerous command: `{self._scrub(snippet)}`",
+                True,
+            )
+            return
+
+        err_tail = "\n".join(failure_messages).strip()
         if os.path.exists(stderr_path):
             try:
                 with open(stderr_path, "r", encoding="utf-8", errors="replace") as fh:
-                    err_tail = (err_tail + "\n" + fh.read()[-1200:]).strip()
+                    sd = self._scrub(fh.read()[-1200:].strip())
+                    if sd:
+                        err_tail = (err_tail + "\n" + sd).strip() if err_tail else sd
             except Exception:
                 pass
 
-        if rc != 0 and not failover_retried:
+        # Strict failure judgment: NEVER report success if exit code != 0 OR any error/turn.failed event occurred
+        is_err = (rc != 0) or had_failure_event
+
+        if is_err and not failover_retried:
             is_gw, rsn = is_gateway_failover_error(None, err_tail, rc=rc)
             if is_gw:
                 next_slot, _prof, flipped = self.gateway.record_failure(gw_slot, rsn)
@@ -789,17 +959,75 @@ class CodexRuntime(BaseAgentRuntime):
                     )
                     return
 
-        is_err = rc != 0 and not agent_messages
-        if not is_err:
-            session.turn_count += 1
-        session.status = "failed" if is_err else "done"
-        final_text = "\n\n".join(agent_messages) if agent_messages else (err_tail or "Codex exited with no output.")
-        on_complete(session, final_text, is_err)
+        if is_err:
+            session.status = "failed"
+            parts: List[str] = []
+            if agent_messages:
+                parts.append("[Partial progress before failure]\n" + "\n\n".join(agent_messages))
+            parts.append(f"[Execution Error (exit={rc})]\n{err_tail or 'Codex exited with failure.'}")
+            on_complete(session, "\n\n".join(parts), True)
+            return
+
+        session.turn_count += 1
+        session.status = "done"
+        final_text = "\n\n".join(agent_messages) if agent_messages else "(completed with no text output)"
+        on_complete(session, final_text, False)
+
+
+class CompositeRuntime(BaseAgentRuntime):
+    """
+    Heterogeneous runtime router that dispatches each seat to its configured local CLI engine
+    (`claude-code` or `codex`), allowing mixed fleets (e.g. Chief=Claude, Worker A=Claude, Worker B=Codex).
+    """
+
+    def __init__(self, config: FulcrumConfig, gateway_manager: GatewayManager) -> None:
+        self.config = config
+        self.gateway = gateway_manager
+        self.claude = ClaudeCodeRuntime(config, gateway_manager)
+        self.codex = CodexRuntime(config, gateway_manager)
+
+    def _for_seat(self, seat: AgentSeatConfig) -> BaseAgentRuntime:
+        if effective_runtime_provider(self.config, seat) == "codex":
+            return self.codex
+        return self.claude
+
+    def submit(
+        self,
+        *,
+        seat: AgentSeatConfig,
+        session: SessionRecord,
+        prompt: str,
+        system_prompt: str,
+        work_dir: str,
+        on_event: Callable[[StreamEvent], None],
+        on_complete: Callable[[SessionRecord, str, bool], None],
+    ) -> str:
+        return self._for_seat(seat).submit(
+            seat=seat,
+            session=session,
+            prompt=prompt,
+            system_prompt=system_prompt,
+            work_dir=work_dir,
+            on_event=on_event,
+            on_complete=on_complete,
+        )
+
+    def stop_seat(self, seat_id: str) -> bool:
+        a = self.claude.stop_seat(seat_id)
+        b = self.codex.stop_seat(seat_id)
+        return a or b
+
+    def is_seat_busy(self, seat_id: str) -> bool:
+        return self.claude.is_seat_busy(seat_id) or self.codex.is_seat_busy(seat_id)
+
+    def is_seat_warm(self, seat_id: str) -> bool:
+        return self.claude.is_seat_warm(seat_id) or self.codex.is_seat_warm(seat_id)
+
+    def shutdown(self) -> None:
+        self.claude.shutdown()
+        self.codex.shutdown()
 
 
 def create_runtime(config: FulcrumConfig, gateway_manager: GatewayManager) -> BaseAgentRuntime:
-    """Factory that instantiates the configured local coding CLI runtime (`claude-code` or `codex`)."""
-    provider = str(config.runtime.get("provider") or "claude-code").strip().lower()
-    if provider == "codex":
-        return CodexRuntime(config, gateway_manager)
-    return ClaudeCodeRuntime(config, gateway_manager)
+    """Instantiates the heterogeneous CompositeRuntime supporting per-seat Claude Code & Codex CLI."""
+    return CompositeRuntime(config, gateway_manager)

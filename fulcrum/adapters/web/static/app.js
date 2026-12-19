@@ -98,14 +98,20 @@
     (state.fleet.seats || []).forEach((seat) => {
       const btn = document.createElement("button");
       btn.className = "nav-item" + (state.view === "chat" && state.activeSeatId === seat.id ? " active" : "");
-      const warmIcon = seat.state === "warm_standby" ? " 🔥" : "";
-      const step = (seat.latest_task && seat.latest_task.last_step) || seat.role;
+      const warmIcon = seat.state === "warm_standby" ? " 🔥" : seat.needs_attention ? " ⚠️" : "";
+      const qBadge = seat.queued_count > 0 ? `<span class="badge badge-warn">+${seat.queued_count}</span>` : "";
+      const wtInfo =
+        seat.active_worktrees && seat.active_worktrees.length
+          ? `🌿 ${seat.active_worktrees[0].branch}`
+          : "";
+      const step = wtInfo || (seat.latest_task && seat.latest_task.last_step) || `${seat.runtime_provider || "claude"} · ${seat.permission_mode || "safe"}`;
       btn.innerHTML = `
         <span class="state-dot ${escapeHtml(seat.state)}"></span>
         <div class="seat-meta">
           <span class="nav-title">${escapeHtml(seat.name)}${warmIcon}</span>
           <span class="seat-step">${escapeHtml(step)}</span>
         </div>
+        ${qBadge}
       `;
       btn.onclick = () => selectSeat(seat.id);
       listEl.appendChild(btn);
@@ -129,7 +135,9 @@
     if (state.view === "chat") {
       const seat = (state.fleet.seats || []).find((s) => s.id === state.activeSeatId);
       $("view-title").textContent = seat ? seat.name : state.activeSeatId;
-      $("view-subtitle").textContent = seat ? `${seat.role} · state: ${seat.state}` : "Agent workspace";
+      $("view-subtitle").textContent = seat
+        ? `${seat.role} · ${seat.runtime_provider || "claude-code"} · ${seat.permission_mode || "safe"} · ${seat.state}`
+        : "Agent workspace";
     } else if (state.view === "decisions") {
       $("view-title").textContent = "Pending Decisions";
       $("view-subtitle").textContent = "Exception-driven L2 Inbox Zero";
@@ -379,6 +387,107 @@ Cooldown: <code>${g.cooldown_remaining_sec || 0}s</code> · Probe: <span id="pro
     });
   }
 
+  function renderHeteroWorkersEditor(count, existingWorkers) {
+    const box = $("hetero-workers-box");
+    if (!box) return;
+    const n = Math.max(0, Math.min(8, Number(count) || 0));
+    if (n === 0) {
+      box.innerHTML = "";
+      return;
+    }
+    const labels = ["A", "B", "C", "D", "E", "F", "G", "H"];
+    const gwPool = (state.fleet.gateway && state.fleet.gateway.pool) || [];
+    const gwOpts = (sel) =>
+      `<option value="">Auto Pool</option>` +
+      gwPool.map((g) => `<option value="${escapeHtml(g.id)}" ${sel === g.id ? "selected" : ""}>${escapeHtml(g.label)}</option>`).join("");
+
+    const rows = [];
+    for (let i = 0; i < n; i++) {
+      const cur = (existingWorkers && existingWorkers[i]) || {
+        id: labels[i] || `W${i + 1}`,
+        name: `Engineer ${labels[i] || i + 1}`,
+        role: "Full-stack autonomous software engineer",
+        runtime_provider: "",
+        permission_mode: "",
+        gateway_id: "",
+      };
+      rows.push(`
+        <div class="worker-row" data-wid="${escapeHtml(cur.id)}">
+          <span class="pill" style="text-align:center;">${escapeHtml(cur.id)}</span>
+          <input type="text" class="w-name" value="${escapeHtml(cur.name)}" placeholder="Name" />
+          <input type="text" class="w-role" value="${escapeHtml(cur.role)}" placeholder="Specialization / Role" />
+          <select class="w-rt">
+            <option value="" ${!cur.runtime_provider ? "selected" : ""}>Engine: Default</option>
+            <option value="claude-code" ${cur.runtime_provider === "claude-code" ? "selected" : ""}>Claude Code</option>
+            <option value="codex" ${cur.runtime_provider === "codex" ? "selected" : ""}>Codex CLI</option>
+          </select>
+          <select class="w-perm">
+            <option value="" ${!cur.permission_mode ? "selected" : ""}>Perm: Default</option>
+            <option value="safe" ${cur.permission_mode === "safe" ? "selected" : ""}>🛡️ Safe</option>
+            <option value="read_only" ${cur.permission_mode === "read_only" ? "selected" : ""}>👀 Read-Only</option>
+            <option value="full_auto" ${cur.permission_mode === "full_auto" ? "selected" : ""}>⚠️ Full-Auto</option>
+          </select>
+          <select class="w-gw">${gwOpts(cur.gateway_id || "")}</select>
+        </div>`);
+    }
+    box.innerHTML = `<div class="muted" style="margin-bottom:4px;">Per-Seat Heterogeneous Specialization (Name · Role · Engine · Sandbox · Gateway):</div>` + rows.join("");
+  }
+
+  function collectHeteroWorkers() {
+    const box = $("hetero-workers-box");
+    if (!box) return [];
+    const out = [];
+    box.querySelectorAll(".worker-row").forEach((row) => {
+      out.push({
+        id: row.dataset.wid,
+        name: row.querySelector(".w-name").value.trim(),
+        role: row.querySelector(".w-role").value.trim(),
+        runtime_provider: row.querySelector(".w-rt").value,
+        permission_mode: row.querySelector(".w-perm").value,
+        gateway_id: row.querySelector(".w-gw").value,
+      });
+    });
+    return out;
+  }
+
+  async function renderWorktrees() {
+    const el = $("worktrees-list");
+    if (!el) return;
+    try {
+      const data = await api("/api/worktrees");
+      const items = data.worktrees || [];
+      if (!items.length) {
+        el.innerHTML = `<div class="muted">No active isolated git worktrees on disk.</div>`;
+        return;
+      }
+      el.innerHTML = items
+        .map(
+          (w) => `
+        <div class="card" style="padding:10px 12px;">
+          <div class="card-title" style="margin-bottom:4px;">
+            <span>🌿 <code>${escapeHtml(w.branch || "HEAD")}</code> @ <strong>${escapeHtml(w.repo)}</strong></span>
+            <span class="pill">${escapeHtml(w.task_id)} · ${escapeHtml(w.status)}</span>
+          </div>
+          <div class="muted" style="margin-bottom:8px;">${escapeHtml(w.worktree_path)}</div>
+          <div class="card-actions">
+            <button type="button" class="btn-sm btn-danger" data-clean-wt="${escapeHtml(w.task_id)}">🧹 Clean Worktree</button>
+          </div>
+        </div>`
+        )
+        .join("");
+      el.querySelectorAll("[data-clean-wt]").forEach((btn) => {
+        btn.onclick = async () => {
+          const tid = btn.dataset.cleanWt;
+          if (!confirm(`Remove isolated worktree for task "${tid}"?`)) return;
+          await api(`/api/worktrees/${encodeURIComponent(tid)}?force=1`, { method: "DELETE" });
+          await renderWorktrees();
+        };
+      });
+    } catch {
+      el.innerHTML = `<div class="muted">Unable to load worktrees.</div>`;
+    }
+  }
+
   function updateWorkerHint(count) {
     const n = Math.max(0, Math.min(8, Number(count) || 0));
     const el = $("worker-mode-hint");
@@ -387,7 +496,7 @@ Cooldown: <code>${g.cooldown_remaining_sec || 0}s</code> · Probe: <span id="pro
       el.textContent = "Solo Chief Mode: Chief of Staff executes all tasks directly without delegation.";
     } else {
       const names = ["A", "B", "C", "D", "E", "F", "G", "H"].slice(0, n).join(", ");
-      el.textContent = `1 Chief + ${n} Engineer seat(s): ${names} (each isolated in independent worktrees).`;
+      el.textContent = `1 Chief + ${n} customizable seat(s): ${names} (each can use its own engine, sandbox, and gateway).`;
     }
   }
 
@@ -399,6 +508,8 @@ Cooldown: <code>${g.cooldown_remaining_sec || 0}s</code> · Probe: <span id="pro
     $("setup-config-path").textContent = s.config_path || "~/.fulcrum/config.json";
     $("set-node-name").value = s.node_name || "";
     $("set-runtime-provider").value = s.runtime_provider || "claude-code";
+    $("set-permission-mode").value = s.permission_mode || "safe";
+    $("set-l3-guardrails").checked = s.l3_guardrails !== false;
     $("set-chief-name").value = (s.chief && s.chief.name) || "Chief of Staff";
     $("set-workspace").value = s.workspace_root || "";
     $("set-claude-bin").value = s.claude_bin || "";
@@ -406,6 +517,8 @@ Cooldown: <code>${g.cooldown_remaining_sec || 0}s</code> · Probe: <span id="pro
     $("set-warm-sec").value = String(s.idle_warm_sec ?? 300);
     $("set-worker-count").value = String(s.worker_count ?? 3);
     updateWorkerHint(s.worker_count ?? 3);
+    renderHeteroWorkersEditor(s.worker_count ?? 3, s.workers || []);
+    renderWorktrees();
 
     const el = $("preflight-checks");
     el.innerHTML = (pf.checks || [])
@@ -567,13 +680,18 @@ Cooldown: <code>${g.cooldown_remaining_sec || 0}s</code> · Probe: <span id="pro
     renderSetupBanner();
   };
 
-  $("set-worker-count").addEventListener("input", (e) => updateWorkerHint(e.target.value));
+  $("set-worker-count").addEventListener("input", (e) => {
+    updateWorkerHint(e.target.value);
+    renderHeteroWorkersEditor(e.target.value, collectHeteroWorkers());
+  });
   document.querySelectorAll("[data-wcount]").forEach((btn) => {
     btn.onclick = () => {
       $("set-worker-count").value = btn.dataset.wcount;
       updateWorkerHint(btn.dataset.wcount);
+      renderHeteroWorkersEditor(btn.dataset.wcount, collectHeteroWorkers());
     };
   });
+  $("btn-refresh-worktrees").onclick = renderWorktrees;
 
   $("settings-form").onsubmit = async (e) => {
     e.preventDefault();
@@ -581,13 +699,17 @@ Cooldown: <code>${g.cooldown_remaining_sec || 0}s</code> · Probe: <span id="pro
     stEl.textContent = "Saving...";
     stEl.className = "form-status";
     try {
+      const workerCount = Number($("set-worker-count").value || 0);
       const res = await api("/api/settings", {
         method: "POST",
         body: JSON.stringify({
           node_name: $("set-node-name").value.trim(),
           runtime_provider: $("set-runtime-provider").value,
+          permission_mode: $("set-permission-mode").value,
+          l3_guardrails: $("set-l3-guardrails").checked,
           chief_name: $("set-chief-name").value.trim(),
-          worker_count: Number($("set-worker-count").value || 0),
+          worker_count: workerCount,
+          workers: workerCount === 0 ? [] : collectHeteroWorkers(),
           workspace_root: $("set-workspace").value.trim(),
           claude_bin: $("set-claude-bin").value.trim(),
           codex_bin: $("set-codex-bin").value.trim(),
