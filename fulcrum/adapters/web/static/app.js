@@ -414,9 +414,19 @@
     });
   }
 
+  function setProtocols(group, protocols) {
+    for (const input of $(group).querySelectorAll("input")) input.checked = protocols.includes(input.value);
+  }
+
+  function selectedProtocols(group) {
+    const checked = Array.from($(group).querySelectorAll("input:checked"), input => input.value);
+    if (!checked.length) throw new Error("请至少选择一种网关支持的协议。");
+    return checked;
+  }
+
   function resetGatewayForm() {
     $("gw-id").value = "";
-    $("gw-provider").value = state.preflight.settings.runtime_provider || "claude-code";
+    setProtocols("gw-protocols", [state.preflight.settings.runtime_provider === "codex" ? "responses" : "messages"]);
     $("gw-label").value = "";
     $("gw-model").value = "claude-sonnet-4-5";
     $("gw-url").value = "";
@@ -431,7 +441,7 @@
 
   function populateGatewayEdit(g) {
     $("gw-id").value = g.id;
-    $("gw-provider").value = g.provider;
+    setProtocols("gw-protocols", g.protocols);
     $("gw-label").value = g.label || "";
     $("gw-model").value = g.model || "claude-sonnet-4-5";
     $("gw-url").value = g.base_url || "";
@@ -473,7 +483,7 @@
             <span class="pill">${!g.enabled ? "disabled" : g.configured ? "ready" : "missing key/url"}</span>
           </div>
           <div class="card-body">Base URL: <code>${escapeHtml(g.base_url || "(unset)")}</code>
-Model: <code>${escapeHtml(g.model)}</code> · ${escapeHtml(g.provider)} · Key: <code>${escapeHtml(g.api_key_masked)}</code>${g.proxy ? ` · Proxy: <code>${escapeHtml(g.proxy)}</code>` : ""}
+Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "messages" ? "Messages" : "Responses").join(" + ")} · Key: <code>${escapeHtml(g.api_key_masked)}</code>${g.proxy ? ` · Proxy: <code>${escapeHtml(g.proxy)}</code>` : ""}
 Cooldown: <code>${g.cooldown_remaining_sec || 0}s</code> · Probe: <span id="probe-res-${escapeHtml(g.id)}">${probe}</span></div>
           <div class="card-actions">
             ${g.configured ? `<button class="btn-sm btn-success" data-gw-pin="${escapeHtml(g.id)}">📌 Pin Active</button>` : ""}
@@ -702,9 +712,10 @@ Cooldown: <code>${g.cooldown_remaining_sec || 0}s</code> · Probe: <span id="pro
     $("btn-enter-cockpit").classList.toggle("hidden", !pf.ready);
 
     const s = pf.settings || {};
-    $("quick-fleet").textContent = `1 名助理 · ${s.worker_count ?? 3} 个工作席位 · ${s.runtime_provider === "codex" ? "Codex" : "Claude Code"} · ${s.permission_mode || "safe"} 权限`;
+    $("quick-fleet").textContent = `1 名助理 · ${s.worker_count ?? 3} 个工作席位 · 当前默认执行器 ${s.runtime_provider === "codex" ? "Codex" : "Claude Code"} · ${s.permission_mode || "safe"} 权限`;
     $("settings-chat-hint").classList.toggle("hidden", !pf.ready);
     const gateway = s.quick_gateway || {};
+    if (!$("quick-protocols").dataset.edited) setProtocols("quick-protocols", gateway.protocols?.length ? gateway.protocols : ["messages"]);
     if (!$("quick-url").matches(":focus") && !$("quick-url").dataset.edited) $("quick-url").value = gateway.base_url || "";
     if (!$("quick-model").matches(":focus") && !$("quick-model").dataset.edited) $("quick-model").value = gateway.configured ? gateway.model : "";
     updateQuickKey();
@@ -898,6 +909,7 @@ Cooldown: <code>${g.cooldown_remaining_sec || 0}s</code> · Probe: <span id="pro
     $("quick-key").required = !saved;
     $("quick-key").placeholder = saved ? "已保存，留空沿用当前密钥" : "输入网关密钥";
   }
+  $("quick-protocols").onchange = () => { $("quick-protocols").dataset.edited = "true"; };
   $("quick-model").oninput = () => { $("quick-model").dataset.edited = "true"; };
   $("quick-url").oninput = () => {
     $("quick-url").dataset.edited = "true";
@@ -912,11 +924,13 @@ Cooldown: <code>${g.cooldown_remaining_sec || 0}s</code> · Probe: <span id="pro
     status.textContent = "正在准备网关和执行环境，首次安装 CLI 可能需要几分钟…";
     try {
       const res = await api("/api/setup", {method: "POST", body: JSON.stringify({
-        base_url: $("quick-url").value.trim(), api_key: $("quick-key").value.trim(), model: $("quick-model").value.trim()
+        base_url: $("quick-url").value.trim(), api_key: $("quick-key").value.trim(), model: $("quick-model").value.trim(),
+        protocols: selectedProtocols("quick-protocols")
       })});
       $("quick-key").value = "";
       delete $("quick-url").dataset.edited;
       delete $("quick-model").dataset.edited;
+      delete $("quick-protocols").dataset.edited;
       state.preflight = res.preflight;
       state.fleet = res.fleet;
       renderSetup();
@@ -1035,7 +1049,7 @@ Cooldown: <code>${g.cooldown_remaining_sec || 0}s</code> · Probe: <span id="pro
         method: "POST",
         body: JSON.stringify({
           id: $("gw-id").value.trim(),
-          provider: $("gw-provider").value,
+          protocols: selectedProtocols("gw-protocols"),
           label: $("gw-label").value.trim(),
           model: $("gw-model").value.trim(),
           base_url: $("gw-url").value.trim(),

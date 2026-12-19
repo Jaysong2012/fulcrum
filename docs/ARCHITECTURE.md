@@ -51,6 +51,8 @@ The diagram uses the default time and size limits.
 
 ## 3. Ordered gateway pool (`fulcrum/core/gateway.py`)
 
+Each gateway declares the native protocols it serves in `protocols`. Messages maps to Claude Code and Responses maps to Codex. During setup each selected CLI is located or installed before the configuration is saved. A seat runs one CLI per turn and can be reassigned through the assistant.
+
 - **Error detection.** The drivers look for rate-limit, server and connection errors reported by the CLI. The Claude driver also recognizes certain synthetic message IDs and known quota banners in short successful responses.
 - **Cooldown.** Automatic mode selects a protocol-compatible alternative from the ordered pool when a failure is recognized. An hourly-quota signal sets cooldown to the later of two minutes from detection and 15 seconds past the next hour. Gateway selection can probe a higher-priority endpoint after cooldown.
 - **Retry.** A runtime can retry a turn once after a gateway switch. Claude can resume if it finds the saved transcript and includes a continuation instruction after a mid-turn interruption. Codex starts a fresh turn on failover.

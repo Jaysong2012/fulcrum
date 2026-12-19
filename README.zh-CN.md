@@ -25,8 +25,8 @@ python3 -m fulcrum serve
 
 在远程服务器上运行以上命令后，可在自己的电脑上执行 `ssh -N -L 7788:127.0.0.1:7788 用户@服务器`，保持隧道开启，通过下面的本机地址访问。若直接监听外部网卡，须配置 `adapters.web.auth_token`。
 
-1. 打开 **http://127.0.0.1:7788**。在「设置」中填写网关的 **Base URL**、**API Key** 和 **模型名**，点「保存并准备环境」。
-2. 新实例默认是一名个人助理、A/B/C 三名工作席位、`safe` 权限和 `~/workspace`。内核创建工作目录并使用你提供的模型 ID。默认按 Claude Messages 协议连接，OpenAI 官方地址使用 Codex Responses。当服务器缺少执行 CLI 时，通过 npm 将官方客户端安装到 Fulcrum 数据目录；服务器需有 Node.js 18+ 和 npm，或预装对应 CLI。
+1. 打开 **http://127.0.0.1:7788**。在「设置」中填写网关的 **Base URL**、**API Key** 和 **模型名**，勾选网关支持的协议，再点「保存并准备环境」。
+2. 新实例默认是一名个人助理、A/B/C 三名工作席位、`safe` 权限和 `~/workspace`。内核创建工作目录并使用你提供的模型 ID。勾选 Messages 会准备 Claude Code，勾选 Responses 会准备 Codex。两项都选会准备两个 CLI，已有席位沿用原分工，新席位继承全局默认执行器（新实例为 Claude Code）。内核优先复用已安装的 CLI，缺少时通过 npm 安装到 Fulcrum 数据目录。服务器需有对应 CLI，或预装 Node.js 18+ 和 npm。
 3. 就绪后进入「我的委托」。给助理一个目标和授权范围，它会自行处理拆分、分派和核验。首次接入自定义网关时，可以先交代一个简短任务验证模型推理。
 
 ### 用自然语言调整配置
@@ -78,7 +78,7 @@ python3 -m fulcrum dispatch --worker auto --task-id review-tests \
 
 用户在助理聊天中交代执行任务时，助理可以把原话交给内核创建持久委托，只读助理也可派单。Solo 助理的工作目录在 Git 仓库中时，内核自动进入委托特性分支的工作树；目录下有多个仓库时，助理先选择目标。每份委托默认最多规划 15 轮，可用 `runtime.max_planning_turns` 配置。达到上限时保留工件并暂停，核查后恢复会获得新一轮预算。
 
-网关的 `provider` 可选 `claude-code`（Messages）、`codex`（Responses）或 `both`（同时提供两种协议）。自动切换只选兼容网关。旧配置依次根据绑定席位、可识别的模型名、默认运行时推断。模型列表返回 404 或 405 表示服务可达，推理能力由实际模型回合验证。
+每个网关用 `protocols` 保存所选协议，例如 `["messages", "responses"]`。双选时填写公共 API 根地址（可带 `/v1`）和两种协议都支持的模型名。两个 CLI 分别访问该地址下的 `/v1/messages` 和 `/v1/responses`。若两个协议使用不同前缀或模型名，可分别添加两个单协议网关。单选 Responses 时填写 Codex 可直接追加 `/responses` 的 API 前缀。双选后可直接告诉助理「把 B 席位切到 Codex」。Chat Completions 留待有原生支持的 CLI 后接入。内核仍兼容旧网关的 `provider` 字段。自动切换只选兼容网关。旧配置依次根据绑定席位、可识别的模型名、默认运行时推断。模型列表返回 404 或 405 表示服务可达，推理能力由实际模型回合验证。
 
 Claude 的 `safe` 模式预先放行常用核验命令，包括 `git status`、`pytest -q`、`python3 -m unittest discover -s tests` 和 `npm test`。运行测试会执行当前仓库的代码。`read_only` 席位继续禁用 Bash。
 

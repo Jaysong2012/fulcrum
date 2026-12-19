@@ -220,6 +220,17 @@ class AgentSeatConfig:
         }
 
 
+PROTOCOL_RUNTIMES = {"messages": "claude-code", "responses": "codex"}
+
+
+def provider_for_protocols(protocols: List[str]) -> str:
+    if not isinstance(protocols, list) or not protocols or any(
+        not isinstance(p, str) or p not in PROTOCOL_RUNTIMES for p in protocols
+    ):
+        raise ValueError("请至少选择一种网关支持的协议：Messages 或 Responses。")
+    return "both" if len(set(protocols)) == 2 else PROTOCOL_RUNTIMES[protocols[0]]
+
+
 @dataclass
 class GatewayProfile:
     id: str
@@ -238,6 +249,19 @@ class GatewayProfile:
         return self.provider in (engine, "both")
 
     @property
+    def protocols(self) -> List[str]:
+        return [p for p, engine in PROTOCOL_RUNTIMES.items() if self.supports(engine)]
+
+    def api_base_for(self, engine: str) -> str:
+        # Messages appends /v1/messages; Codex appends /responses to its API prefix.
+        root = self.base_url.rstrip("/").removesuffix("/v1")
+        if engine == "claude-code":
+            return root
+        if self.provider == "both":
+            return root + "/v1"
+        return self.base_url
+
+    @property
     def slot(self) -> str:
         return self.id
 
@@ -251,7 +275,7 @@ class GatewayProfile:
             "label": self.label,
             "model": self.model,
             "base_url": self.base_url,
-            "provider": self.provider,
+            "protocols": self.protocols,
             "api_key": self.raw_api_key if self.raw_api_key else self.api_key,
             "proxy": self.proxy,
             "enabled": self.enabled,
@@ -368,6 +392,8 @@ def _parse_gateway_pool(
         expanded_key = str(g.get("api_key") or "").strip()
         raw_key = unexp_by_id.get(gid, expanded_key)
         provider = str(g.get("provider") or "").strip().lower()
+        if "protocols" in g:
+            provider = provider_for_protocols(g["protocols"])
         if not provider:
             pins = {seat.runtime_provider or default_engine for seat in seats if seat.gateway_id == gid}
             model = str(g.get("model") or "").lower()

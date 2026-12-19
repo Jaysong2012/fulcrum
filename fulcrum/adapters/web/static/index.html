@@ -168,9 +168,6 @@
             </div>
             <form id="gw-form" class="grid-form">
               <input type="hidden" id="gw-id" />
-              <label>网关协议
-                <select id="gw-provider"><option value="claude-code">Anthropic Messages</option><option value="codex">OpenAI Responses</option><option value="both">两种协议</option></select>
-              </label>
               <label>
                 <span>Label *</span>
                 <input id="gw-label" type="text" placeholder="e.g. Primary Anthropic / Backup Proxy" required />
@@ -191,6 +188,11 @@
                 <span>HTTP Proxy (optional)</span>
                 <input id="gw-proxy" type="text" placeholder="http://127.0.0.1:7890" />
               </label>
+              <fieldset id="gw-protocols" class="span-2 gateway-protocols">
+                <legend>网关支持的协议（可多选）</legend>
+                <label class="checkbox-row"><input type="checkbox" value="messages" checked />Messages · Claude Code</label>
+                <label class="checkbox-row"><input type="checkbox" value="responses" />Responses · Codex</label>
+              </fieldset>
               <label class="checkbox-row">
                 <input id="gw-enabled" type="checkbox" checked />
                 <span>Enabled in failover pool</span>
@@ -225,12 +227,17 @@
               <label><span>网关地址（Base URL）</span><input type="url" id="quick-url" required placeholder="https://api.anthropic.com" /></label>
               <label><span>API Key</span><input type="password" id="quick-key" autocomplete="new-password" required /></label>
               <label class="span-2"><span>模型名（Model）</span><input type="text" id="quick-model" required placeholder="请输入网关提供的模型 ID" /></label>
+              <fieldset id="quick-protocols" class="span-2 gateway-protocols">
+                <legend>网关支持的协议（可多选）</legend>
+                <label class="checkbox-row"><input type="checkbox" value="messages" checked />Messages · Claude Code</label>
+                <label class="checkbox-row"><input type="checkbox" value="responses" />Responses · Codex</label>
+              </fieldset>
               <div class="span-2 form-actions">
                 <button type="submit" id="quick-save" class="btn-primary">保存并准备环境</button>
                 <span id="quick-status" class="form-status" role="status"></span>
               </div>
             </form>
-            <p class="muted">首次使用会创建工作目录；缺少执行 CLI 时会通过 npm 安装到本机 Fulcrum 目录。</p>
+            <p class="muted">勾选两项会同时准备两个 CLI。首次使用会创建工作目录，并通过 npm 安装缺少的 CLI。</p>
           </div>
           <p id="settings-chat-hint" class="hidden">
             <button type="button" class="btn-sm" id="btn-settings-chat">请助理调整配置</button>

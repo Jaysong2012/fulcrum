@@ -25,8 +25,8 @@ python3 -m fulcrum serve
 
 For a remote server, run the same commands there, then run `ssh -N -L 7788:127.0.0.1:7788 user@server` on your computer. Open the local address below while the tunnel is running. Binding the server directly to an external interface requires `adapters.web.auth_token`.
 
-1. Open **http://127.0.0.1:7788**, enter the gateway **Base URL**, **API Key** and **model ID** under **设置** (Settings), and select **保存并准备环境**.
-2. A fresh installation starts with one assistant, three workers (A, B and C), safe permissions and `~/workspace`. Setup creates the workspace and uses the supplied model ID. The default uses Claude Messages. The official OpenAI endpoint uses Codex Responses. If the CLI is missing, setup installs the official client under the Fulcrum data directory using npm. Install Node.js 18+ and npm or provide the CLI beforehand.
+1. Open **http://127.0.0.1:7788**, enter the gateway **Base URL**, **API Key** and **model ID** under **设置** (Settings). Check every protocol the gateway supports, then select **保存并准备环境**.
+2. A fresh installation starts with one assistant, three workers (A, B and C), safe permissions and `~/workspace`. Setup creates the workspace and uses the supplied model ID. Messages prepares Claude Code. Responses prepares Codex. Checking both prepares both CLIs and preserves existing seat assignments. New seats inherit the fleet default (initially Claude Code). Setup reuses installed clients and installs missing ones under the Fulcrum data directory using npm. Provide the CLIs or install Node.js 18+ and npm.
 3. Under **我的委托** (Goals), enter your objective and the authority granted. A short first goal verifies inference with your gateway.
 
 ### Configure the kernel in natural language
@@ -78,7 +78,7 @@ Within a delegated goal, sequential tasks targeting the same repository automati
 
 The assistant can turn an owner's chat message into a durable goal without shell access. Solo goals open a feature worktree when the assistant's workspace is a Git checkout. From a directory containing repositories, the assistant can select the target before editing. A goal pauses after `runtime.max_planning_turns` planning turns (default 15). Resuming grants another planning budget.
 
-Set each gateway's `provider` to `claude-code` (Messages), `codex` (Responses), or `both` for a proxy that serves both protocols. Automatic failover uses compatible endpoints. Older configurations infer the protocol from seat pins, recognizable model names, then the default runtime. HTTP 404 or 405 on the model listing establishes reachability. A completed model turn verifies inference.
+Each gateway stores its native protocols in `protocols`, for example `["messages", "responses"]`. With both selected, enter the shared API root (optionally ending in `/v1`) and a model available through both protocols. The clients use `/v1/messages` and `/v1/responses` under that root. If the gateway uses separate prefixes or model IDs, add two single-protocol entries. For Responses alone, enter the API prefix to which Codex appends `/responses`. To use Codex on one seat, ask the assistant “Switch worker B to Codex”. Chat Completions is deferred until a native CLI supports it. Legacy gateway `provider` values remain readable. Automatic failover uses compatible endpoints. Older configurations infer the protocol from seat pins, recognizable model names, then the default runtime. HTTP 404 or 405 on the model listing establishes reachability. A completed model turn verifies inference.
 
 Claude's `safe` mode preapproves specific common verification commands, including `git status`, `pytest -q`, `python3 -m unittest discover -s tests` and `npm test`. Running tests executes the workspace's code. Read-only seats keep Bash disabled.
 

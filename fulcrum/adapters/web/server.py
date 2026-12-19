@@ -385,9 +385,12 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "audit": entry.to_dict()}, HTTPStatus.CREATED)
                 return
 
+            if path in ("/api/setup", "/api/gateways") and "protocols" in body and body["protocols"] is None:
+                raise ValueError("请选择网关支持的协议。")
+
             if path == "/api/setup":
                 pf = k.quick_setup(str(body.get("base_url") or ""), str(body.get("api_key") or ""),
-                                   str(body.get("model") or ""))
+                                   str(body.get("model") or ""), body.get("protocols"))
                 self._send_json({"preflight": pf, "fleet": k.fleet_snapshot()})
                 return
 
@@ -411,7 +414,8 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/gateways":
-                prof = k.gateway.upsert_gateway(
+                prof = k.save_gateway(
+                    protocols=body.get("protocols"),
                     gateway_id=str(body.get("id") or ""),
                     provider=str(body.get("provider") or ""),
                     label=str(body.get("label") or ""),

@@ -11,6 +11,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from dataclasses import replace
 from typing import Any, Dict, List, Optional, Tuple
 
 from fulcrum.config import (
@@ -18,6 +19,7 @@ from fulcrum.config import (
     GatewayProfile,
     mask_secret,
     persist_config,
+    provider_for_protocols,
     write_json_secure,
 )
 from fulcrum.core.event_bus import EventBus
@@ -432,9 +434,14 @@ class GatewayManager:
         model: str = "claude-sonnet-4-5",
         proxy: str = "",
         provider: str = "",
+        protocols: Optional[List[str]] = None,
         enabled: bool = True,
         extra_env: Optional[Dict[str, str]] = None,
+        runtime_paths: Optional[Dict[str, str]] = None,
+        default_engine: str = "",
     ) -> GatewayProfile:
+        if protocols is not None:
+            provider = provider_for_protocols(protocols)
         if provider and provider not in ("claude-code", "codex", "both"):
             raise ValueError(f"Unknown gateway provider: {provider}")
         clean_url = (base_url or "").strip().rstrip("/")
@@ -443,51 +450,54 @@ class GatewayManager:
 
         with self._lock:
             existing = self.config.gateways.get(gateway_id.strip().lower()) if gateway_id else None
+            if not api_key.strip() and not (existing and existing.api_key):
+                raise ValueError("api_key is required")
             if existing:
-                if api_key.strip():
-                    existing.api_key = api_key.strip()
-                    existing.raw_api_key = api_key.strip()
-                if not existing.api_key:
-                    raise ValueError("api_key is required")
-                existing.label = (label or existing.label).strip()
-                existing.base_url = clean_url
-                existing.model = (model or existing.model).strip()
-                existing.proxy = (proxy or "").strip()
-                existing.enabled = bool(enabled)
-                existing.provider = provider or existing.provider
-                if extra_env is not None:
-                    existing.extra_env = {str(k): str(v) for k, v in extra_env.items()}
-                target = existing
+                target = replace(existing)
             else:
-                if not api_key.strip():
-                    raise ValueError("api_key is required when creating a new gateway")
-                raw_slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", (gateway_id or label or "gw")).strip("-").lower()[:28]
-                gid = raw_slug or f"gw-{len(self.config.gateway_pool) + 1}"
-                base_gid = gid
+                slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", gateway_id or label or "gw").strip("-").lower()[:28]
+                slug = slug or f"gw-{len(self.config.gateway_pool) + 1}"
+                gid = slug
                 idx = 2
                 while gid in self.config.gateways:
-                    gid = f"{base_gid}-{idx}"
+                    gid = f"{slug}-{idx}"
                     idx += 1
-                target = GatewayProfile(
-                    id=gid,
-                    label=(label or gid).strip(),
-                    model=(model or "claude-sonnet-4-5").strip(),
-                    base_url=clean_url,
-                    api_key=api_key.strip(),
-                    proxy=(proxy or "").strip(),
-                    enabled=bool(enabled),
-                    extra_env={str(k): str(v) for k, v in (extra_env or {}).items()},
-                    raw_api_key=api_key.strip(),
-                    provider=provider or self.config.runtime.get("provider", "claude-code"),
-                )
-                self.config.gateway_pool.append(target)
+                target = GatewayProfile(gid, gid, "", "", "", provider=self.config.runtime["provider"])
+            if api_key.strip():
+                target.api_key = target.raw_api_key = api_key.strip()
+            target.label = (label or target.label).strip()
+            target.base_url = clean_url
+            target.model = (model or target.model or "claude-sonnet-4-5").strip()
+            target.proxy = (proxy or "").strip()
+            target.enabled = bool(enabled)
+            target.provider = provider or target.provider
+            if extra_env is not None:
+                target.extra_env = {str(k): str(v) for k, v in extra_env.items()}
+
+            pool = [target if g.id == target.id else g for g in self.config.gateway_pool]
+            if not existing:
+                pool.append(target)
+            cfg = replace(self.config, gateway_pool=pool, runtime={**self.config.runtime, **(runtime_paths or {})})
+            if default_engine:
+                cfg.runtime["provider"] = default_engine
+                # Quick setup may switch the only gateway to a different native protocol.
+                def compatible_seat(seat):
+                    pinned = cfg.gateways.get(seat.gateway_id)
+                    gateways = [pinned] if pinned and pinned.configured else [g for g in pool if g.configured]
+                    if any(g.supports(seat.runtime_provider or default_engine) for g in gateways):
+                        return seat
+                    engine = next(e for e in ("claude-code", "codex") if any(g.supports(e) for g in gateways))
+                    return replace(seat, runtime_provider="" if engine == default_engine else engine)
+                cfg.chief = compatible_seat(cfg.chief)
+                cfg.workers = [compatible_seat(s) for s in cfg.workers]
+            persist_config(cfg)
+            self.config.__dict__.update(cfg.__dict__)
 
             # Reset cooldown on updated gateway & switch active slot if it's the first ready one
             self._state.setdefault("cooldowns", {})[target.id] = 0.0
             ready = self.configured_pool()
             if ready and self._state.get("active_slot") not in {g.id for g in ready}:
                 self._state["active_slot"] = ready[0].id
-            persist_config(self.config)
             self._save_state_locked()
             self._emit_status()
             return target
@@ -561,12 +571,12 @@ class GatewayManager:
 
         settings_path = ""
         if provider == "codex":
-            env_payload = {"OPENAI_BASE_URL": prof.base_url, "OPENAI_API_KEY": prof.api_key, **prof.extra_env}
+            env_payload = {"OPENAI_BASE_URL": prof.api_base_for(provider), "OPENAI_API_KEY": prof.api_key, **prof.extra_env}
             env_payload.setdefault("CODEX_API_KEY", env_payload["OPENAI_API_KEY"])
             excluded = ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_CUSTOM_HEADERS")
         else:
             env_payload = {
-                "ANTHROPIC_BASE_URL": prof.base_url, "ANTHROPIC_MODEL": prof.model,
+                "ANTHROPIC_BASE_URL": prof.api_base_for(provider), "ANTHROPIC_MODEL": prof.model,
                 "ANTHROPIC_AUTH_TOKEN": prof.api_key, "ANTHROPIC_API_KEY": prof.api_key,
                 **prof.extra_env,
             }
@@ -625,6 +635,7 @@ class GatewayManager:
                 "id": prof.id,
                 "slot": prof.id,
                 "provider": prof.provider,
+                "protocols": prof.protocols,
                 "priority": idx + 1,
                 "label": prof.label,
                 "model": prof.model,

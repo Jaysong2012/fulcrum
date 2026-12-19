@@ -8,7 +8,7 @@ import re
 from urllib.parse import urlsplit
 
 from fulcrum.config import (AgentSeatConfig, GatewayProfile, build_workers_by_count, config_from_dict,
-                            default_config_dict, run_preflight_checks)
+                            default_config_dict, provider_for_protocols, run_preflight_checks)
 from fulcrum.core.guardrails import check_protected_file_path, collect_protected_paths
 
 COLLECTIONS = {"fleet.workers": "id", "gateways.pool": "id", "adapters.plugins": "name"}
@@ -18,7 +18,8 @@ PROTOCOL = (
     '{"action":"update_settings","changes":{"fleet.workers.A.role":"Test engineer","runtime.max_planning_turns":20}}. '
     'Use any fields of the current configuration. Provide only the requested changes, keyed by dotted path. '
     'worker_count resizes the fleet (0..8). gateway_mode selects auto or a configured gateway ID. '
-    'Address workers, gateways and plugins by ID/name. '
+    'Address workers, gateways and plugins by ID/name. Set gateways.pool.<id>.protocols to an array of '
+    '"messages" (Claude Code), "responses" (Codex), or both. '
     'Add entries by setting their individual fields, delete an entry with null, reorder a collection with an array of IDs. '
     'For secrets use "<private-input>" so the kernel asks the owner privately, or use an explicitly requested '
     '${ENV_VAR} reference. Never request a secret in chat. The kernel obtains authorization for sensitive settings. '
@@ -36,7 +37,11 @@ def config_document(cfg):
     entries = {g["id"]: g for g in raw_pool if g.get("id")}
     gateways.pop("primary", None)
     gateways.pop("backup", None)
-    gateways["pool"] = [{**g.to_raw_dict(), **entries.get(g.id, {}), "id": g.id} for g in cfg.gateway_pool]
+    gateways["pool"] = []
+    for g in cfg.gateway_pool:
+        entry = {**g.to_raw_dict(), **entries.get(g.id, {}), "id": g.id, "protocols": g.protocols}
+        entry.pop("provider", None)
+        gateways["pool"].append(entry)
     return doc
 
 
@@ -100,6 +105,8 @@ def prepare_changes(cfg, changes, private=None):
             plugin_setting = parts[:2] == ["adapters", "plugins"] and i >= 4 and parts[3] == "settings"
             dynamic = plugin_setting or prefix.endswith(".extra_env")
             if isinstance(shape, list):
+                if prefix not in COLLECTIONS:
+                    raise ValueError(f"配置项没有子字段：{prefix}")
                 key = COLLECTIONS[prefix]
                 old = next((x for x in current if x.get(key) == name), None)
                 if last:
@@ -123,6 +130,10 @@ def prepare_changes(cfg, changes, private=None):
                 current = current.setdefault(name, [] if isinstance(expected, list) else {})
                 shape = expected if isinstance(expected, (dict, list)) else {}
                 continue
+            if parts[:2] == ["gateways", "pool"] and len(parts) == 4 and name == "protocols":
+                provider_for_protocols(value)
+                current[name] = list(dict.fromkeys(value))
+                break
             if path in COLLECTIONS:
                 entries = current[name]
                 by_id = {x[COLLECTIONS[path]]: x for x in entries}

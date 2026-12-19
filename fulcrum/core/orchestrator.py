@@ -41,7 +41,7 @@ from fulcrum.core.runtime import (
     effective_runtime_provider,
 )
 from fulcrum.core.store import StateStore
-from fulcrum.core.setup import configure_quick_start, quick_gateway
+from fulcrum.core.setup import configure_quick_start, prepare_gateway_runtimes, quick_gateway
 from fulcrum.core.types import (
     InboundMessage,
     OutboundMessage,
@@ -1133,14 +1133,41 @@ class FulcrumKernel:
             "base_url": gateway.base_url if gateway else "",
             "configured": bool(gateway and gateway.configured),
             "model": gateway.model if gateway else "",
+            "protocols": gateway.protocols if gateway else [],
         }
         return result
 
-    def quick_setup(self, base_url: str, api_key: str, model: str):
-        with self._setup_lock:
-            return configure_quick_start(self, base_url, api_key, model)
+    def quick_setup(self, base_url: str, api_key: str, model: str, protocols=None):
+        return configure_quick_start(self, base_url, api_key, model, protocols)
 
-    def apply_config_changes(self, changes, *, source_task_id="", goal=None, approval=None, private=None):
+    def save_gateway(self, *, protocols=None, expected=None, **fields):
+        with self._setup_lock:
+            with self._dispatch_lock, self.gateway._lock:
+                before = revision(config_document(self.config))
+                if expected is not None and before != expected:
+                    raise ValueError("配置已变化，请刷新后重试。")
+            paths = prepare_gateway_runtimes(self.config, protocols) if protocols is not None else {}
+            with self._dispatch_lock, self.gateway._lock:
+                if revision(config_document(self.config)) != before:
+                    raise ValueError("准备 CLI 期间配置已变化，请刷新后重试。")
+                previous = self.config.gateways.get(fields.get("gateway_id", "").lower())
+                engines = {s.id: effective_runtime_provider(self.config, s) for s in self.config.all_seats()}
+                profile = self.gateway.upsert_gateway(protocols=protocols, runtime_paths=paths, **fields)
+                for seat in self.config.all_seats():
+                    engine = effective_runtime_provider(self.config, seat)
+                    changed_gateway = (previous and previous != profile and previous.supports(engine)
+                                       and seat.gateway_id in ("", profile.id))
+                    if engine == engines[seat.id] and not changed_gateway:
+                        continue
+                    active = self._active_session_by_seat.get(seat.id)
+                    if active:
+                        active.sticky_closed = True
+                    self.store.mark_seat_sessions_closed(seat.id)
+                self.event_bus.publish("preflight.updated", self.preflight())
+                self.event_bus.publish("fleet.updated", self.fleet_snapshot())
+                return profile
+
+    def apply_config_changes(self, changes, *, source_task_id="", goal=None, approval=None, private=None, runtime_paths=None):
         # Serialize against both the Web settings form and the gateway pool editor.
         with self._dispatch_lock, self.gateway._lock:
             if self.reload_requested.is_set():
@@ -1174,6 +1201,10 @@ class FulcrumKernel:
             if restart and (self._active_session_by_seat or any(self._pending_by_seat.values())
                             or self.store.list_goals(("queued", "working", "running"))):
                 raise ValueError("配置需要重启服务，请在活动任务结束后签批。")
+            if runtime_paths:
+                doc["runtime"].update(runtime_paths)
+                cfg.runtime.update(runtime_paths)
+                cfg.stored_raw["runtime"].update(runtime_paths)
             validate_ready(self.config, cfg)
             write_json_secure(cfg.config_path, doc)
             if restart:
@@ -1204,23 +1235,41 @@ class FulcrumKernel:
             return ("配置已保存，正在重新加载服务：" if restart else "配置已保存，新任务将使用以下设置：") + "\n" + summary
 
     def resolve_decision(self, decision_id, *, private=None, **answer):
+        paths = {}
+        item = self.store.get_decision(decision_id)
+        change = next((v for v in item.links if v.get("kind") == "config_change"), None) if item else None
+        if change and item.status == "pending" and answer.get("status", "resolved") == "resolved":
+            selected = [p for k, values in change["changes"].items() if re.fullmatch(r"gateways\.pool\.[^.]+\.protocols", k)
+                        for p in values]
+            if selected:
+                with self._setup_lock:
+                    with self._dispatch_lock, self.gateway._lock:
+                        if revision(config_document(self.config)) != change["revision"]:
+                            raise ValueError("配置自提案后已变化，请让助理根据当前设置重新提出修改。")
+                        _, candidate, _, inputs, _ = prepare_changes(self.config, change["changes"], private)
+                        if inputs and private is None:
+                            raise ValueError("请在 Web 授权卡中填写私密值。")
+                    paths = prepare_gateway_runtimes(candidate, selected)
         with self._dispatch_lock:
             item = self.store.get_decision(decision_id)
             change = next((v for v in item.links if v.get("kind") == "config_change"), None) if item else None
-            if change and item.status == "pending":
+            if change and item.status != "pending":
+                raise ValueError("此配置变更已经签批。")
+            origin = None
+            if change:
                 origin_id = next((v["source_task_id"] for v in item.links if v.get("source_task_id")), "")
                 origin = self.store.get_session(origin_id) if origin_id else None
                 if answer.get("status", "resolved") == "resolved":
-                    answer["resolution"] = self.apply_config_changes(change["changes"], approval=change["revision"], private=private)
+                    answer["resolution"] = self.apply_config_changes(change["changes"], approval=change["revision"],
+                                                                     private=private, runtime_paths=paths)
                     if self.reload_requested.is_set():
                         self.reload_origin = origin
                 answer["notify_chief"] = False
             result = self.decisions.resolve_l2(decision_id, config_handled=bool(change), **answer)
-            if change:
-                if origin:
-                    self._emit_outbound(OutboundMessage(target_adapter=origin.source_adapter, channel_id=origin.channel_id,
-                        seat_id=origin.seat_id, seat_name=origin.seat_name, task_id=origin.task_id,
-                        text=result.resolution if result.status == "resolved" else "已放弃本次配置变更。"))
+            if change and origin:
+                self._emit_outbound(OutboundMessage(target_adapter=origin.source_adapter, channel_id=origin.channel_id,
+                    seat_id=origin.seat_id, seat_name=origin.seat_name, task_id=origin.task_id,
+                    text=result.resolution if result.status == "resolved" else "已放弃本次配置变更。"))
             return result
 
     def update_settings(

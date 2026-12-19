@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
+import urllib.error
 import urllib.request
 from unittest.mock import patch
 
@@ -76,6 +77,73 @@ class QuickSetupTests(unittest.TestCase):
         self.assertEqual(saved.gateway_pool[0].api_key, 'fixture-secret-setup')
         with self.assertRaisesRegex(ValueError, 'API Key'):
             self.kernel.quick_setup(url + '/other', '', 'another-model')
+
+    def test_explicit_protocols_select_native_clients_and_round_trip(self):
+        url = "http://127.0.0.1:1/v1"
+        for protocols, model, expected in [
+            (["messages", "responses"], "first-setup", "claude-code"),
+            (["responses"], "custom-model", "codex"),
+            (["messages", "responses"], "custom-model", "codex"),
+            (["messages"], "gpt-custom", "claude-code"),
+            (["messages", "responses"], "custom-model", "claude-code"),
+        ]:
+            with self.subTest(protocols=protocols), patch("fulcrum.core.setup._ensure_cli", return_value=sys.executable) as ensure:
+                out = self.api("/api/setup", dict(base_url=url, api_key="fixture", model=model, protocols=protocols))
+                engines = ["claude-code" if p == "messages" else "codex" for p in protocols]
+                self.assertEqual([c.args[1] for c in ensure.call_args_list], engines)
+                self.assertTrue(out["preflight"]["ready"])
+                self.assertEqual({s["runtime_provider"] for s in out["fleet"]["seats"]}, {expected})
+                self.assertEqual(self.api("/api/preflight")["settings"]["quick_gateway"]["protocols"], protocols)
+                saved = load_config(str(self.file))
+                self.assertEqual(saved.gateway_pool[0].protocols, protocols)
+                self.assertNotIn("provider", json.loads(self.file.read_text())["gateways"]["pool"][0])
+                for engine in engines:
+                    field = "claude_bin" if engine == "claude-code" else "codex_bin"
+                    self.assertEqual(saved.runtime[field], sys.executable)
+        self.ask("把 B 切到 Codex", {"fleet.workers.B.runtime_provider": "codex"})
+        with patch("fulcrum.core.setup._ensure_cli", return_value=sys.executable):
+            self.kernel.quick_setup(url, "", model, ["responses", "messages"])
+        saved = load_config(str(self.file))
+        self.assertEqual(saved.runtime["provider"], "claude-code")
+        self.assertEqual(saved.get_seat("B").runtime_provider, "codex")
+        self.assertEqual(saved.gateway_pool[0].api_key, "fixture")
+
+    def test_invalid_protocols_and_failed_second_install_leave_configuration_intact(self):
+        original = self.file.read_bytes()
+        request = dict(id="primary", base_url="https://gateway.example/v1", api_key="fixture", model="custom-model")
+        for endpoint in ("/api/setup", "/api/gateways"):
+            with patch("fulcrum.core.setup._ensure_cli") as ensure:
+                for invalid in ([], None, ["chat"], ["messages", "unknown"], "responses", {}):
+                    with self.subTest(endpoint=endpoint, protocols=invalid), self.assertRaises(urllib.error.HTTPError) as err:
+                        self.api(endpoint, dict(request, protocols=invalid))
+                    self.assertEqual(err.exception.code, 400)
+                ensure.assert_not_called()
+            with patch("fulcrum.core.setup._ensure_cli", side_effect=[sys.executable, ValueError("安装失败")]):
+                with self.assertRaises(urllib.error.HTTPError) as err:
+                    self.api(endpoint, dict(request, protocols=["messages", "responses"]))
+                self.assertEqual(err.exception.code, 400)
+            self.assertEqual(original, self.file.read_bytes())
+            self.assertEqual(self.kernel.config.gateway_pool[0].protocols, ["messages"])
+
+    def test_protocol_edits_from_gateway_form_and_approved_chat(self):
+        (self.root / "workspace").mkdir()
+        protocols = ["messages", "responses"]
+        with patch("fulcrum.core.setup._ensure_cli", return_value=sys.executable) as ensure:
+            form = self.api("/api/gateways", dict(id="primary", base_url="https://gateway.example/v1",
+                            api_key="fixture", model="custom", protocols=["messages"]))
+            self.assertEqual(form["gateway"]["pool"][0]["protocols"], ["messages"])
+            ensure.reset_mock()
+            self.ask("主网关也支持 Responses", {"gateways.pool.primary.protocols": protocols})
+            item, = self.kernel.store.list_decisions("pending")
+            ensure.assert_not_called()
+            self.api(f"/api/decisions/{item.decision_id}/resolve", {"resolution": "确认"})
+            self.assertEqual([c.args[1] for c in ensure.call_args_list], ["claude-code", "codex"])
+        self.assertEqual(self.api("/api/preflight")["settings"]["quick_gateway"]["protocols"], protocols)
+        self.ask("用 B 测试 Codex", {"fleet.workers.B.runtime_provider": "codex"})
+        saved = load_config(str(self.file))
+        self.assertEqual(saved.runtime["codex_bin"], sys.executable)
+        self.assertEqual(saved.get_seat("B").runtime_provider, "codex")
+        self.assertEqual(saved.gateway_pool[0].protocols, protocols)
 
     def test_missing_cli_installs_in_private_prefix_and_reuses_binary(self):
         cfg = self.kernel.config

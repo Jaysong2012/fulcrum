@@ -5,7 +5,8 @@ import shutil
 import subprocess
 import urllib.parse
 
-from fulcrum.config import detect_cli_binary
+from fulcrum.config import PROTOCOL_RUNTIMES, detect_cli_binary, provider_for_protocols
+from fulcrum.core.config_changes import config_document, revision
 
 
 def _ensure_cli(config, engine):
@@ -29,44 +30,59 @@ def _ensure_cli(config, engine):
     return managed
 
 
+def prepare_gateway_runtimes(config, protocols):
+    provider_for_protocols(protocols)
+    paths = {}
+    for protocol, engine in PROTOCOL_RUNTIMES.items():
+        if protocol in protocols:
+            field = "claude_bin" if engine == "claude-code" else "codex_bin"
+            paths[field] = _ensure_cli(config, engine)
+    return paths
+
+
 def quick_gateway(config):
     engine = config.chief.runtime_provider or config.runtime.get("provider", "claude-code")
     compatible = [g for g in config.gateway_pool if g.enabled and g.supports(engine)]
     return (next((g for g in compatible if g.id == config.chief.gateway_id), None)
             or next((g for g in compatible if g.configured), None)
-            or next(iter(compatible), None))
+            or next(iter(compatible), None)
+            or next((g for g in config.gateway_pool if g.configured), None))
 
 
-def configure_quick_start(kernel, base_url, api_key, model):
+def configure_quick_start(kernel, base_url, api_key, model, protocols=None):
     base = base_url.strip().rstrip("/")
     url = urllib.parse.urlsplit(base)
     if url.scheme not in ("http", "https") or not url.hostname or url.username is not None or url.query or url.fragment:
         raise ValueError("请输入完整的 HTTP(S) Base URL，密钥请填在 API Key 栏。")
     key = api_key.strip()
     cfg = kernel.config
-    target = quick_gateway(cfg)
+    with kernel._dispatch_lock, kernel.gateway._lock:
+        expected = revision(config_document(cfg))
+        target = quick_gateway(cfg)
     same_url = bool(target and target.base_url.rstrip("/") == base)
     if not key and not (same_url and target.configured):
         raise ValueError("首次连接或更换 Base URL 时需要填写 API Key。")
-    engine = cfg.chief.runtime_provider or cfg.runtime.get("provider", "claude-code")
-    protocol = target.provider if target else engine
     model = model.strip()
     if not model or len(model) > 200 or any(c.isspace() for c in model):
         raise ValueError("请填写网关提供的模型 ID。")
-    if not cfg.chief.runtime_provider and (url.hostname == "api.openai.com" or
-            (url.path.rstrip("/").endswith("/v1") and model.lower().startswith(("gpt-", "codex-", "o1", "o3", "o4")))):
-        engine = protocol = "codex"
-        if not url.path.strip("/"):
-            base += "/v1"
-
-    # Finish slow prerequisites before persisting anything. Failed setup can be retried with the same form.
-    binary = _ensure_cli(cfg, engine)
+    if protocols is None:
+        # Older Web/CLI clients did not send a selection. Keep an existing gateway's capabilities.
+        if target and target.configured and same_url:
+            protocols = target.protocols
+        elif not cfg.chief.runtime_provider and (url.hostname == "api.openai.com" or (
+                url.path.rstrip("/").endswith("/v1") and model.lower().startswith(("gpt-", "codex-", "o1", "o3", "o4")))):
+            protocols = ["responses"]
+        else:
+            engine = cfg.chief.runtime_provider or cfg.runtime["provider"]
+            protocols = [p for p, runtime in PROTOCOL_RUNTIMES.items() if runtime == engine]
+    provider = provider_for_protocols(protocols)
+    if provider == "codex" and url.hostname == "api.openai.com" and not url.path.strip("/"):
+        base += "/v1"
     os.makedirs(cfg.workspace_root, mode=0o700, exist_ok=True)
-    with kernel._dispatch_lock:
-        if not (same_url and target.configured and not key and target.model == model and target.provider == protocol):
-            kernel.gateway.upsert_gateway(gateway_id=target.id if target else "", label=target.label if target else "Primary",
-                base_url=base, api_key=key, model=model, provider=protocol, proxy=target.proxy if target else "")
-        runtime = {"claude_bin" if engine == "claude-code" else "codex_bin": binary}
-        if not cfg.chief.runtime_provider:
-            runtime["runtime_provider"] = engine
-        return kernel.update_settings(**runtime)
+    default_engine = cfg.runtime["provider"] if provider == "both" else provider
+    kernel.save_gateway(
+        gateway_id=target.id if target else "", label=target.label if target else "Primary",
+        base_url=base, api_key=key, model=model, protocols=protocols, proxy=target.proxy if target else "",
+        default_engine=default_engine, expected=expected,
+    )
+    return kernel.preflight()

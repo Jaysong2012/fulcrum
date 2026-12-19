@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from fulcrum.config import load_config, write_json_secure
+from fulcrum.config import load_config, persist_config, write_json_secure
 from fulcrum.core.gateway import (
     GatewayManager,
     compute_smart_cooldown_until,
@@ -46,9 +46,18 @@ class TestGatewayFailover(unittest.TestCase):
                 with open(settings, encoding="utf-8") as fh:
                     configured = json.load(fh)["env"]
                 for payload in (env, configured):
+                    self.assertEqual(payload["ANTHROPIC_BASE_URL"], "https://two.example")
                     self.assertEqual(payload["ANTHROPIC_API_KEY"], "second-fixture-key")
                     self.assertNotIn("CODEX_API_KEY", payload)
                     self.assertNotIn("OPENAI_API_KEY", payload)
+
+            persist_config(manager.config)
+            reloaded = load_config(path)
+            self.assertEqual(reloaded.gateways["two"].protocols, ["messages", "responses"])
+            with open(path, encoding="utf-8") as fh:
+                stored = json.load(fh)["gateways"]["pool"][1]
+            self.assertNotIn("provider", stored)
+            self.assertEqual(stored["protocols"], ["messages", "responses"])
 
     def test_failover_filters_protocol_and_recovers_without_a_model_listing(self):
         class Proxy(BaseHTTPRequestHandler):
