@@ -1,0 +1,364 @@
+"""Zero-dependency HTTP + SSE Web Cockpit ChannelAdapter for Fulcrum."""
+
+from __future__ import annotations
+
+import hmac
+import json
+import mimetypes
+import os
+import queue
+import threading
+import urllib.parse
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Callable, Dict, Optional
+
+from fulcrum.adapters.base import ChannelAdapter
+from fulcrum.core.types import AuditLogEntry, DecisionItem, InboundMessage, OutboundMessage, StreamEvent
+
+STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+
+
+class _FulcrumHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(self, server_address, handler_cls, adapter: "WebCockpitAdapter") -> None:
+        self.adapter = adapter
+        super().__init__(server_address, handler_cls)
+
+
+class _WebRequestHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        return
+
+    @property
+    def adapter(self) -> "WebCockpitAdapter":
+        return self.server.adapter  # type: ignore[attr-defined]
+
+    def _check_auth(self, parsed: urllib.parse.ParseResult) -> bool:
+        expected = self.adapter.auth_token
+        if not expected:
+            return True
+        auth_hdr = self.headers.get("Authorization", "")
+        if auth_hdr.startswith("Bearer "):
+            candidate = auth_hdr[7:].strip()
+            if hmac.compare_digest(candidate, expected):
+                return True
+        qs = urllib.parse.parse_qs(parsed.query)
+        qtok = (qs.get("token") or [""])[0]
+        if qtok and hmac.compare_digest(qtok, expected):
+            return True
+        return False
+
+    def _send_json(self, obj: Any, status: int = HTTPStatus.OK) -> None:
+        raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _read_json_body(self) -> Dict[str, Any]:
+        length = int(self.headers.get("Content-Length") or "0")
+        if length <= 0:
+            return {}
+        if length > 2 * 1024 * 1024:
+            raise ValueError("Request body exceeds 2 MiB limit")
+        raw = self.rfile.read(length)
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("JSON body must be an object")
+        return data
+
+    def _serve_static(self, rel_path: str) -> None:
+        clean = rel_path.lstrip("/") or "index.html"
+        if ".." in clean or clean.startswith("/"):
+            self._send_json({"error": "invalid_path"}, HTTPStatus.BAD_REQUEST)
+            return
+        full = os.path.abspath(os.path.join(STATIC_DIR, clean))
+        if not full.startswith(STATIC_DIR) or not os.path.isfile(full):
+            self._send_json({"error": "not_found"}, HTTPStatus.NOT_FOUND)
+            return
+        mime, _ = mimetypes.guess_type(full)
+        with open(full, "rb") as fh:
+            content = fh.read()
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", f"{mime or 'application/octet-stream'}; charset=utf-8")
+        self.send_header("Content-Length", str(len(content)))
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        self.wfile.write(content)
+
+    def _handle_sse(self) -> None:
+        q, unsub = self.adapter.kernel.event_bus.subscribe_queue("*")
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "keep-alive")
+        self.end_headers()
+        try:
+            hello = json.dumps({"topic": "connected", "data": self.adapter.kernel.fleet_snapshot()}, ensure_ascii=False)
+            self.wfile.write(f"data: {hello}\n\n".encode("utf-8"))
+            self.wfile.flush()
+            while not self.adapter.stop_event.is_set():
+                try:
+                    item = q.get(timeout=15.0)
+                    payload = json.dumps(item, ensure_ascii=False)
+                    self.wfile.write(f"data: {payload}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                except queue.Empty:
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            unsub()
+
+    def do_GET(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+
+        if path == "/api/health":
+            self._send_json({"ok": True, "node": self.adapter.kernel.config.node_name, "auth_required": bool(self.adapter.auth_token)})
+            return
+
+        if not path.startswith("/api/"):
+            self._serve_static("index.html" if path in ("", "/") else path)
+            return
+
+        if not self._check_auth(parsed):
+            self._send_json({"error": "unauthorized"}, HTTPStatus.UNAUTHORIZED)
+            return
+
+        k = self.adapter.kernel
+        if path == "/api/events":
+            self._handle_sse()
+            return
+        if path == "/api/overview":
+            self._send_json(
+                {
+                    "fleet": k.fleet_snapshot(),
+                    "decisions": [d.to_dict() for d in k.decisions.list_decisions()],
+                    "audits": [a.to_dict() for a in k.decisions.list_audits(limit=60)],
+                    "stream": k.store.list_stream_events(limit=80),
+                }
+            )
+            return
+        if path == "/api/messages":
+            seat_id = (qs.get("seat_id") or [""])[0] or None
+            limit = min(200, max(1, int((qs.get("limit") or ["80"])[0])))
+            self._send_json({"messages": k.store.list_messages(seat_id=seat_id, limit=limit)})
+            return
+        if path == "/api/decisions":
+            st = (qs.get("status") or [""])[0] or None
+            self._send_json({"decisions": [d.to_dict() for d in k.decisions.list_decisions(status=st)]})
+            return
+        if path == "/api/audits":
+            limit = min(200, max(1, int((qs.get("limit") or ["80"])[0])))
+            self._send_json({"audits": [a.to_dict() for a in k.decisions.list_audits(limit=limit)]})
+            return
+        if path == "/api/stream":
+            seat_id = (qs.get("seat_id") or [""])[0] or None
+            limit = min(200, max(1, int((qs.get("limit") or ["80"])[0])))
+            self._send_json({"events": k.store.list_stream_events(seat_id=seat_id, limit=limit)})
+            return
+        if path == "/api/gateway":
+            probe = (qs.get("probe") or ["0"])[0] in ("1", "true", "yes")
+            self._send_json(k.gateway.status_dict(do_live_probe=probe))
+            return
+
+        self._send_json({"error": "not_found"}, HTTPStatus.NOT_FOUND)
+
+    def do_POST(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        if not self._check_auth(parsed):
+            self._send_json({"error": "unauthorized"}, HTTPStatus.UNAUTHORIZED)
+            return
+
+        try:
+            body = self._read_json_body()
+        except Exception as exc:
+            self._send_json({"error": f"bad_request: {exc}"}, HTTPStatus.BAD_REQUEST)
+            return
+
+        k = self.adapter.kernel
+        try:
+            if path == "/api/chat":
+                seat_id = str(body.get("seat_id") or k.config.chief.id)
+                text = str(body.get("text") or "").strip()
+                if not text:
+                    self._send_json({"error": "text is required"}, HTTPStatus.BAD_REQUEST)
+                    return
+                msg = InboundMessage(
+                    source=self.adapter.name,
+                    channel_id=str(body.get("channel_id") or f"web:{seat_id}"),
+                    target_seat=seat_id,
+                    text=text,
+                    sender_id="owner",
+                    sender_name=str(body.get("sender_name") or "Owner"),
+                    is_owner=True,
+                )
+                res = self.adapter.emit_inbound(msg)
+                self._send_json(res)
+                return
+
+            if path == "/api/dispatch":
+                title = str(body.get("title") or "").strip()
+                prompt = str(body.get("prompt") or "").strip()
+                if not title or not prompt:
+                    self._send_json({"error": "title and prompt are required"}, HTTPStatus.BAD_REQUEST)
+                    return
+                res = k.dispatch_worker_task(
+                    worker=str(body.get("worker") or "auto"),
+                    title=title,
+                    prompt=prompt,
+                    task_id=str(body.get("task_id") or ""),
+                    repo=str(body.get("repo") or ""),
+                    branch=str(body.get("branch") or ""),
+                    source_adapter=self.adapter.name,
+                    channel_id=str(body.get("channel_id") or f"web:{k.config.chief.id}"),
+                    callback_chief=bool(body.get("callback_chief", True)),
+                )
+                self._send_json(res)
+                return
+
+            if path.startswith("/api/seats/") and path.endswith("/stop"):
+                seat_id = path.split("/")[3]
+                stopped = k.stop_seat(seat_id)
+                self._send_json({"ok": True, "seat_id": seat_id, "stopped": stopped})
+                return
+
+            if path.startswith("/api/seats/") and path.endswith("/reset"):
+                seat_id = path.split("/")[3]
+                k.reset_seat_session(seat_id)
+                self._send_json({"ok": True, "seat_id": seat_id})
+                return
+
+            if path == "/api/decisions":
+                item = k.decisions.ask_l2(
+                    decision_id=str(body.get("decision_id") or ""),
+                    title=str(body.get("title") or "Untitled Decision"),
+                    question=str(body.get("question") or ""),
+                    recommend=str(body.get("recommend") or ""),
+                    alternatives=str(body.get("alternatives") or ""),
+                    context=str(body.get("context") or ""),
+                    source_seat=str(body.get("source_seat") or k.config.chief.id),
+                    links=body.get("links") or [],
+                )
+                self._send_json({"ok": True, "decision": item.to_dict()}, HTTPStatus.CREATED)
+                return
+
+            if path.startswith("/api/decisions/") and path.endswith("/resolve"):
+                did = path.split("/")[3]
+                resolution = str(body.get("resolution") or "").strip()
+                if not resolution:
+                    self._send_json({"error": "resolution is required"}, HTTPStatus.BAD_REQUEST)
+                    return
+                item = k.decisions.resolve_l2(
+                    did,
+                    resolution=resolution,
+                    status=str(body.get("status") or "resolved"),
+                    actor="owner@web",
+                )
+                if body.get("notify_chief", True):
+                    k.handle_inbound(
+                        InboundMessage(
+                            source=self.adapter.name,
+                            channel_id=f"web:{k.config.chief.id}",
+                            target_seat=k.config.chief.id,
+                            text=(
+                                f"[Decision Signed Off: {item.decision_id} — {item.title}]\n"
+                                f"Owner Decision: {item.resolution}\n"
+                                "Proceed with execution immediately."
+                            ),
+                            sender_id="owner",
+                            sender_name="Owner",
+                            is_owner=True,
+                        )
+                    )
+                self._send_json({"ok": True, "decision": item.to_dict()})
+                return
+
+            if path == "/api/audits":
+                entry = k.decisions.log_l1(
+                    title=str(body.get("title") or ""),
+                    action=str(body.get("action") or ""),
+                    reason=str(body.get("reason") or ""),
+                    seat_id=str(body.get("seat_id") or k.config.chief.id),
+                    decision_id=str(body.get("decision_id") or ""),
+                    links=body.get("links") or [],
+                )
+                self._send_json({"ok": True, "audit": entry.to_dict()}, HTTPStatus.CREATED)
+                return
+
+            if path == "/api/gateway/mode":
+                mode = str(body.get("mode") or "auto")
+                st = k.gateway.set_mode(mode)
+                self._send_json({"ok": True, "gateway": st})
+                return
+
+            self._send_json({"error": "not_found"}, HTTPStatus.NOT_FOUND)
+        except KeyError as exc:
+            self._send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+        except ValueError as exc:
+            self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+        except Exception as exc:
+            self._send_json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+
+
+class WebCockpitAdapter(ChannelAdapter):
+    """Serves the open-source single-page Web Cockpit & REST/SSE control plane."""
+
+    name = "web"
+
+    def __init__(self, kernel: Any, settings: Dict[str, Any]) -> None:
+        super().__init__(kernel, settings)
+        self.host = str(self.settings.get("host") or "127.0.0.1")
+        self.port = int(self.settings.get("port") or 7788)
+        self.auth_token = str(self.settings.get("auth_token") or "").strip()
+        self.stop_event = threading.Event()
+        self._on_message: Optional[Callable[[InboundMessage], Dict[str, Any]]] = None
+        self._httpd: Optional[_FulcrumHTTPServer] = None
+        self._thread: Optional[threading.Thread] = None
+
+    @property
+    def bound_port(self) -> int:
+        return int(self._httpd.server_address[1]) if self._httpd else self.port
+
+    def emit_inbound(self, msg: InboundMessage) -> Dict[str, Any]:
+        if not self._on_message:
+            return {"ok": False, "error": "adapter_not_started"}
+        return self._on_message(msg)
+
+    def start(self, on_message: Callable[[InboundMessage], Dict[str, Any]]) -> None:
+        self._on_message = on_message
+        self.stop_event.clear()
+        self._httpd = _FulcrumHTTPServer((self.host, self.port), _WebRequestHandler, self)
+        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True, name="fulcrum-web")
+        self._thread.start()
+
+    def stop(self) -> None:
+        self.stop_event.set()
+        if self._httpd:
+            self._httpd.shutdown()
+            self._httpd.server_close()
+            self._httpd = None
+
+    def send_message(self, msg: OutboundMessage) -> None:
+        # Web UI receives outbound messages in real time via EventBus SSE (`message.outbound`).
+        return
+
+    def on_stream_event(self, event: StreamEvent) -> None:
+        return
+
+    def on_decision_event(self, kind: str, item: DecisionItem) -> None:
+        return
+
+    def on_audit_event(self, entry: AuditLogEntry) -> None:
+        return

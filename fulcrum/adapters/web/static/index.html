@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Fulcrum — Multi-Agent OS Cockpit</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="app" class="shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">⚡</div>
+        <div>
+          <div class="brand-name">Fulcrum</div>
+          <div class="brand-node" id="node-name">connecting...</div>
+        </div>
+        <span class="conn-dot" id="sse-dot" title="Realtime SSE status"></span>
+      </div>
+
+      <div class="nav-section">
+        <div class="nav-label">AGENT FLEET</div>
+        <div id="seat-list" class="nav-list"></div>
+      </div>
+
+      <div class="nav-section">
+        <div class="nav-label">GOVERNANCE</div>
+        <div class="nav-list">
+          <button class="nav-item" data-view="decisions" id="nav-decisions">
+            <span class="nav-icon">🟠</span>
+            <span class="nav-title">Pending Decisions</span>
+            <span class="badge badge-warn hidden" id="badge-decisions">0</span>
+          </button>
+          <button class="nav-item" data-view="audits" id="nav-audits">
+            <span class="nav-icon">🟢</span>
+            <span class="nav-title">L1 Autonomous Log</span>
+          </button>
+          <button class="nav-item" data-view="gateway" id="nav-gateway">
+            <span class="nav-icon">🌐</span>
+            <span class="nav-title">LLM Gateway HA</span>
+            <span class="pill" id="gw-pill">primary</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="sidebar-footer">
+        <button class="btn-ghost" id="btn-auth-token">🔑 Auth Token</button>
+        <button class="btn-ghost" id="btn-toggle-telemetry">📺 Stream</button>
+      </div>
+    </aside>
+
+    <main class="workspace">
+      <header class="topbar">
+        <div class="topbar-left">
+          <h1 id="view-title">Chief of Staff</h1>
+          <span id="view-subtitle" class="subtitle">Coordinator & exception-driven decision proxy</span>
+        </div>
+        <div class="topbar-actions" id="seat-actions">
+          <button class="btn-sm" id="btn-cmd-todo">/todo</button>
+          <button class="btn-sm" id="btn-cmd-status">/status</button>
+          <button class="btn-sm" id="btn-seat-reset">🧹 /new</button>
+          <button class="btn-sm btn-danger" id="btn-seat-stop">⏹ /stop</button>
+        </div>
+      </header>
+
+      <!-- Chat View -->
+      <section id="view-chat" class="view active">
+        <div id="chat-messages" class="chat-messages"></div>
+        <form id="chat-form" class="chat-composer">
+          <textarea
+            id="chat-input"
+            rows="2"
+            placeholder="Dispatch a task, ask a question, or type /todo /status /gateway ... (Cmd/Ctrl+Enter to send)"
+          ></textarea>
+          <button type="submit" class="btn-primary">Send</button>
+        </form>
+      </section>
+
+      <!-- Decisions View -->
+      <section id="view-decisions" class="view">
+        <div class="panel-pad">
+          <div class="panel-header">
+            <div>
+              <h2>Pending Decisions (Inbox Zero)</h2>
+              <p class="muted">Only high-risk or multi-option L2 escalations appear here. Approve with one click.</p>
+            </div>
+            <button class="btn-sm" id="btn-new-decision">+ New Decision</button>
+          </div>
+          <div id="decisions-list" class="card-stack"></div>
+        </div>
+      </section>
+
+      <!-- L1 Audit Log View -->
+      <section id="view-audits" class="view">
+        <div class="panel-pad">
+          <div class="panel-header">
+            <div>
+              <h2>L1 Autonomous Closure Timeline</h2>
+              <p class="muted">Low-risk actions completed quietly without interrupting your inbox. Click Correct to steer.</p>
+            </div>
+          </div>
+          <div id="audits-list" class="card-stack"></div>
+        </div>
+      </section>
+
+      <!-- Gateway HA View -->
+      <section id="view-gateway" class="view">
+        <div class="panel-pad">
+          <div class="panel-header">
+            <div>
+              <h2>LLM Gateway High Availability</h2>
+              <p class="muted">Automatic failover across primary & backup gateways, including synthetic HTTP 200 hourly quota detection.</p>
+            </div>
+            <div class="btn-row">
+              <button class="btn-sm" id="btn-gw-probe">🔍 Live Probe</button>
+              <button class="btn-sm" data-gw-mode="auto">Auto</button>
+              <button class="btn-sm" data-gw-mode="primary">Pin Primary</button>
+              <button class="btn-sm" data-gw-mode="backup">Pin Backup</button>
+            </div>
+          </div>
+          <div id="gateway-cards" class="card-stack"></div>
+        </div>
+      </section>
+    </main>
+
+    <aside class="telemetry" id="telemetry-pane">
+      <div class="telemetry-header">
+        <span>📺 Live Stream (xwatch)</span>
+        <select id="telemetry-filter">
+          <option value="">All Seats</option>
+        </select>
+      </div>
+      <div id="telemetry-feed" class="telemetry-feed"></div>
+    </aside>
+  </div>
+
+  <!-- Auth Token Modal -->
+  <div id="auth-modal" class="modal hidden">
+    <div class="modal-card">
+      <h3>Fulcrum Cockpit Authentication</h3>
+      <p class="muted">Enter the <code>adapters.web.auth_token</code> from your <code>config.json</code>.</p>
+      <input type="password" id="auth-token-input" placeholder="Paste bearer token..." />
+      <div class="modal-actions">
+        <button class="btn-ghost" id="auth-cancel">Cancel</button>
+        <button class="btn-primary" id="auth-save">Save & Connect</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

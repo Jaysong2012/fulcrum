@@ -1,0 +1,137 @@
+"""Canonical platform-agnostic protocol models for Fulcrum Kernel & Adapters."""
+
+from __future__ import annotations
+
+import time
+import uuid
+from dataclasses import asdict, dataclass, field
+from typing import Any, Dict, List, Optional
+
+
+def new_id(prefix: str) -> str:
+    return f"{prefix}_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}"
+
+
+@dataclass
+class InboundMessage:
+    """Normalized message coming from ANY ChannelAdapter (Web, IM, CLI, Mesh)."""
+
+    source: str
+    channel_id: str
+    text: str
+    target_seat: str = "chief"
+    sender_id: str = "owner"
+    sender_name: str = "Owner"
+    is_owner: bool = True
+    message_id: str = field(default_factory=lambda: new_id("in"))
+    reply_to: str = ""
+    attachments: List[Dict[str, Any]] = field(default_factory=list)
+    metadata: Dict[str, Any] = field(default_factory=dict)
+    created_at: float = field(default_factory=time.time)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class OutboundMessage:
+    """Normalized message emitted by the Kernel back to one or more ChannelAdapters."""
+
+    target_adapter: str
+    channel_id: str
+    seat_id: str
+    seat_name: str
+    text: str
+    message_id: str = field(default_factory=lambda: new_id("out"))
+    reply_to: str = ""
+    session_id: str = ""
+    task_id: str = ""
+    kind: str = "reply"  # reply | status | decision | audit | error
+    metadata: Dict[str, Any] = field(default_factory=dict)
+    created_at: float = field(default_factory=time.time)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class StreamEvent:
+    """Real-time execution telemetry emitted during agent turns (powers Web xwatch & IM status)."""
+
+    seat_id: str
+    seat_name: str
+    task_id: str
+    kind: str  # thinking | tool_use | tool_result | text | system | state | done | error
+    summary: str
+    detail: Dict[str, Any] = field(default_factory=dict)
+    timestamp: float = field(default_factory=time.time)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class DecisionItem:
+    """L2 Exception-Driven decision card awaiting owner sign-off (Inbox Zero)."""
+
+    decision_id: str
+    title: str
+    question: str
+    recommend: str
+    alternatives: str = ""
+    context: str = ""
+    status: str = "pending"  # pending | resolved | rejected
+    resolution: str = ""
+    source_seat: str = "chief"
+    links: List[Dict[str, str]] = field(default_factory=list)
+    created_at: float = field(default_factory=time.time)
+    updated_at: float = field(default_factory=time.time)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class AuditLogEntry:
+    """L1 Autonomous decision trace — visible on demand without interrupting the owner."""
+
+    audit_id: str
+    level: str  # L1 | L2_RESOLVE | SYSTEM
+    title: str
+    action: str
+    reason: str
+    seat_id: str = "chief"
+    decision_id: str = ""
+    links: List[Dict[str, str]] = field(default_factory=list)
+    created_at: float = field(default_factory=time.time)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class SessionRecord:
+    """Durable state for an engineer or chief session (supports 4-state sticky lifecycle)."""
+
+    task_id: str
+    seat_id: str
+    seat_name: str
+    session_id: str
+    title: str
+    source_adapter: str = "web"
+    channel_id: str = ""
+    status: str = "idle"  # starting | running | warm_standby | done | stopped | failed | timeout
+    conversational: bool = True
+    callback_chief: bool = False
+    initialized: bool = False
+    sticky_closed: bool = False
+    turn_count: int = 0
+    worktrees: Dict[str, Dict[str, str]] = field(default_factory=dict)
+    last_step: str = ""
+    last_result_preview: str = ""
+    gateway_slot: str = "primary"
+    created_at: float = field(default_factory=time.time)
+    updated_at: float = field(default_factory=time.time)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
