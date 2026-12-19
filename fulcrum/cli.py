@@ -59,7 +59,11 @@ def _api_request(cfg: FulcrumConfig, method: str, path: str, body: Optional[Dict
 def cmd_init(args: argparse.Namespace) -> int:
     path = init_config_file(args.config, force=args.force, with_token=args.with_token)
     print(f"Fulcrum config initialized at: {path} (mode 0600)")
-    print("Next step: run `python3 -m fulcrum serve` and complete setup in your browser.")
+    cfg = load_config(path)
+    if cfg.native_providers:
+        print("已验证本机 CLI：" + "、".join(cfg.native_providers) + "。运行 `python3 -m fulcrum serve` 即可对话。")
+    else:
+        print("运行 `python3 -m fulcrum serve`，在 Web 中查看模型连接。")
     return 0
 
 
@@ -72,6 +76,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
             print(exc, file=sys.stderr)
             return 1
     if not os.path.exists(target_cfg):
+        print("正在检测本机已安装的 Claude Code 和 Codex，验证默认模型连接…", flush=True)
         init_config_file(target_cfg, force=False, with_token=False)
         print(f"Initialized local config at {target_cfg} (mode 0600)")
 

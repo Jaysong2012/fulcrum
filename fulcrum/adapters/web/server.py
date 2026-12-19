@@ -429,6 +429,11 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
             if path in ("/api/setup", "/api/gateways") and "protocols" in body and body["protocols"] is None:
                 raise ValueError("请选择网关支持的协议。")
 
+            if path == "/api/setup/detect":
+                pf = k.config_service.detect_native()
+                self._send_json({"preflight": pf})
+                return
+
             if path == "/api/setup":
                 pf = k.quick_setup(str(body.get("base_url") or ""), str(body.get("api_key") or ""),
                                    str(body.get("model") or ""), body.get("protocols"))

@@ -12,12 +12,14 @@ from fulcrum.config import (
     AgentSeatConfig,
     FulcrumConfig,
     build_workers_by_count,
+    config_from_dict,
     persist_config,
     run_preflight_checks,
     write_json_secure,
 )
 from fulcrum.core.config_changes import config_document, prepare_changes, public_value, revision, validate_ready
 from fulcrum.core.guardrails import check_protected_file_path, collect_protected_paths, normalize_permission_mode
+from fulcrum.core.native_cli import apply_native_clis, discover_native_clis
 from fulcrum.core.runtime import effective_permission_mode, effective_runtime_provider
 from fulcrum.core.setup import configure_quick_start, prepare_gateway_runtimes, quick_gateway
 from fulcrum.core.types import OutboundMessage, new_id
@@ -71,6 +73,36 @@ class ConfigService:
         }
         return result
 
+    def detect_native(self):
+        k = self.kernel
+        with k._setup_lock:
+            with k._dispatch_lock:
+                if not k.config.can_detect_native or k.reload_requested.is_set():
+                    raise ValueError("请使用已配置的网关，或等待配置重载完成。")
+                doc = config_document(k.config)
+                before = revision(doc)
+                runtime = dict(k.config.runtime)
+            verified = discover_native_clis(runtime)
+            with k._dispatch_lock, k.gateway._lock:
+                if k.reload_requested.is_set() or before != revision(config_document(k.config)):
+                    raise ValueError("检测期间配置已变化，请重试。")
+                apply_native_clis(doc["runtime"], verified)
+                if verified:
+                    for gateway in doc["gateways"]["pool"]:
+                        gateway["api_key"] = ""
+                cfg = config_from_dict(k.config.config_path, doc)
+                if verified:
+                    os.makedirs(cfg.workspace_root, mode=0o700, exist_ok=True)
+                if revision(doc) == before:
+                    return self.preflight()
+                write_json_secure(cfg.config_path, doc)
+                k.config.gateway_pool = cfg.gateway_pool
+                k.config.runtime = cfg.runtime
+                k.config.stored_raw = cfg.stored_raw
+                k.config.raw = cfg.raw
+                self._close_seat_sessions(s.id for s in cfg.all_seats())
+                return self._publish_config_events()
+
     def quick_setup(self, base_url: str, api_key: str, model: str, protocols=None) -> Dict[str, Any]:
         return configure_quick_start(self.kernel, base_url, api_key, model, protocols)
 
@@ -88,6 +120,7 @@ class ConfigService:
                 if revision(config_document(k.config)) != before:
                     raise ValueError("准备 CLI 期间配置已变化，请刷新后重试。")
                 previous = k.config.gateways.get(fields.get("gateway_id", "").lower())
+                was_native = k.config.native_providers
                 engines = {s.id: effective_runtime_provider(k.config, s) for s in k.config.all_seats()}
                 profile = k.gateway.upsert_gateway(protocols=protocols, runtime_paths=paths, **fields)
                 stale_seats = []
@@ -97,7 +130,7 @@ class ConfigService:
                         previous and previous != profile and previous.supports(engine)
                         and seat.gateway_id in ("", profile.id)
                     )
-                    if engine != engines[seat.id] or changed_gateway:
+                    if engine != engines[seat.id] or changed_gateway or (engine in was_native and not k.config.native_providers):
                         stale_seats.append(seat.id)
                 self._close_seat_sessions(stale_seats)
                 self._publish_config_events()

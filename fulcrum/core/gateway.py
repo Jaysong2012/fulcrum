@@ -26,9 +26,11 @@ from fulcrum.config import (
     write_json_secure,
 )
 from fulcrum.core.event_bus import EventBus
+from fulcrum.core.native_cli import native_environment
 from fulcrum.core.guardrails import collect_protected_paths, write_claude_pretool_hook
 
 MANAGED_LLM_ENV_KEYS = (
+    "CLAUDE_CODE_OAUTH_TOKEN",
     "ANTHROPIC_BASE_URL",
     "ANTHROPIC_AUTH_TOKEN",
     "ANTHROPIC_API_KEY",
@@ -496,6 +498,8 @@ class GatewayManager:
             if not existing:
                 pool.append(target)
             cfg = replace(self.config, gateway_pool=pool, runtime={**self.config.runtime, **(runtime_paths or {})})
+            if target.configured and "native_cli" in cfg.runtime:
+                cfg.runtime["native_cli"] = []
             if default_engine:
                 cfg.runtime["provider"] = default_engine
                 # Quick setup may switch the only gateway to a different native protocol.
@@ -600,29 +604,42 @@ class GatewayManager:
                 cd = float((self._state.get("cooldowns") or {}).get(cand.id) or 0.0)
             if cand.configured and cand.supports(provider) and time.time() >= cd:
                 prof = cand
-        if prof is None:
+        native = not (slot or preferred_slot) and provider in self.config.native_providers
+        if prof is None and not native:
             _, prof, _ = self.select_active(provider=provider)
 
         settings_path = ""
-        if provider == "codex":
-            env_payload = {"OPENAI_BASE_URL": prof.api_base_for(provider), "OPENAI_API_KEY": prof.api_key, **prof.extra_env}
-            env_payload.setdefault("CODEX_API_KEY", env_payload["OPENAI_API_KEY"])
-            excluded = ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_CUSTOM_HEADERS")
+        extra_env = self.config.runtime.get("extra_env") or {}
+        if native:
+            proc_env = native_environment(provider, extra_env)
         else:
-            env_payload = {
-                "ANTHROPIC_BASE_URL": prof.api_base_for(provider), "ANTHROPIC_MODEL": prof.model,
-                "ANTHROPIC_AUTH_TOKEN": prof.api_key, "ANTHROPIC_API_KEY": prof.api_key,
-                **prof.extra_env,
-            }
-            excluded = ("OPENAI_API_KEY", "CODEX_API_KEY")
+            proc_env = {k: v for k, v in os.environ.items() if k not in MANAGED_LLM_ENV_KEYS}
+            proc_env.update(extra_env)
+            if provider == "codex":
+                payload = {"OPENAI_BASE_URL": prof.api_base_for(provider), "OPENAI_API_KEY": prof.api_key, **prof.extra_env}
+                payload.setdefault("CODEX_API_KEY", payload["OPENAI_API_KEY"])
+                excluded = ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_CUSTOM_HEADERS", "CLAUDE_CODE_OAUTH_TOKEN")
+            else:
+                payload = {"ANTHROPIC_BASE_URL": prof.api_base_for(provider), "ANTHROPIC_MODEL": prof.model,
+                           "ANTHROPIC_AUTH_TOKEN": prof.api_key, "ANTHROPIC_API_KEY": prof.api_key, **prof.extra_env}
+                excluded = ("OPENAI_API_KEY", "CODEX_API_KEY")
+            proc_env.update(payload)
+            for key in excluded:
+                proc_env.pop(key, None)
+            if prof.proxy:
+                proc_env.update(http_proxy=prof.proxy, https_proxy=prof.proxy)
+            else:
+                for key in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
+                    proc_env.pop(key, None)
+
+        if provider == "claude-code":
             cdir = os.path.join(run_dir, ".claude")
             os.makedirs(cdir, mode=0o700, exist_ok=True)
             settings_path = os.path.join(cdir, "runtime_gateway_settings.json")
-            settings_payload: Dict[str, Any] = {
-                "env": {k: v for k, v in env_payload.items() if k not in excluded},
-                "model": prof.model,
-                "autoCompactWindow": 500000,
-            }
+            settings_payload: Dict[str, Any] = {}
+            if prof:
+                settings_payload.update(env={k: v for k, v in payload.items() if k not in excluded},
+                                        model=prof.model, autoCompactWindow=500000)
             if permission_mode == "safe":
                 commands = ("python3 --version", "python3 -m fulcrum --help", "git --version", "git status", "git status --short", "git diff --stat", "pytest", "pytest -q",
                             "python3 -m pytest", "python3 -m pytest -q", "python3 -m unittest discover -s tests",
@@ -636,22 +653,7 @@ class GatewayManager:
                 }
             write_json_secure(settings_path, settings_payload)
 
-        proc_env = os.environ.copy()
-        for k in MANAGED_LLM_ENV_KEYS:
-            proc_env.pop(k, None)
-        proc_env.update(self.config.runtime.get("extra_env") or {})
-        proc_env.update(env_payload)
-        for k in excluded:
-            proc_env.pop(k, None)
-
-        if prof.proxy:
-            proc_env["http_proxy"] = prof.proxy
-            proc_env["https_proxy"] = prof.proxy
-        else:
-            for pv in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
-                proc_env.pop(pv, None)
-
-        return prof.id, prof.model, settings_path, proc_env
+        return (prof.id if prof else ""), (prof.model if prof else ""), settings_path, proc_env
 
     # ── Status & Formatting ───────────────────────────────────────────────────
 
@@ -666,6 +668,8 @@ class GatewayManager:
             for engine in ("claude-code", "codex"):
                 compatible = self.configured_pool(engine)
                 if not compatible:
+                    if engine in self.config.native_providers:
+                        routes[engine] = {"slot": "CLI 默认连接", "mode": "native"}
                     continue
                 pinned = next((g for g in compatible if g.id == pin), None)
                 active = (st.get("active_by_provider") or {}).get(engine)

@@ -717,6 +717,8 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
 
     const s = pf.settings || {};
     $("quick-fleet").textContent = `1 名助理 · ${s.worker_count ?? 3} 个工作席位 · 当前默认执行器 ${s.runtime_provider === "codex" ? "Codex" : "Claude Code"} · ${s.permission_mode || "full_auto"} 权限`;
+    $("detect-native").classList.toggle("hidden", !s.can_detect_native);
+    if (s.native_cli?.length) $("quick-fleet").textContent += " · 正在使用本机 CLI 的登录和默认模型";
     $("settings-chat-hint").classList.toggle("hidden", !pf.ready);
     const gateway = s.quick_gateway || {};
     if (!$("quick-protocols").dataset.edited) setProtocols("quick-protocols", gateway.protocols?.length ? gateway.protocols : ["messages"]);
@@ -996,6 +998,20 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
     updateQuickKey();
   };
   $("btn-settings-chat").onclick = () => selectView("chat");
+  $("detect-native").onclick = async () => {
+    const button = $("detect-native");
+    const status = $("quick-status");
+    button.disabled = true;
+    status.textContent = "正在用本机 CLI 验证模型连接…";
+    try {
+      const {preflight} = await api("/api/setup/detect", {method: "POST", body: "{}"});
+      await loadOverview();
+      if (preflight.ready) await selectView("chat");
+      status.textContent = preflight.settings.native_cli.length ? "已连接本机 CLI。" : "未收到有效回复。请确认 CLI 在服务账号下可以对话，或填写网关。";
+    } catch (error) { status.textContent = error.message; }
+    finally { button.disabled = false; }
+  };
+
   $("quick-setup-form").onsubmit = async (event) => {
     event.preventDefault();
     const status = $("quick-status");

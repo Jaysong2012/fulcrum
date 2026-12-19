@@ -40,7 +40,7 @@ def mask_secret(val: str) -> str:
     return f"{s[:6]}***{s[-4:]}"
 
 
-def write_json_secure(path: str, payload: Any) -> None:
+def write_json_secure(path: str, payload: Any, *, overwrite: bool = True) -> None:
     """Atomically writes JSON with 0600 permissions so secrets never leak to other local users."""
     parent = os.path.dirname(os.path.abspath(path))
     os.makedirs(parent, mode=0o700, exist_ok=True)
@@ -49,8 +49,11 @@ def write_json_secure(path: str, payload: Any) -> None:
         os.chmod(tmp, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, ensure_ascii=False, indent=2)
-        os.replace(tmp, path)
-        os.chmod(path, 0o600)
+        if overwrite:
+            os.replace(tmp, path)
+        else:
+            os.link(tmp, path)
+            os.unlink(tmp)
     except Exception:
         if os.path.exists(tmp):
             try:
@@ -317,6 +320,21 @@ class FulcrumConfig:
     plugins: List[Dict[str, Any]]
 
     @property
+    def can_detect_native(self) -> bool:
+        # A configured gateway, including a disabled one, retains its credential boundary.
+        if not any(g.raw_api_key or g.api_key for g in self.gateway_pool):
+            return True
+        # Older starter configs referenced an unset ANTHROPIC_API_KEY on the stock primary.
+        primary = self.gateway_pool[0]
+        return (len(self.gateway_pool) == 1 and primary.id == "primary" and primary.enabled
+                and primary.base_url == "https://api.anthropic.com" and not primary.api_key
+                and primary.raw_api_key == "${ANTHROPIC_API_KEY}")
+
+    @property
+    def native_providers(self) -> List[str]:
+        return self.runtime.get("native_cli", []) if self.can_detect_native else []
+
+    @property
     def reports_dir(self) -> str:
         return os.path.join(self.data_dir, "reports")
 
@@ -365,11 +383,24 @@ def resolve_config_path(explicit_path: Optional[str] = None) -> str:
     return os.path.expanduser("~/.fulcrum/config.json")
 
 
-def init_config_file(path: Optional[str] = None, force: bool = False, with_token: bool = True) -> str:
+def init_config_file(path: Optional[str] = None, force: bool = False, with_token: bool = True, *,
+                     discover_native: bool = True) -> str:
     target = resolve_config_path(path)
     if os.path.exists(target) and not force:
         return target
     cfg = default_config_dict()
+    cfg["gateways"]["pool"][0]["api_key"] = ""
+    cfg["runtime"]["native_cli"] = []
+    if discover_native:
+        from fulcrum.core.native_cli import apply_native_clis, discover_native_clis
+
+        verified = discover_native_clis(cfg["runtime"])
+        apply_native_clis(cfg["runtime"], verified)
+        if verified:
+            try:
+                os.makedirs(os.path.expanduser(cfg["workspace_root"]), mode=0o700, exist_ok=True)
+            except OSError:
+                pass  # Web preflight shows the workspace check and lets the owner choose another path.
     if not with_token and sys.platform.startswith("linux"):
         try:
             with_token = 0 < os.geteuid() == pwd.getpwnam("fulcrum").pw_uid
@@ -377,7 +408,12 @@ def init_config_file(path: Optional[str] = None, force: bool = False, with_token
             pass
     if with_token:
         cfg["adapters"]["web"]["auth_token"] = secrets.token_urlsafe(24)
-    write_json_secure(target, cfg)
+    try:
+        write_json_secure(target, cfg, overwrite=force)
+    except FileExistsError:
+        if force:
+            raise
+        # Another initializer saved the configuration while the CLI probes were running.
     return target
 
 
@@ -593,6 +629,8 @@ def persist_config(config: FulcrumConfig) -> None:
     payload["workspace_root"] = config.workspace_root
     payload["worktrees_root"] = config.worktrees_root
     payload.setdefault("runtime", {})
+    if "native_cli" in config.runtime:
+        payload["runtime"]["native_cli"] = list(config.native_providers)
     payload["runtime"]["provider"] = str(config.runtime.get("provider") or "claude-code")
     payload["runtime"]["permission_mode"] = str(config.runtime.get("permission_mode") or DEFAULT_PERMISSION_MODE)
     payload["runtime"]["l3_guardrails"] = bool(config.runtime.get("l3_guardrails", True))
@@ -620,7 +658,7 @@ def run_preflight_checks(config: FulcrumConfig, seat: Optional[AgentSeatConfig] 
     Checks all prerequisites required for closed-loop execution:
     1. Active Agent Runtime CLI binary (Claude Code or OpenAI Codex CLI) available;
     2. Workspace directory exists and is accessible;
-    3. At least 1 configured & enabled LLM Gateway (base_url + api_key + model);
+    3. A verified native connection or a compatible managed gateway for each seat;
     4. Git CLI available for isolated multi-repo worktrees.
     """
     checks: List[Dict[str, Any]] = []
@@ -678,24 +716,25 @@ def run_preflight_checks(config: FulcrumConfig, seat: Optional[AgentSeatConfig] 
                 "required": True, "detail": prompt_path, "fix_hint": "Choose a readable prompt file or enter a system prompt.",
             })
 
-    # 3. LLM Gateways (at least one ready)
     ready_gws = [g for g in config.gateway_pool if g.configured]
-    missing_engines = sorted({s.runtime_provider or provider for s in checked_seats}
-                             - {e for e in ("claude-code", "codex") if any(g.supports(e) for g in ready_gws)})
-    checks.append(
-        {
-            "id": "llm_gateway",
-            "title": "LLM Gateway Pool",
-            "ok": not missing_engines,
-            "required": True,
-            "detail": ("Missing compatible gateway for " + ", ".join(missing_engines)) if missing_engines else (
-                f"{len(ready_gws)}/{len(config.gateway_pool)} gateway(s) configured (active priority #1: {ready_gws[0].label})"
-                if ready_gws
-                else "No gateway has both Base URL and API Key configured"
-            ),
-            "fix_hint": "Add at least one LLM Gateway (Base URL, API Key, Model) and click Test Connection.",
-        }
-    )
+    native = config.native_providers
+    missing_engines = set()
+    for current in checked_seats:
+        engine = current.runtime_provider or provider
+        if not current.gateway_id and engine in native:
+            continue
+        if not any(g.supports(engine) for g in ready_gws):
+            missing_engines.add(engine)
+    if missing_engines:
+        connection = "缺少可用连接：" + ", ".join(sorted(missing_engines))
+    elif native:
+        connection = "沿用本机 CLI 的登录和默认模型：" + ", ".join(native)
+    else:
+        connection = f"{len(ready_gws)} 个网关已配置"
+    checks.append({
+        "id": "llm_gateway", "title": "模型连接", "ok": not missing_engines, "required": True, "detail": connection,
+        "fix_hint": "在服务账号下完成 CLI 登录后重新检测，或在设置中填写自定义网关。",
+    })
 
     # 4. Git CLI
     git_bin = shutil.which("git")
@@ -720,6 +759,8 @@ def run_preflight_checks(config: FulcrumConfig, seat: Optional[AgentSeatConfig] 
             "node_name": config.node_name,
             "workspace_root": config.workspace_root,
             "runtime_provider": provider,
+            "native_cli": native,
+            "can_detect_native": config.can_detect_native,
             "permission_mode": str(config.runtime.get("permission_mode") or DEFAULT_PERMISSION_MODE),
             "l3_guardrails": bool(config.runtime.get("l3_guardrails", True)),
             "claude_bin": resolved_claude or configured_claude,

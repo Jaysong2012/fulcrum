@@ -375,8 +375,7 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
             "--verbose",
             "--settings",
             settings_path,
-            "--model",
-            gw_model,
+            *(["--model", gw_model] if gw_slot else []),
             "--append-system-prompt",
             system_prompt,
             "--add-dir",
@@ -465,7 +464,9 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
                     if now - last_gw_check >= 5.0 and not h.seat.gateway_id:
                         last_gw_check = now
                         try:
-                            desired, _, _ = self.gateway.select_active(allow_probe=False, provider="claude-code")
+                            desired = ""
+                            if h.gw_slot or "claude-code" not in self.config.native_providers:
+                                desired, _, _ = self.gateway.select_active(allow_probe=False, provider="claude-code")
                         except ValueError:
                             self._close_stdin_unlocked(h)
                             break
@@ -630,7 +631,9 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
 
                         if not h.failover_retried:
                             is_gw, rsn = is_gateway_failover_error(ev, "", assistant_msg_id=aid)
-                            if is_gw:
+                            if is_gw and not h.gw_slot:
+                                ev["is_error"] = True
+                            elif is_gw:
                                 needs_failover = True
                                 failover_reason = rsn
                                 interrupted_mid_turn = interrupted_mid_turn or int(ev.get("num_turns") or 1) > 1
@@ -711,7 +714,7 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
         with h.lock:
             has_undelivered_turn = h.inflight_turns > 0
 
-        if has_undelivered_turn and not (stream_error or needs_failover or needs_overflow_heal or h.failover_retried):
+        if h.gw_slot and has_undelivered_turn and not (stream_error or needs_failover or needs_overflow_heal or h.failover_retried):
             rc = h.proc.returncode if h.proc else -1
             if rc not in (0, None):
                 err_tail = stderr_tail(stderr_path, 1500)
@@ -918,15 +921,15 @@ class CodexRuntime(BaseAgentRuntime):
         configured_bin = str(self.config.runtime.get("codex_bin") or "codex")
         codex_bin = detect_codex_binary(configured_bin) or configured_bin
         perm_mode = effective_permission_mode(self.config, seat)
-        # Pin the selected gateway even when Codex has its own default provider or login.
-        cmd = [
-            codex_bin, "exec", *build_codex_permission_flags(perm_mode),
-            "-c", 'model_provider="fulcrum"',
-            "-c", 'model_providers.fulcrum.name="Fulcrum"',
-            "-c", f"model_providers.fulcrum.base_url={json.dumps(proc_env['OPENAI_BASE_URL'], ensure_ascii=False)}",
-            "-c", 'model_providers.fulcrum.wire_api="responses"',
-            "-c", 'model_providers.fulcrum.env_key="CODEX_API_KEY"',
-        ]
+        cmd = [codex_bin, "exec", *build_codex_permission_flags(perm_mode)]
+        if gw_slot:
+            cmd.extend([
+                "-c", 'model_provider="fulcrum"',
+                "-c", 'model_providers.fulcrum.name="Fulcrum"',
+                "-c", f"model_providers.fulcrum.base_url={json.dumps(proc_env['OPENAI_BASE_URL'], ensure_ascii=False)}",
+                "-c", 'model_providers.fulcrum.wire_api="responses"',
+                "-c", 'model_providers.fulcrum.env_key="CODEX_API_KEY"',
+            ])
         # A resumed thread may predate this daemon or an edit to the seat's prompt file.
         previous = self._last_charter.pop(seat.id, None)
         full_prompt = prompt
@@ -936,7 +939,10 @@ class CodexRuntime(BaseAgentRuntime):
             cmd.extend(["resume", session.session_id])
         else:
             cmd.extend(["-C", work_dir])
-        cmd.extend(["--json", "--skip-git-repo-check", "-m", gw_model, "-"])
+        cmd.extend(["--json", "--skip-git-repo-check"])
+        if gw_slot:
+            cmd.extend(["-m", gw_model])
+        cmd.append("-")
 
         stderr_path = os.path.join(run_dir, "codex_stderr.log")
         transcript_path = os.path.join(run_dir, "stream.jsonl")
@@ -1093,7 +1099,7 @@ class CodexRuntime(BaseAgentRuntime):
         err_tail = "\n".join(filter(None, failure_messages))
         is_err = rc != 0 or had_failure_event or not turn_completed
 
-        if is_err and not failover_retried:
+        if gw_slot and is_err and not failover_retried:
             is_gw, rsn = is_gateway_failover_error(None, err_tail, rc=rc)
             if is_gw:
                 next_slot, _prof, flipped = self.gateway.record_failure(gw_slot, rsn, provider="codex")

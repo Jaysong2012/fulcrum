@@ -243,6 +243,12 @@ def collect_protected_paths(config: Any) -> List[str]:
         for name in ("gateway_state.json", "config.json", "fulcrum.db", "fulcrum.db-wal",
                      "fulcrum.db-shm", "fulcrum.db-journal", "reports"):
             paths.append(os.path.abspath(os.path.join(os.path.expanduser(data_dir), name)))
+    if getattr(config, "native_providers", []):
+        extra = config.runtime.get("extra_env") or {}
+        for variable, default, names in (("CODEX_HOME", "~/.codex", ("auth.json", "config.toml")),
+                                         ("CLAUDE_CONFIG_DIR", "~/.claude", (".credentials.json", "settings.json"))):
+            directory = os.path.expanduser(extra.get(variable) or os.environ.get(variable) or default)
+            paths.extend(os.path.abspath(os.path.join(directory, name)) for name in names)
     return list(dict.fromkeys(paths))
 
 
@@ -291,6 +297,11 @@ def collect_runtime_secrets(config: Any) -> List[str]:
         for key in ("CODEX_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"):
             if g.extra_env.get(key):
                 vals.append(g.extra_env[key])
+    if getattr(config, "native_providers", []):
+        extra = config.runtime.get("extra_env") or {}
+        for key in ("CODEX_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
+                    "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_CUSTOM_HEADERS"):
+            vals.extend(v for v in (os.environ.get(key), extra.get(key)) if v)
     tok = (getattr(config, "web_adapter", {}) or {}).get("auth_token") or ""
     if tok:
         vals.append(str(tok))

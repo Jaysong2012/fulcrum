@@ -27,8 +27,8 @@ python3 -m fulcrum serve
 
 Web 只监听本机回环地址，默认 `127.0.0.1:7788`。首次配置和日常对话都可以在本机浏览器完成。`adapters.web.auth_token` 可给本机访问增加鉴权。远程测试时，可在自己的电脑上执行 `ssh -N -L 127.0.0.1:7788:127.0.0.1:7788 用户@服务器`，然后打开下面的本机地址。旧配置若监听了外部网卡，请将 `adapters.web.host` 改为 `127.0.0.1` 或 `::1` 后重启。
 
-1. 打开 **http://127.0.0.1:7788**。在「设置」中填写网关的 **Base URL**、**API Key** 和 **模型名**，勾选网关支持的协议，再点「保存并准备环境」。
-2. 新实例默认是一名个人助理、A/B/C 三名工作席位、`full_auto` 权限和 `~/workspace`。内核创建工作目录并使用你提供的模型 ID。勾选 Messages 会准备 Claude Code，勾选 Responses 会准备 Codex。两项都选会准备两个 CLI，已有席位沿用原分工，新席位继承全局默认执行器（新实例为 Claude Code）。内核优先复用已安装的 CLI，缺少时通过 npm 安装到 Fulcrum 数据目录。服务器需有对应 CLI，或预装 Node.js 18+ 和 npm。
+1. 打开 **http://127.0.0.1:7788**。新实例初始化时会在临时空目录中，用已安装的 Claude Code 和 Codex 各发一次简短模型请求，每个 CLI 最多等待 30 秒，可能计入原账号用量。能回复就直接进入对话，沿用 CLI 的登录、连接地址和默认模型。只有 Codex 可用时全队用 Codex；两者都可用时默认用 Claude Code，可以让助理给指定席位换用 Codex。
+2. 如果检测未通过，可以在运行 Fulcrum 的系统账号下完成 CLI 登录，然后在「设置」点「重新检测本机 CLI」。也可以填写自定义网关的 **Base URL、API Key、模型名**，勾选 Messages（Claude Code）或 Responses（Codex），再点「保存并准备环境」。内核复用已安装的 CLI，需要安装时使用 npm。默认是一名助理、三名工作席位、`full_auto` 权限和 `~/workspace`。
 3. 就绪后直接进入助理对话。发消息交代目标，助理会自行处理拆分、分派和核验，并在同一对话中发来需要你决定的问题和最终结果。侧栏的「执行记录」可以查看各席位的工作。首次接入自定义网关时，可以先交代一个简短任务验证模型推理。
 
 试用时可以问「请读 fulcrum 仓库的 README，告诉我这个项目做什么、怎么启动」。上面的检出位置在默认工作区内。已有其他位置的 Git 仓库也可直接把绝对路径告诉助理，由内核为委托建立工作树。
@@ -37,7 +37,7 @@ Web 只监听本机回环地址，默认 `127.0.0.1:7788`。首次配置和日�
 
 ### 服务器运行账号
 
-在装有 `useradd` 的 Linux 服务器上，以 root 首次安装时，将源码放在 root 管理、普通用户可读取的位置，例如 `/opt/fulcrum`。从该目录执行 `python3 -m fulcrum serve` 即可。首次 `init`、`serve`、`setup` 和安装脚本会创建或复用系统账号 `fulcrum`。新建账号使用 `/var/lib/fulcrum` 作为主目录，禁用登录。内核释放 root 和附加组权限后，使用该账号运行 Web、CLI、安装工具和工作席位。以普通用户启动时，直接沿用当前身份和环境。
+在装有 `useradd` 的 Linux 服务器上，以 root 首次安装时，将源码放在 root 管理、普通用户可读取的位置，例如 `/opt/fulcrum`。从该目录执行 `python3 -m fulcrum serve` 即可。首次 `init`、`serve`、`setup` 和安装脚本会创建或复用系统账号 `fulcrum`。新建账号使用 `/var/lib/fulcrum` 作为主目录，禁用登录。内核释放 root 和附加组权限后，使用该账号运行 Web、CLI、安装工具和工作席位。以普通用户启动时，直接沿用当前身份和环境。CLI 检测使用服务进程的账号；新建的 `fulcrum` 账号需要自己的 CLI 登录或网关配置。
 
 新服务账号的配置位于 `/var/lib/fulcrum/.fulcrum/config.json`，默认工作目录是 `/var/lib/fulcrum/workspace`。首次连接 Web 时，在「连接凭据」中填入配置里的 `adapters.web.auth_token`。Web 和本地 CLI 共用这项鉴权。如需让助理修改 Fulcrum 自身，可在服务账号的工作区使用独立的 Git 检出，管理员安装目录继续由 root 管理。在普通账号的共享主机上，可执行 `python3 -m fulcrum init --with-token` 为新实例生成令牌。未设置令牌时，本机其他进程也能调用 Web API。
 

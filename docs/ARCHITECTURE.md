@@ -52,6 +52,8 @@ The diagram uses the default time and size limits.
 
 ## 3. Ordered gateway pool (`fulcrum/core/gateway.py`)
 
+On first initialization a short model turn checks each installed CLI. Native sessions inherit that client’s provider and model settings. Fulcrum still supplies seat permissions, the workspace and Claude tool hooks. The saved readiness result is reused on Web reads. Explicitly configuring a managed gateway replaces native routing.
+
 Each gateway declares the native protocols it serves in `protocols`. Messages maps to Claude Code and Responses maps to Codex. During setup each selected CLI is located or installed before the configuration is saved. A seat runs one CLI per turn and can be reassigned through the assistant.
 
 - **Error detection.** The drivers look for rate-limit, server and connection errors reported by the CLI. The Claude driver also recognizes certain synthetic message IDs and known quota banners in short successful responses.

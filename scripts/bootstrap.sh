@@ -92,7 +92,7 @@ prompt_default() {
 }
 
 printf "${BOLD}⚡ Fulcrum — Local Multi-Agent OS Bootstrapper${NC}\n"
-printf "${DIM}All secrets are written strictly to your local config file (chmod 0600) outside git.${NC}\n"
+printf "${DIM}Native CLI credentials stay with the CLI. Managed gateway settings are saved locally (chmod 0600).${NC}\n"
 
 # ── Step 1: Verify Base Prerequisites (Python 3.9+, Git) ─────────────────────
 title "Step 1/5 — Checking Base Dependencies"
@@ -129,6 +129,23 @@ fi
 
 # ── Step 2: Choose & Install Coding Agent Runtime CLI ────────────────────────
 title "Step 2/5 — Choose Coding Agent Runtime CLI"
+
+# A working local installation can use its own model and account.
+REQUESTED_RUNTIME="$RUNTIME_CHOICE"
+if [[ -z "$RUNTIME_CHOICE" && -z "$CLI_GW_URL$CLI_GW_KEY$CLI_GW_MODEL$CLI_GW_PROXY" ]]; then
+  RUNTIME_CHOICE="$(PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}" "$PYTHON_BIN" - "$CONFIG_PATH" <<'PYEOF'
+import os, sys
+from fulcrum.config import default_config_dict, detect_cli_binary, load_config
+cfg = load_config(sys.argv[1]) if os.path.isfile(sys.argv[1]) else None
+runtime = cfg.runtime if cfg else default_config_dict()["runtime"]
+available = [name for name in ("claude", "codex") if detect_cli_binary(name, runtime[name + "_bin"])]
+if cfg and any(g.configured for g in cfg.gateway_pool):
+    print("codex" if runtime["provider"] == "codex" else "claude")
+else:
+    print("both" if len(available) == 2 else next(iter(available), ""))
+PYEOF
+)"
+fi
 
 if [[ -z "$RUNTIME_CHOICE" ]]; then
   if [[ "$NON_INTERACTIVE" -eq 1 ]]; then
@@ -194,8 +211,17 @@ install_npm_cli() {
     ok "${bin_name} already installed: $(command -v "$bin_name")"
     return 0
   fi
-  if [[ -f "${bootstrap_home}/.local/bin/${bin_name}" && -x "${bootstrap_home}/.local/bin/${bin_name}" ]]; then
-    ok "${bin_name} already installed: ${bootstrap_home}/.local/bin/${bin_name}"
+  local installed_bin
+  installed_bin="$(PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}" "$PYTHON_BIN" - "$bin_name" "$CONFIG_PATH" <<'PYEOF'
+import os, sys
+from fulcrum.config import detect_cli_binary, load_config
+name, path = sys.argv[1:]
+runtime = load_config(path).runtime if os.path.isfile(path) else {}
+print(detect_cli_binary(name, runtime.get(name + "_bin", "")) or "")
+PYEOF
+)"
+  if [[ -n "$installed_bin" ]]; then
+    ok "${bin_name} already installed: ${installed_bin}"
     return 0
   fi
   if [[ "$SKIP_INSTALL" -eq 1 ]]; then
@@ -239,37 +265,35 @@ case "$RUNTIME_CHOICE" in
     ;;
 esac
 
+LOCAL_CONNECTION=""
+if [[ -z "$CLI_GW_URL$CLI_GW_KEY$CLI_GW_MODEL$CLI_GW_PROXY" ]]; then
+  info "检测当前账号的 CLI 模型连接…"
+  LOCAL_CONNECTION="$(PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}" "$PYTHON_BIN" - "$CONFIG_PATH" "$RUNTIME_CHOICE" <<'PYEOF'
+import json, os, sys
+from fulcrum.config import default_config_dict, load_config
+from fulcrum.core.native_cli import discover_native_clis
+cfg = load_config(sys.argv[1]) if os.path.isfile(sys.argv[1]) else None
+if cfg and any(g.configured for g in cfg.gateway_pool):
+    print("managed")
+elif cfg is None or cfg.can_detect_native:
+    providers = {"claude": ("claude-code",), "codex": ("codex",)}.get(sys.argv[2], ("claude-code", "codex"))
+    verified = discover_native_clis(cfg.runtime if cfg else default_config_dict()["runtime"], providers)
+    print(json.dumps(verified))
+PYEOF
+)"
+fi
+
 # ── Step 3: Fleet Topology (1 Chief + 0..8 Workers) & Workspace ──────────────
 title "Step 3/5 — Fleet Topology & Local Workspace"
 
-if [[ -z "$NODE_NAME" ]]; then
-  default_host="$(hostname -s 2>/dev/null || echo local-workstation)"
-  NODE_NAME="$(prompt_default "Workstation node name" "$default_host")"
+if [[ -z "$LOCAL_CONNECTION" || "$LOCAL_CONNECTION" == "{}" ]]; then
+  NODE_NAME="${NODE_NAME:-$(prompt_default "Workstation node name" "$(hostname -s 2>/dev/null || echo local-workstation)")}"
+  WORKER_COUNT="${WORKER_COUNT:-$(prompt_default "Number of worker engineers (0-8)" "3")}"
+  WORKSPACE_DIR="${WORKSPACE_DIR:-$(prompt_default "Workspace root directory (your git repos)" "${bootstrap_home}/workspace")}"
 fi
-
-if [[ -z "$WORKER_COUNT" ]]; then
-  printf "${DIM}Choose 0 to let the personal assistant work directly, or 1-8 to add worker seats.${NC}\n"
-  WORKER_COUNT="$(prompt_default "Number of worker engineers (0-8)" "3")"
-fi
-if ! [[ "$WORKER_COUNT" =~ ^[0-8]$ ]]; then
-  warn "Invalid worker count '${WORKER_COUNT}'; clamping to 3."
+if [[ -n "$WORKER_COUNT" && ! "$WORKER_COUNT" =~ ^[0-8]$ ]]; then
+  warn "Invalid worker count '${WORKER_COUNT}'; using 3."
   WORKER_COUNT="3"
-fi
-if [[ "$WORKER_COUNT" == "0" ]]; then
-  ok "Fleet Topology: personal assistant working directly"
-else
-  ok "Fleet Topology: 1 personal assistant + ${WORKER_COUNT} worker seat(s)"
-fi
-
-if [[ -z "$WORKSPACE_DIR" ]]; then
-  WORKSPACE_DIR="$(prompt_default "Workspace root directory (your git repos)" "${bootstrap_home}/workspace")"
-fi
-WORKSPACE_DIR="${WORKSPACE_DIR/#\~/$bootstrap_home}"
-if [[ ! -d "$WORKSPACE_DIR" ]]; then
-  mkdir -p "$WORKSPACE_DIR"
-  ok "Created workspace directory: ${WORKSPACE_DIR}"
-else
-  ok "Using workspace directory: ${WORKSPACE_DIR}"
 fi
 
 # ── Step 4: Configure 1..N LLM Gateways (Stored Locally 0600) ────────────────
@@ -306,6 +330,8 @@ print(json.dumps({
 
 if [[ -n "$CLI_GW_URL" || -n "$CLI_GW_KEY" ]]; then
   append_gateway_json "Primary Gateway" "${CLI_GW_URL:-$DEFAULT_URL}" "${CLI_GW_KEY}" "${CLI_GW_MODEL:-$DEFAULT_MODEL}" "${CLI_GW_PROXY}"
+elif [[ -n "$LOCAL_CONNECTION" && "$LOCAL_CONNECTION" != "{}" ]]; then
+  ok "沿用现有模型连接。"
 elif [[ "$NON_INTERACTIVE" -eq 0 ]]; then
   printf "${DIM}Press Enter on API Key to skip for now — you can also add/test gateways anytime in the Web Cockpit.${NC}\n"
   gw_idx=1
@@ -341,8 +367,10 @@ FULCRUM_BS_CFG="$CONFIG_PATH" \
 FULCRUM_BS_NODE="$NODE_NAME" \
 FULCRUM_BS_WS="$WORKSPACE_DIR" \
 FULCRUM_BS_PROVIDER="$ACTIVE_PROVIDER" \
+FULCRUM_BS_REQUESTED_RUNTIME="$REQUESTED_RUNTIME" \
 FULCRUM_BS_GW_PROVIDER="$GW_PROVIDER" \
 FULCRUM_BS_WORKERS="$WORKER_COUNT" \
+FULCRUM_BS_NATIVE="$LOCAL_CONNECTION" \
 FULCRUM_BS_GWS="$GW_JSON_LINES" \
 "$PYTHON_BIN" - <<'PYEOF'
 import os, json, re
@@ -358,15 +386,19 @@ from fulcrum.config import (
 
 cfg_path = os.environ["FULCRUM_BS_CFG"]
 if not os.path.exists(cfg_path):
-    init_config_file(cfg_path, force=False, with_token=False)
+    init_config_file(cfg_path, force=False, with_token=False, discover_native=False)
 
 cfg = load_config(cfg_path)
 cfg.node_name = os.environ["FULCRUM_BS_NODE"] or cfg.node_name
-cfg.workspace_root = os.path.abspath(os.path.expanduser(os.environ["FULCRUM_BS_WS"]))
-cfg.runtime["provider"] = os.environ["FULCRUM_BS_PROVIDER"] or "claude-code"
+if os.environ["FULCRUM_BS_WS"]:
+    cfg.workspace_root = os.path.abspath(os.path.expanduser(os.environ["FULCRUM_BS_WS"]))
+os.makedirs(cfg.workspace_root, mode=0o700, exist_ok=True)
+if os.environ["FULCRUM_BS_REQUESTED_RUNTIME"] or os.environ["FULCRUM_BS_NATIVE"] in ("", "{}"):
+    cfg.runtime["provider"] = os.environ["FULCRUM_BS_PROVIDER"]
 cfg.runtime["claude_bin"] = detect_claude_binary(cfg.runtime.get("claude_bin", "claude")) or "claude"
 cfg.runtime["codex_bin"] = detect_codex_binary(cfg.runtime.get("codex_bin", "codex")) or "codex"
-cfg.workers = build_workers_by_count(int(os.environ["FULCRUM_BS_WORKERS"]), cfg.workers)
+if os.environ["FULCRUM_BS_WORKERS"]:
+    cfg.workers = build_workers_by_count(int(os.environ["FULCRUM_BS_WORKERS"]), cfg.workers)
 
 raw_lines = [ln.strip() for ln in os.environ.get("FULCRUM_BS_GWS", "").splitlines() if ln.strip()]
 if raw_lines:
@@ -387,6 +419,15 @@ if raw_lines:
             )
         )
     cfg.gateway_pool = pool
+
+native = os.environ["FULCRUM_BS_NATIVE"]
+if native and native != "managed" and not raw_lines:
+    from fulcrum.core.native_cli import apply_native_clis
+    verified = json.loads(native)
+    if verified:
+        for gateway in cfg.gateway_pool:
+            gateway.raw_api_key = ""
+    apply_native_clis(cfg.runtime, verified)
 
 persist_config(cfg)
 print(f"Saved secure local config to: {cfg.config_path} (mode 0600)")

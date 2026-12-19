@@ -188,6 +188,10 @@ def prepare_changes(cfg, changes, private=None):
     if len(doc["fleet"]["workers"]) > 8 or not doc["gateways"]["pool"]:
         raise ValueError("最多支持 8 个工作席位，网关池至少保留一个条目。")
     after = config_from_dict(cfg.config_path, doc)
+    if "native_cli" in after.runtime and not after.can_detect_native:
+        doc["runtime"]["native_cli"] = []
+        after.runtime["native_cli"] = []
+        after.stored_raw["runtime"]["native_cli"] = []
     if "adapters.web.host" in changes or changes.get("adapters.web.enabled") is True:
         local_web_host(after.web_adapter["host"])
     if "gateway_mode" in changes:
