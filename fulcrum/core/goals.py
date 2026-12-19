@@ -196,7 +196,7 @@ class GoalEngine:
                         interrupted = True
                 if interrupted:
                     goal.update(status="interrupted", result="Kernel restarted. Verify previous work before continuing.")
-                    self._save(goal)
+                    self._save(goal, notify=True)
 
     def _compact_legacy_reports(self, goal):
         changed, archived = False, True
@@ -245,12 +245,16 @@ class GoalEngine:
             self._launch_pool.shutdown(wait=True)
             self._launch_pool = None
 
-    def _save(self, goal):
-        self.store.save_goal(goal)
-        self.kernel.event_bus.publish("goal.updated", {"id": goal["id"], "status": goal["status"]})
+    def _save(self, goal, *, notify=False):
+        message = self._result_message(goal) if notify else None
+        self.store.save_goal(goal, message=message)
+        if message:
+            self.kernel._publish_outbound(message)
+        self.kernel.event_bus.publish("goal.updated", {"id": goal["id"], "status": goal["status"],
+                                                      "active": sum(self.store.goal_counts(active_only=True).values())})
         self.wake.set()
 
-    def _notify_result(self, goal: Dict[str, Any]) -> None:
+    def _result_message(self, goal: Dict[str, Any]) -> Optional[OutboundMessage]:
         source = str(goal.get("source") or "web")
         if source in ("kernel", "internal") or (source == "web" and goal.get("channel_id") == "web:goals"):
             return
@@ -261,22 +265,23 @@ class GoalEngine:
             if goal.get("evidence"):
                 body += f"\n\n验收依据 · {goal['evidence']}"
             kind = "reply"
+        elif status == "rejected":
+            body = f"已按你的答复停止委托。\n{result}"
+            kind = "status"
         elif status in ("interrupted", "failed"):
             label = "工作已暂停" if status == "interrupted" else "执行遇到了问题"
             body = f"{label}。\n{result}" if source == "web" else f"{label} (`{goal['id']}`)\n\n{result}"
             kind = "status" if status == "interrupted" else "error"
         else:
             return
-        self.kernel._emit_outbound(
-            OutboundMessage(
-                target_adapter=source,
-                channel_id=str(goal.get("channel_id") or f"{source}:{self.kernel.config.chief.id}"),
-                seat_id=self.kernel.config.chief.id,
-                seat_name=self.kernel.config.chief.name,
-                text=body,
-                task_id=goal["id"],
-                kind=kind,
-            )
+        return OutboundMessage(
+            target_adapter=source,
+            channel_id=str(goal.get("channel_id") or f"{source}:{self.kernel.config.chief.id}"),
+            seat_id=self.kernel.config.chief.id,
+            seat_name=self.kernel.config.chief.name,
+            text=body,
+            task_id=goal["id"],
+            kind=kind,
         )
 
     def create(self, brief: str, boundary: str = "", *, source="web", channel_id="web:goals", request_id=""):
@@ -402,21 +407,20 @@ class GoalEngine:
                 self.kernel.dispatch_decision_continuations()
             except Exception:
                 logging.exception("Could not dispatch pending decision continuation")
-            for snapshot in reversed(self.store.list_goals(("queued", "working", "waiting"))):
+            for goal_id in self.store.schedulable_goal_ids():
                 if self.closing.is_set():
                     return
                 launch_plan = None
                 with self.lock:
                     if self.closing.is_set():
                         return
-                    goal = self.store.get_goal(snapshot["id"])
+                    goal = self.store.get_goal(goal_id)
                     try:
                         launch_plan = self._advance_locked(goal)
                     except Exception as exc:
                         logging.exception("Could not advance goal %s", goal["id"])
                         goal.update(status="failed", result=str(exc))
-                        self._save(goal)
-                        self._notify_result(goal)
+                        self._save(goal, notify=True)
                 if launch_plan is not None:
                     self._submit_launch(launch_plan)
             self.wake.wait(0.5)
@@ -433,7 +437,7 @@ class GoalEngine:
             _gid, seat, session, _prompt, _job_snap, _finished = launch_plan
             self.kernel.abort_reserved_goal_turn(seat.id, session, "Goal engine is stopping")
 
-    def _notify_waiting(self, goal: Dict[str, Any], request: Dict[str, Any]) -> None:
+    def _waiting_message(self, goal: Dict[str, Any], request: Dict[str, Any]) -> Optional[OutboundMessage]:
         source = str(goal.get("source") or "web")
         if source in ("kernel", "internal") or (source == "web" and goal.get("channel_id") == "web:goals"):
             return
@@ -448,17 +452,15 @@ class GoalEngine:
         if source != "web":
             lines.append(f"\n回复 `/approve {request['id']}` 采用建议，"
                          f"`/approve {request['id']} <说明>` 自定义答复，或 `/reject {request['id']} <原因>` 拒绝。")
-        self.kernel._emit_outbound(
-            OutboundMessage(
-                target_adapter=source,
-                channel_id=str(goal.get("channel_id") or f"{source}:{self.kernel.config.chief.id}"),
-                seat_id=self.kernel.config.chief.id,
-                seat_name=self.kernel.config.chief.name,
-                text="\n".join(lines),
-                task_id=goal["id"],
-                kind="decision",
-                metadata={"decision_id": request["id"]},
-            )
+        return OutboundMessage(
+            target_adapter=source,
+            channel_id=str(goal.get("channel_id") or f"{source}:{self.kernel.config.chief.id}"),
+            seat_id=self.kernel.config.chief.id,
+            seat_name=self.kernel.config.chief.name,
+            text="\n".join(lines),
+            task_id=goal["id"],
+            kind="decision",
+            metadata={"decision_id": request["id"]},
         )
 
     def _advance_locked(self, goal: Dict[str, Any]) -> Optional[Tuple[Any, ...]]:
@@ -469,21 +471,24 @@ class GoalEngine:
             item = self.store.get_decision(request["id"])
             if not item:
                 # The goal was committed before publication. Restart can safely finish publication once.
+                message = self._waiting_message(goal, request)
                 self.kernel.decisions.ask_l2(
+                    message=message,
                     decision_id=request["id"], title=request["question"], question=request["question"],
                     recommend=request["recommend"], alternatives=request.get("alternatives", ""),
                     context=goal["brief"], source_seat=self.kernel.config.chief.id,
                     links=[{"goal_id": goal["id"], "kind": request["kind"]}]
                           + ([request["config_change"]] if "config_change" in request else []),
                 )
-                self._notify_waiting(goal, request)
+                if message:
+                    self.kernel._publish_outbound(message)
             elif item.status != "pending":
                 request.update(status=item.status, resolution=item.resolution)
                 if item.status == "rejected":
                     goal.update(status="rejected", result=item.resolution)
                 else:
                     goal["status"] = "queued"
-                self._save(goal)
+                self._save(goal, notify=item.status == "rejected")
             return None
 
         if goal["status"] == "queued":
@@ -531,8 +536,7 @@ class GoalEngine:
             turns = goal.get("planning_turns", 0)
             if turns >= limit:
                 goal.update(status="interrupted", result=f"已达到 {limit} 轮规划上限，可核查工件后继续。")
-                self._save(goal)
-                self._notify_result(goal)
+                self._save(goal, notify=True)
                 return None
             goal.update(status="running", active_run=tid, planning_turns=turns + 1)
             title = goal["brief"][:80]
@@ -583,9 +587,7 @@ class GoalEngine:
                                 })
                 else:
                     return
-                self._save(latest)
-                if terminal_notify:
-                    self._notify_result(latest)
+                self._save(latest, notify=terminal_notify)
 
         session = self.kernel.reserve_goal_turn(seat, tid, gid, title, finished, planner=job is None)
         job_snap = dict(job) if job is not None else None

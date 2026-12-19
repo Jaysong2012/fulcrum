@@ -111,7 +111,7 @@
 
   function renderSidebar() {
     $("node-name").textContent = state.fleet.node_name || "local";
-    const pending = state.decisions.filter((d) => d.status === "pending").length;
+    const pending = state.fleet.pending_decisions_count;
     const badge = $("badge-decisions");
     badge.textContent = String(pending);
     badge.classList.toggle("hidden", pending === 0);
@@ -262,11 +262,12 @@
   let goalsFetch = 0;
   async function refreshGoals() {
     const seq = ++goalsFetch;
+    const revision = goalRevision;
     const data = await api(`/api/goals?offset=${state.goalsOffset}`);
     if (seq !== goalsFetch) return;
     state.goals = data.goals;
     state.moreGoals = data.has_more;
-    state.activeGoals = data.active;
+    if (revision === goalRevision) state.activeGoals = data.active;
     renderSidebar();
     if (state.view === "goals") renderGoals();
   }
@@ -813,16 +814,22 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
     }
   }
 
+  let overviewRequest = 0;
+  let goalRevision = 0;
   async function loadOverview() {
+    const request = ++overviewRequest;
+    const revision = goalRevision;
+    const page = goalsFetch;
     const data = await api("/api/overview");
+    if (request !== overviewRequest) return;
     state.preflight = data.preflight || state.preflight;
     state.fleet = data.fleet;
     state.activeSeatId = state.preflight.settings.chief.id;
     $("chat-input").disabled = !state.preflight.ready;
     $("chat-send").disabled = !state.preflight.ready || sending;
-    state.activeGoals = data.fleet.active_goals_count + data.fleet.waiting_goals_count;
+    if (revision === goalRevision) state.activeGoals = data.fleet.active_goals_count + data.fleet.waiting_goals_count;
     state.decisions = data.decisions || [];
-    if (!state.goalsOffset) {
+    if (!state.goalsOffset && page === goalsFetch && revision === goalRevision) {
       state.goals = data.goals || [];
       state.moreGoals = data.has_more;
     }
@@ -838,6 +845,22 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
     if (state.view === "gateway") renderGateway(state.fleet.gateway);
     if (state.view === "setup" && !state.settingsDirty) renderSetup();
   }
+
+  function batchRefresh(refresh) {
+    let scheduled = false;
+    return () => {
+      if (scheduled) return;
+      scheduled = true;
+      setTimeout(() => {
+        scheduled = false;
+        refresh().catch(console.error);
+      }, 100);
+    };
+  }
+  const scheduleGoalRefresh = batchRefresh(async () => {
+    if (state.view === "goals") await refreshGoals();
+  });
+  const scheduleOverview = batchRefresh(loadOverview);
 
   function connectSSE() {
     if (state.sse) state.sse.close();
@@ -858,7 +881,10 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
       const { topic, data } = msg;
       if (topic === "seat.updated" || topic === "goal.updated") scheduleWorktreeRefresh();
       if (topic === "goal.updated") {
-        refreshGoals().catch(console.error);
+        goalRevision++;
+        state.activeGoals = data.active;
+        renderSidebar();
+        if (state.view === "goals") scheduleGoalRefresh();
       } else if (topic === "stream.event" && data) {
         state.stream.push(data);
         if (state.stream.length > 200) state.stream.shift();
@@ -891,7 +917,7 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
         topic === "preflight.updated" ||
         topic === "fleet.updated"
       ) {
-        loadOverview().catch(() => {});
+        scheduleOverview();
       }
     };
   }

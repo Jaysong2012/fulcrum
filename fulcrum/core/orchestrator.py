@@ -179,7 +179,7 @@ class FulcrumKernel:
 
     def _format_chief_live_digest(self) -> str:
         goals = self.store.list_goals(limit=8)
-        pending = self.decisions.list_decisions(status="pending")[:8]
+        pending = self.store.list_decisions(status="pending", limit=8)
         if not goals and not pending:
             return "\n\nLive Kernel State Snapshot: no goals or pending decisions."
         lines = ["\n\nLive Kernel State Snapshot (use when owner asks about progress):"]
@@ -231,6 +231,7 @@ class FulcrumKernel:
             "1. For read-only investigation, Q&A, log analysis, or docs, operate directly without creating git worktrees.\n"
             "2. Before editing any git repository, create an isolated worktree via:\n"
             f"   `python3 -m fulcrum --config \"{self.config.config_path}\" worktree --task-id {task_id} --repo <repo_name> --branch feat/<name>`\n"
+            "   Run edits and verification in the returned worktree_path. The current CLI process keeps its original cwd.\n"
             "   Never mutate the main workspace checkout or push directly to main/master.\n"
             "3. Never block waiting on interactive terminal prompts. If blocked on an ambiguous L2 trade-off, state verified facts and options clearly.\n"
             "4. Never leak secrets or credentials. Report exact file paths, line numbers, test counts, and commit SHAs."
@@ -246,7 +247,7 @@ class FulcrumKernel:
         if not text:
             return {"ok": False, "error": "empty_message"}
 
-        self.store.append_message(
+        inserted = self.store.append_message(
             message_id=msg.message_id,
             direction="in",
             source=msg.source,
@@ -258,6 +259,8 @@ class FulcrumKernel:
             metadata=msg.metadata,
             created_at=msg.created_at,
         )
+        if not inserted:
+            return {"ok": True, "mode": "duplicate", "message_id": msg.message_id}
         self.event_bus.publish(
             "message.inbound",
             {
@@ -460,6 +463,7 @@ class FulcrumKernel:
         task_id: str = "",
         continuation_id: str = "",
         owner_request: str = "",
+        _queued: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         seat = self.config.get_seat(seat_id)
         if not seat:
@@ -467,6 +471,13 @@ class FulcrumKernel:
 
         ch = channel_id or f"seat:{seat.id}"
         with self._dispatch_lock:
+            if self._closing:
+                return {"ok": False, "error": "kernel_stopping"}
+            pending = self._pending_by_seat[seat.id]
+            if _queued is not None:
+                if not pending or pending[0] is not _queued:
+                    return {"ok": False, "error": "queue_cancelled"}
+                pending.popleft()
             if self.reload_requested.is_set():
                 return {"ok": False, "error": "reloading_configuration"}
             if continuation_id and not self.seat_available(seat.id):
@@ -474,57 +485,50 @@ class FulcrumKernel:
             # Strict session isolation: when seat is currently executing a different channel or non-conversational
             # work order, NEVER hijack/cross-contaminate that active session — enqueue cleanly in FIFO order.
             active_rec = self._active_session_by_seat.get(seat.id)
-            if active_rec is not None:
-                same_explicit = bool(task_id and active_rec.task_id == task_id)
-                same_conv_channel = (
-                    active_rec.source_adapter == source_adapter
-                    and active_rec.conversational == conversational
-                    and (not ch or not active_rec.channel_id or active_rec.channel_id == ch)
-                )
-                can_inject = (self.runtime.is_seat_busy(seat.id)
-                              and not seat.is_chief
-                              and effective_runtime_provider(self.config, seat) != "codex"
-                              and (same_explicit or same_conv_channel))
-                if active_rec.sticky_closed or not can_inject:
-                    self._pending_by_seat[seat.id].append(
-                        {
-                            "seat_id": seat.id,
-                            "prompt": prompt,
-                            "source_adapter": source_adapter,
-                            "channel_id": ch,
-                            "reply_to": reply_to,
-                            "conversational": conversational,
-                            "callback_chief": callback_chief,
-                            "task_id": task_id,
-                            "owner_request": owner_request,
-                        }
-                    )
-                    qlen = len(self._pending_by_seat[seat.id])
-                    self.event_bus.publish("seat.updated", self.seat_snapshot(seat.id))
-                    self._emit_outbound(
-                        OutboundMessage(
-                            target_adapter=source_adapter,
-                            channel_id=ch,
-                            seat_id=seat.id,
-                            seat_name=seat.name,
-                            text=(
-                                "已收到，我处理完当前工作就接着看。" if source_adapter == "web" and seat.is_chief else
-                                f"⏳ **{seat.name}** is currently busy on `{active_rec.task_id}` "
-                                f"({active_rec.title}). Your message has been queued (#{qlen}) in its own "
-                                "isolated session and will run automatically next."
-                            ),
-                            reply_to=reply_to,
-                            kind="status",
-                        )
-                    )
-                    return {
-                        "ok": True,
-                        "mode": "queued",
+            can_inject = (
+                active_rec and not active_rec.sticky_closed and not active_rec.worktrees and not pending and not seat.is_chief
+                and active_rec.source_adapter == source_adapter and active_rec.channel_id == ch
+                and active_rec.conversational == conversational and (not task_id or active_rec.task_id == task_id)
+                and effective_runtime_provider(self.config, seat) != "codex" and self.runtime.is_seat_busy(seat.id)
+            )
+            if (active_rec and not can_inject) or (pending and _queued is None):
+                pending.append(
+                    {
                         "seat_id": seat.id,
-                        "seat_name": seat.name,
-                        "queue_position": qlen,
-                        "active_task_id": active_rec.task_id,
+                        "prompt": prompt,
+                        "source_adapter": source_adapter,
+                        "channel_id": ch,
+                        "reply_to": reply_to,
+                        "conversational": conversational,
+                        "callback_chief": callback_chief,
+                        "task_id": task_id,
+                        "owner_request": owner_request,
                     }
+                )
+                qlen = len(pending)
+                self.event_bus.publish("seat.updated", self.seat_snapshot(seat.id))
+                self._emit_outbound(
+                    OutboundMessage(
+                        target_adapter=source_adapter,
+                        channel_id=ch,
+                        seat_id=seat.id,
+                        seat_name=seat.name,
+                        text=(
+                            "已收到，我处理完当前工作就接着看。" if source_adapter == "web" and seat.is_chief else
+                            f"**{seat.name}** 已收到，当前排在第 {qlen} 位。"
+                        ),
+                        reply_to=reply_to,
+                        kind="status",
+                    )
+                )
+                return {
+                    "ok": True,
+                    "mode": "queued",
+                    "seat_id": seat.id,
+                    "seat_name": seat.name,
+                    "queue_position": qlen,
+                    "active_task_id": active_rec.task_id if active_rec else "",
+                }
 
             if active_rec is not None:
                 session, carryover = active_rec, ""
@@ -553,13 +557,7 @@ class FulcrumKernel:
             self._active_session_by_seat[seat.id] = session
 
         final_prompt = f"{carryover}{prompt}" if carryover else prompt
-        work_dir = self.config.workspace_for(seat)
-        if session.worktrees:
-            first_wt = next(iter(session.worktrees.values()))
-            if first_wt.get("worktree_path") and os.path.isdir(first_wt["worktree_path"]):
-                work_dir = first_wt["worktree_path"]
-
-        return self._run_session(seat, session, final_prompt, work_dir=work_dir, reply_to=reply_to, owner_request=owner_request)
+        return self._run_session(seat, session, final_prompt, work_dir=paths[0], reply_to=reply_to, owner_request=owner_request)
 
     def _resolve_sticky_session(
         self,
@@ -586,31 +584,9 @@ class FulcrumKernel:
         max_turns = int(self.config.runtime.get("max_turns", 35))
         now = time.time()
 
-        recent_list = [] if fresh else self.store.list_sessions(seat_id=seat.id, limit=10)
-        # 1. If currently running, ONLY live_inject into an active session matching both type and channel_id
-        for rec in recent_list:
-            if rec.source_adapter != source_adapter:
-                continue
-            if not rec.sticky_closed and rec.status in ACTIVE_STATUSES and self.runtime.is_seat_busy(seat.id):
-                if rec.conversational != conversational:
-                    continue
-                if channel_id and rec.channel_id and rec.channel_id != channel_id:
-                    continue
-                return rec, ""
-
-        # 2. Match latest sticky conversational session on the same channel (never hijack closed work orders)
         carryover = ""
-        for rec in recent_list:
-            if rec.source_adapter != source_adapter:
-                continue
-            if conversational and not rec.conversational:
-                continue
-            if channel_id and rec.channel_id and rec.channel_id != channel_id:
-                continue
-            if rec.sticky_closed or rec.status == "stopped":
-                break
-            if now - rec.updated_at > sticky_window:
-                break
+        rec = None if fresh else self.store.latest_channel_session(seat.id, source_adapter, channel_id, conversational)
+        if rec and not rec.sticky_closed and rec.status != "stopped" and now - rec.updated_at <= sticky_window:
             run_dir = os.path.join(self.config.tasks_dir, rec.task_id)
             cwd = next((w["worktree_path"] for w in rec.worktrees.values()), self.config.workspace_for(seat))
             sz_mb = max(claude_session_size_mb(path, rec.session_id) for path in (cwd, run_dir))
@@ -627,12 +603,12 @@ class FulcrumKernel:
                         f"[Auto-rotated carryover from session `{rec.task_id}`]:\n"
                         f"{rec.last_result_preview[:900]}\n\n"
                     )
-                break
-            return rec, ""
+            else:
+                return rec, ""
 
         # 3. Create clean fresh session
         title = " ".join((prompt.splitlines() or [prompt])[0].split())[:48] or f"{seat.name} session"
-        tid = f"chat-{seat.id.lower()}-{time.strftime('%m%d-%H%M%S')}-{uuid.uuid4().hex[:3]}"
+        tid = f"chat-{seat.id.lower()}-{time.strftime('%m%d-%H%M%S')}-{uuid.uuid4().hex}"
         fresh = SessionRecord(
             task_id=tid,
             seat_id=seat.id,
@@ -681,29 +657,41 @@ class FulcrumKernel:
         return self._run_session(seat, session, prompt, work_dir=work_dir, charter=charter)
 
     def abort_reserved_goal_turn(self, seat_id: str, session: SessionRecord, error_text: str) -> None:
-        next_queued: Optional[Dict[str, Any]] = None
         with self._dispatch_lock:
             cur_active = self._active_session_by_seat.get(seat_id)
             if cur_active is not session or session.status == "interrupted":
                 return
             self._active_session_by_seat.pop(seat_id, None)
-            if self._pending_by_seat[seat_id]:
-                next_queued = self._pending_by_seat[seat_id].popleft()
+            session.status = "failed"
+            session.last_step = f"Failed: {error_text[:70]}"
+            session.updated_at = time.time()
+            self.store.upsert_session(session)
+            self._start_next_queued(seat_id)
             goal_cb = self._goal_callbacks.pop(session.task_id, None)
-        session.status = "failed"
-        session.last_step = f"Failed: {error_text[:70]}"
-        session.updated_at = time.time()
-        self.store.upsert_session(session)
         self.event_bus.publish("seat.updated", self.seat_snapshot(seat_id))
         if goal_cb:
             goal_cb(error_text, True)
-        if next_queued is not None:
-            threading.Thread(
-                target=self.submit_to_seat,
-                kwargs=next_queued,
-                daemon=True,
-                name=f"fulcrum-drain-{seat_id}",
-            ).start()
+
+    def _start_next_queued(self, seat_id: str) -> None:
+        # Keep the head reserved until its thread holds the dispatch lock. Stop can still cancel it.
+        pending = self._pending_by_seat[seat_id]
+        if pending and not self._closing:
+            head = pending[0]
+            threading.Thread(target=self._dispatch_queued, kwargs={"head": head},
+                             daemon=True, name=f"fulcrum-drain-{seat_id}").start()
+
+    def _dispatch_queued(self, head: Dict[str, Any]) -> None:
+        try:
+            result = self.submit_to_seat(**head, _queued=head)
+        except (KeyError, ValueError, OSError) as exc:
+            result = {"error": str(exc)}
+        if result.get("ok") or result.get("error") in ("queue_cancelled", "kernel_stopping", "reloading_configuration"):
+            return
+        # A failure before reservation has no completion callback to release the following message.
+        if "task_id" not in result:
+            with self._dispatch_lock:
+                if not self._closing and head["seat_id"] not in self._active_session_by_seat:
+                    self._start_next_queued(head["seat_id"])
 
     def run_goal_turn(self, seat, task_id, goal_id, title, prompt, work_dir, worktrees, finished, charter):
         with self._dispatch_lock:
@@ -769,10 +757,7 @@ class FulcrumKernel:
                 finally:
                     if self._active_session_by_seat.get(seat.id) is done_session:
                         self._active_session_by_seat.pop(seat.id)
-                        pending = self._pending_by_seat[seat.id]
-                        if pending:
-                            threading.Thread(target=self.submit_to_seat, kwargs=pending.popleft(), daemon=True,
-                                             name=f"fulcrum-drain-{seat.id}").start()
+                        self._start_next_queued(seat.id)
                     self.event_bus.publish("seat.updated", self.seat_snapshot(seat.id))
             if goal_callback:
                 goal_callback(safe_text, is_error)
@@ -950,15 +935,14 @@ class FulcrumKernel:
                 # A reader may have completed while pause waited for submit to register.
                 session.status = "interrupted"
                 self.store.upsert_session(session)
-                pending = self._pending_by_seat[seat_id]
-                if pending:
-                    threading.Thread(target=self.submit_to_seat, kwargs=pending.popleft(), daemon=True).start()
+                self._start_next_queued(seat_id)
             self.runtime.stop_seat(seat_id)
         self.event_bus.publish("seat.updated", self.seat_snapshot(seat_id))
 
     def stop_seat(self, seat_id: str) -> bool:
         with self._dispatch_lock:
             active = self._active_session_by_seat.get(seat_id)
+            queued = bool(self._pending_by_seat[seat_id])
             self._pending_by_seat[seat_id].clear()
         if active and active.source_adapter == "kernel":
             self.goals.pause(active.channel_id)
@@ -974,24 +958,41 @@ class FulcrumKernel:
                         self.store.upsert_session(rec)
             stopped = self.runtime.stop_seat(seat_id)
         self.event_bus.publish("seat.updated", self.seat_snapshot(seat_id))
-        return stopped or active is not None
+        return stopped or active is not None or queued
 
-    def reset_seat_session(self, seat_id: str, channel_id: str = "") -> None:
-        self.stop_seat(seat_id)
-        self.store.mark_seat_sessions_closed(seat_id, channel_id=channel_id)
+    def reset_seat_session(self, seat_id: str, channel_id: str = "", *, source: str = "") -> None:
+        if not source:
+            self.stop_seat(seat_id)
+        with self._dispatch_lock:
+            active = self._active_session_by_seat.get(seat_id)
+            if active and (not source or (active.conversational and active.source_adapter == source
+                                           and active.channel_id == channel_id)):
+                active.sticky_closed = True
+            self.store.mark_seat_sessions_closed(seat_id, channel_id, source=source)
         self.event_bus.publish("seat.updated", self.seat_snapshot(seat_id))
 
     def attach_worktree(self, task_id: str, repo: str, branch: str = "") -> Dict[str, str]:
-        rec = self.store.get_session(task_id)
-        if not rec:
-            raise KeyError(f"Task session not found: {task_id}")
-        seat = self.config.get_seat(rec.seat_id) or self.config.chief
-        rpath, wt_path, br = self.worktrees_for(seat).prepare(task_id, repo, branch)
-        rname = os.path.basename(rpath)
-        rec.worktrees[rname] = {"repo_path": rpath, "worktree_path": wt_path, "branch": br}
-        rec.updated_at = time.time()
-        self.store.upsert_session(rec)
-        self.event_bus.publish("seat.updated", self.seat_snapshot(rec.seat_id))
+        with self._worktree_lock:
+            rec = self.store.get_session(task_id)
+            seat = self.config.get_seat(rec.seat_id) if rec else None
+            manager = self.worktrees_for(seat) if seat else self.worktrees
+            try:
+                repo_path = manager.resolve_repo(repo)
+            except FileNotFoundError:
+                repo_path = self.worktrees.resolve_repo(repo)
+            rpath, wt_path, br = manager.prepare(task_id, repo_path, branch)
+            rname = os.path.basename(rpath)
+            with self._dispatch_lock:
+                rec = self.store.get_session(task_id)
+                if rec:
+                    active = self._active_session_by_seat.get(rec.seat_id)
+                    if active and active.task_id == task_id:
+                        rec = active
+                    rec.worktrees[rname] = {"repo_path": rpath, "worktree_path": wt_path, "branch": br}
+                    rec.updated_at = time.time()
+                    self.store.upsert_session(rec)
+        if rec:
+            self.event_bus.publish("seat.updated", self.seat_snapshot(rec.seat_id))
         return {"repo": rname, "worktree_path": wt_path, "branch": br}
 
     def list_worktrees(self) -> List[Dict[str, Any]]:
@@ -1033,8 +1034,9 @@ class FulcrumKernel:
                 self._removing_worktrees.update(paths)
             try:
                 self.worktrees.cleanup(task_id, wt_map, force=force)
-                if rec:
+                if rec and wt_map:
                     rec.worktrees = {}
+                    rec.sticky_closed = True
                     rec.updated_at = time.time()
                     self.store.upsert_session(rec)
                     self.event_bus.publish("seat.updated", self.seat_snapshot(rec.seat_id))
@@ -1103,9 +1105,9 @@ class FulcrumKernel:
     def update_settings(self, **kwargs) -> Dict[str, Any]:
         return self.config_service.update_settings(**kwargs)
 
-    def fleet_snapshot(self) -> Dict[str, Any]:
-        pf = self.preflight()
-        counts = self.store.goal_counts()
+    def fleet_snapshot(self, preflight: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        pf = preflight if preflight is not None else self.preflight()
+        counts = self.store.goal_counts(active_only=True)
         active_goals = sum(counts.get(status, 0) for status in ("queued", "running", "working"))
         waiting_goals = counts.get("waiting", 0)
         return {
@@ -1113,7 +1115,7 @@ class FulcrumKernel:
             "ready": pf["ready"],
             "missing": pf["missing"],
             "seats": [self.seat_snapshot(s.id) for s in self.config.all_seats()],
-            "pending_decisions_count": len(self.decisions.list_decisions(status="pending")),
+            "pending_decisions_count": self.store.pending_decision_count(),
             "active_goals_count": active_goals,
             "waiting_goals_count": waiting_goals,
             "gateway": self.gateway.status_dict(do_live_probe=False),
@@ -1132,21 +1134,11 @@ class FulcrumKernel:
     # ── Outbound Broadcast Helpers ────────────────────────────────────────────
 
     def _emit_outbound(self, msg: OutboundMessage, internal: bool = False) -> None:
-        self.store.append_message(
-            message_id=msg.message_id,
-            direction="out",
-            source=msg.target_adapter,
-            channel_id=msg.channel_id,
-            seat_id=msg.seat_id,
-            sender_name=msg.seat_name,
-            text=msg.text,
-            task_id=msg.task_id,
-            kind=msg.kind,
-            reply_to=msg.reply_to,
-            metadata=msg.metadata,
-            created_at=msg.created_at,
-        )
-        if internal or msg.target_adapter == "internal":
+        if self.store.append_outbound(msg) and not internal:
+            self._publish_outbound(msg)
+
+    def _publish_outbound(self, msg: OutboundMessage) -> None:
+        if msg.target_adapter == "internal":
             return
         self.event_bus.publish("message.outbound", msg.to_dict())
         adapter = self._adapters.get(msg.target_adapter)

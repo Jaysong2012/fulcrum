@@ -43,9 +43,9 @@ As local coding CLIs become capable autonomous executors, the primary bottleneck
 
 The diagram uses the default time and size limits.
 
-- **Work orders.** A dispatched task has `conversational=False`. A chat arriving while that task is busy queues on the seat.
-- Outbound adapter calls run in order on a dedicated thread per channel. Messages and decisions reach SQLite before delivery. A slow transport can delay its own deliveries. Live telemetry can be dropped under backlog.
-- **Channel matching.** The orchestrator looks for reusable conversations by seat and channel ID. Adapters sharing a kernel should use distinct channel IDs.
+- **Work orders.** A dispatched task has `conversational=False`. A chat arriving while that task is busy queues on the seat. Follow-ups to a running session with attached worktrees also queue so an active CLI can finish in its original directory. The next turn uses the bound worktree.
+- Outbound adapter calls run in order on a dedicated thread per channel. A goal’s decision card and its chat message commit in one SQLite transaction. A terminal goal and its delivery message also commit together. Web can recover both from history after a restart. External adapter delivery uses an in-memory queue. A slow transport can delay its own deliveries. Live telemetry can be dropped under backlog.
+- **Channel matching.** SQLite finds the latest session for the seat, adapter, channel ID and conversation type. A chat `/new` seals that conversation. Adapters should supply globally unique message IDs so a repeated delivery can be acknowledged without repeating the command.
 - **Follow-ups.** When a Claude result supplies `queued_turn_count`, the driver uses it to update the number of in-flight turns. Codex queues follow-ups and attempts to resume using the saved thread ID.
 
 ---
@@ -57,7 +57,7 @@ Each gateway declares the native protocols it serves in `protocols`. Messages ma
 - **Error detection.** The drivers look for rate-limit, server and connection errors reported by the CLI. The Claude driver also recognizes certain synthetic message IDs and known quota banners in short successful responses.
 - **Cooldown.** Automatic mode selects a protocol-compatible alternative from the ordered pool when a failure is recognized. An hourly-quota signal sets cooldown to the later of two minutes from detection and 15 seconds past the next hour. Gateway selection can probe a higher-priority endpoint after cooldown.
 - A manual pin applies to the protocols supported by that gateway. Status shows the selected endpoint and mode for each runtime.
-- **Retry.** A runtime can retry a turn once after a gateway switch. Claude can resume if it finds the saved transcript and includes a continuation instruction after a mid-turn interruption. Codex starts a fresh turn on failover.
+- **Retry.** A runtime can retry a turn once after a gateway switch. Claude can resume if it finds the saved transcript and includes a continuation instruction after a mid-turn interruption. Codex resumes the saved thread when one is available. After observed tool use, either driver requires a resumable session for automatic failover. A failed or truncated Codex stream preserves partial output. Delivery requires a successful exit and a `turn.completed` event.
 
 ---
 

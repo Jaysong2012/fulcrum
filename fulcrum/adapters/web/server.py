@@ -219,8 +219,7 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                 return
         if path == "/api/goals":
             goals = k.store.list_goals(limit=limit + 1, offset=offset)
-            counts = k.store.goal_counts()
-            active = sum(counts.get(status, 0) for status in ("queued", "running", "working", "waiting"))
+            active = sum(k.store.goal_counts(active_only=True).values())
             self._send_json({"goals": goals[:limit], "has_more": len(goals) > limit, "active": active})
             return
         if resource == "goals" and action is None:
@@ -237,10 +236,11 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/overview":
             goals = k.store.list_goals(limit=31)
+            pf = k.preflight()
             self._send_json(
                 {
-                    "preflight": k.preflight(),
-                    "fleet": k.fleet_snapshot(),
+                    "preflight": pf,
+                    "fleet": k.fleet_snapshot(pf),
                     "decisions": [d.to_dict() for d in k.decisions.list_decisions()],
                     "audits": [a.to_dict() for a in k.decisions.list_audits(limit=60)],
                     "goals": goals[:30], "has_more": len(goals) > 30,
@@ -335,6 +335,15 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(res)
                 return
 
+            if resource == "worktrees" and action is None:
+                try:
+                    attached = k.attach_worktree(item_id, str(body.get("repo") or ""), str(body.get("branch") or ""))
+                except FileNotFoundError as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+                    return
+                self._send_json({"ok": True, **attached})
+                return
+
             if path == "/api/dispatch":
                 title = str(body.get("title") or "").strip()
                 prompt = str(body.get("prompt") or "").strip()
@@ -423,7 +432,7 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/setup":
                 pf = k.quick_setup(str(body.get("base_url") or ""), str(body.get("api_key") or ""),
                                    str(body.get("model") or ""), body.get("protocols"))
-                self._send_json({"preflight": pf, "fleet": k.fleet_snapshot()})
+                self._send_json({"preflight": pf, "fleet": k.fleet_snapshot(pf)})
                 return
 
             if path == "/api/settings":
@@ -442,7 +451,7 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                     chief_name=body.get("chief_name"),
                     create_workspace_dir=bool(body.get("create_workspace_dir", False)),
                 )
-                self._send_json({"ok": True, "preflight": pf, "fleet": k.fleet_snapshot()})
+                self._send_json({"ok": True, "preflight": pf, "fleet": k.fleet_snapshot(pf)})
                 return
 
             if path == "/api/gateways":

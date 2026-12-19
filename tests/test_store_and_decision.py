@@ -1,13 +1,14 @@
 """Unit tests for SQLite WAL StateStore and L1/L2 DecisionCenter."""
 
 import os
+import sqlite3
 import tempfile
 import unittest
 
 from fulcrum.core.decision import DecisionCenter
 from fulcrum.core.event_bus import EventBus
 from fulcrum.core.store import StateStore
-from fulcrum.core.types import SessionRecord
+from fulcrum.core.types import DecisionItem, OutboundMessage, SessionRecord
 
 
 class TestStoreAndDecisionCenter(unittest.TestCase):
@@ -52,6 +53,36 @@ class TestStoreAndDecisionCenter(unittest.TestCase):
             self.assertEqual(len(dc.list_audits()), 2)
 
             store.close()
+
+    def test_goal_and_decision_roll_back_if_chat_receipt_cannot_be_saved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StateStore(os.path.join(tmp, "db"))
+            self.addCleanup(store.close)
+            goal = {"id": "goal", "status": "working"}
+            store.save_goal(goal)
+            message = OutboundMessage("web", "web:chief", "chief", "assistant", "finished")
+            goal["status"] = "completed"
+            # Exercise a failure in the second write, after the state row has been updated.
+            with store._conn:
+                store._conn.execute("CREATE TRIGGER fail_receipt BEFORE INSERT ON messages "
+                                    "BEGIN SELECT RAISE(ABORT, 'disk fixture'); END")
+            with self.assertRaises(sqlite3.IntegrityError):
+                store.save_goal(goal, message=message)
+            self.assertEqual(store.get_goal("goal")["status"], "working")
+            item = DecisionItem("decision", "choice", "proceed?", "yes")
+            with self.assertRaises(sqlite3.IntegrityError):
+                store.upsert_decision(item, create_only=True, message=message)
+            self.assertIsNone(store.get_decision("decision"))
+
+    def test_pending_count_exceeds_display_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StateStore(os.path.join(tmp, "db"))
+            self.addCleanup(store.close)
+            for i in range(105):
+                store.upsert_decision(DecisionItem(str(i), "choose", "proceed?", "yes"))
+            self.assertEqual(store.pending_decision_count(), 105)
+            self.assertEqual(len(store.list_decisions(status="pending")), 100)
+            self.assertIn("105 项", DecisionCenter(store, EventBus()).format_todo_markdown())
 
     def test_session_recovery_after_restart(self):
         with tempfile.TemporaryDirectory() as tmp:

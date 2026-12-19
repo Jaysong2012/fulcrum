@@ -125,6 +125,76 @@ class TestOrchestrator(unittest.TestCase):
 
             kernel.stop()
 
+    def test_chat_resume_survives_other_channels_and_missing_bound_worktree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "config.json")
+            write_json_secure(path, {"data_dir": tmp, "workspace_root": tmp})
+            runtime = FakeRuntime()
+            kernel = FulcrumKernel(load_config(path), runtime=runtime)
+            try:
+                def chat(channel, **kwargs):
+                    return kernel.submit_to_seat(seat_id="A", channel_id=channel, prompt="follow up", **kwargs)
+                first = chat("original")["task_id"]
+                for i in range(12):
+                    chat(f"other-{i}")
+                self.assertEqual(chat("original")["task_id"], first)
+                self.assertNotEqual(chat("original", conversational=False)["task_id"], first)
+                session = kernel.store.get_session(first)
+                session.worktrees["repo"] = {"worktree_path": os.path.join(tmp, "missing")}
+                kernel.store.upsert_session(session)
+                n = len(runtime.calls)
+                self.assertFalse(chat("original")["ok"])
+                self.assertEqual(len(runtime.calls), n)
+                self.assertEqual(kernel.store.get_session(first).status, "failed")
+                self.assertTrue(kernel.seat_available("A"))
+            finally:
+                kernel.stop()
+
+    def test_queued_handoff_respects_stop_and_new_arrivals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "config.json")
+            write_json_secure(path, {"data_dir": tmp, "workspace_root": tmp})
+            kernel = FulcrumKernel(load_config(path), runtime=FakeRuntime())
+            try:
+                with mock.patch.object(kernel.runtime, "submit", return_value="spawn") as launch:
+                    kernel.submit_to_seat(seat_id="A", prompt="work", channel_id="one")
+                    turn = launch.call_args.kwargs
+                self.assertEqual(kernel.submit_to_seat(seat_id="A", channel_id="two", prompt="queued")["mode"], "queued")
+                # Hold the handoff thread until a new message and /stop have both arrived.
+                with mock.patch("fulcrum.core.orchestrator.threading.Thread") as handoff:
+                    turn["session"].status = "done"
+                    turn["on_complete"](turn["session"], "done", False)
+                    drain = handoff.call_args.kwargs
+                self.assertFalse(kernel.seat_available("A"))
+                third = kernel.submit_to_seat(seat_id="A", channel_id="three", prompt="third")
+                self.assertEqual(third["queue_position"], 2)
+                kernel.stop_seat("A")
+                drain["target"](**drain["kwargs"])
+                self.assertFalse(kernel.runtime.calls)
+                self.assertTrue(kernel.seat_available("A"))
+            finally:
+                kernel.stop()
+
+    def test_reset_and_duplicate_inbound_are_scoped_to_the_conversation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "config.json")
+            write_json_secure(path, {"data_dir": tmp, "workspace_root": tmp})
+            kernel = FulcrumKernel(load_config(path), runtime=FakeRuntime())
+            try:
+                def say(source, text):
+                    return kernel.handle_inbound(InboundMessage(source, "shared", text, target_seat="A"))
+                a = say("one", "first")["task_id"]
+                b = say("two", "second")["task_id"]
+                say("one", "/new")
+                self.assertEqual(say("two", "continue")["task_id"], b)
+                self.assertNotEqual(say("one", "fresh")["task_id"], a)
+                msg = InboundMessage("one", "shared", "/goal Review project")
+                kernel.handle_inbound(msg)
+                self.assertEqual(kernel.handle_inbound(msg)["mode"], "duplicate")
+                self.assertEqual(len(kernel.store.list_goals()), 1)
+            finally:
+                kernel.stop()
+
     def test_slow_channel_delivery_does_not_block_seat_scheduling(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "config.json")

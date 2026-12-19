@@ -96,7 +96,15 @@ class WorktreeManager:
         os.makedirs(task_root, mode=0o700, exist_ok=True)
         wt_path = os.path.join(task_root, repo_name)
         if os.path.exists(os.path.join(wt_path, ".git")):
-            actual_br = self._current_branch(wt_path) or branch
+            def common_dir(path):
+                common = os.fsdecode(self._git(path, "rev-parse", "--git-common-dir").rstrip(b"\n"))
+                return os.path.realpath(os.path.join(path, common))
+
+            if common_dir(wt_path) != common_dir(repo_path):
+                raise ValueError(f"Worktree already belongs to a different repository: {wt_path}")
+            actual_br = self._current_branch(wt_path)
+            if not actual_br or actual_br.lower() in self.PROTECTED_BRANCHES or (branch_name and actual_br != branch):
+                raise ValueError(f"Unexpected branch in existing worktree: {actual_br or wt_path}")
             return repo_path, wt_path, actual_br
 
         resolved_base = self._resolve_base_ref(repo_path, base_ref)

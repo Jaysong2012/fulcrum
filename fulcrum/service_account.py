@@ -41,7 +41,7 @@ def enter_service_account(config_path=None, *, initialize=False):
         account = pwd.getpwnam("fulcrum")
     except KeyError:
         if not initialize:
-            return
+            raise ValueError("请先执行 fulcrum init 初始化服务账号，或以普通用户运行该命令。") from None
         useradd = "/usr/sbin/useradd"
         if not os.path.isfile(useradd):
             raise ValueError("请安装系统的 useradd，或使用已有普通账号初始化 Fulcrum。")

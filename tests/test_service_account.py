@@ -16,6 +16,12 @@ class TestServiceAccount(unittest.TestCase):
         lookup.assert_not_called()
         self.assertEqual(dict(os.environ), before)
 
+    def test_root_cli_requires_a_trusted_config_or_service_identity(self):
+        with patch.object(service_account.sys, "platform", "linux"), patch.object(os, "geteuid", return_value=0), \
+             patch.object(os.path, "isfile", return_value=False), patch.object(service_account.pwd, "getpwnam", side_effect=KeyError):
+            with self.assertRaisesRegex(ValueError, "fulcrum init"):
+                service_account.enter_service_account()
+
     def test_first_linux_start_creates_account_then_drops_all_privileges(self):
         account = SimpleNamespace(pw_name="fulcrum", pw_dir="/var/lib/fulcrum", pw_uid=999, pw_gid=998)
         with ExitStack() as stack:

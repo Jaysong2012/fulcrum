@@ -53,7 +53,18 @@ if log_file:
 def emit(obj):
     print(json.dumps(obj, ensure_ascii=False), flush=True)
 
-emit({"type": "thread.started", "thread_id": f"th-{os.getpid()}-{int(time.time()*1000)}"})
+if "NO_THREAD_ID" not in prompt:
+    emit({"type": "thread.started", "thread_id": f"th-{os.getpid()}-{int(time.time()*1000)}"})
+
+if "INTERRUPTED_TOOL" in prompt and "resume" not in argv:
+    emit({"type": "item.completed", "item": {"type": "command_execution", "command": "git status"}})
+    emit({"type": "turn.failed", "error": {"message": "429 rate limit"}})
+    sys.exit(1)
+
+
+if "TRUNCATED_TURN" in prompt:
+    emit({"type": "item.completed", "item": {"type": "agent_message", "text": "partial evidence"}})
+    sys.exit(0)
 
 if "FAIL_AFTER_PROGRESS" in prompt:
     emit({"type": "item.completed", "item": {"type": "agent_message", "text": "Step 1: scanned repository successfully."}})
@@ -100,6 +111,9 @@ for line in sys.stdin:
         continue
     msg = json.loads(line)
     txt = msg.get("message", {}).get("content", "")
+    if "INVALID_STREAM" in txt:
+        print(json.dumps({"type": "assistant", "message": "invalid payload"}), flush=True)
+        break
     print(json.dumps({
         "type": "assistant",
         "message": {"id": "msg_mock_1", "content": [{"type": "text", "text": f"ClaudeReply: {txt[:120]}"}]},
@@ -227,6 +241,46 @@ class TestEndToEndScenarios(unittest.TestCase):
             self.assertTrue(got_cb, "Chief must receive explicit Worker Failed Callback")
         finally:
             kernel.stop()
+
+    def test_incomplete_cli_stream_fails_and_releases_seat(self):
+        for provider, prompt, detail in (("codex", "TRUNCATED_TURN", "turn.completed"),
+                                         ("claude-code", "INVALID_STREAM", "stream")):
+            with self.subTest(provider=provider):
+                kernel = self._make_kernel(extra_cfg={"runtime": {"provider": provider}})
+                try:
+                    result = kernel.submit_to_seat(seat_id="A", prompt=prompt)
+                    self.assertTrue(_wait_until(lambda: kernel.seat_available("A"), timeout=3))
+                    failed = kernel.store.get_session(result["task_id"])
+                    self.assertEqual(failed.status, "failed")
+                    self.assertIn(detail, failed.last_result_preview)
+                    if provider == "codex":
+                        self.assertIn("partial evidence", failed.last_result_preview)
+                    next_turn = kernel.submit_to_seat(seat_id="A", prompt="healthy")
+                    self.assertTrue(_wait_until(lambda: kernel.seat_available("A")))
+                    self.assertEqual(kernel.store.get_session(next_turn["task_id"]).status, "done")
+                finally:
+                    kernel.stop()
+
+    def test_codex_failover_after_tool_use_requires_resumable_thread(self):
+        for suffix, expected in (("", "done"), (" NO_THREAD_ID", "failed")):
+            with self.subTest(suffix=suffix):
+                Path(self.mock_log).write_text("")
+                pool = [dict(id=name, protocols=["responses"], model="fixture", api_key="fixture",
+                             base_url=f"https://{name}.example") for name in ("first", "second")]
+                kernel = self._make_kernel(extra_cfg={"gateways": {"pool": pool}})
+                try:
+                    result = kernel.submit_to_seat(seat_id="A", prompt="INTERRUPTED_TOOL" + suffix)
+                    self.assertTrue(_wait_until(lambda: kernel.seat_available("A")))
+                    self.assertEqual(kernel.store.get_session(result["task_id"]).status, expected)
+                    calls = [json.loads(line) for line in Path(self.mock_log).read_text().splitlines()]
+                    if suffix:
+                        self.assertEqual(len(calls), 1)
+                    else:
+                        self.assertEqual(len(calls), 2)
+                        self.assertIn("resume", calls[1]["argv"])
+                        self.assertNotEqual(calls[0]["base_url"], calls[1]["base_url"])
+                finally:
+                    kernel.stop()
 
     def test_codex_large_prompt_on_stdin_and_protected_file_alias(self):
         kernel = self._make_kernel()

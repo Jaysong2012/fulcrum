@@ -56,7 +56,7 @@ class ConfigService:
     def _publish_config_events(self) -> Dict[str, Any]:
         pf = self.preflight()
         self.kernel.event_bus.publish("preflight.updated", pf)
-        self.kernel.event_bus.publish("fleet.updated", self.kernel.fleet_snapshot())
+        self.kernel.event_bus.publish("fleet.updated", self.kernel.fleet_snapshot(pf))
         return pf
 
     def preflight(self, seat: Optional[AgentSeatConfig] = None) -> Dict[str, Any]:

@@ -9,13 +9,15 @@ import tempfile
 import unittest
 import urllib.error
 import urllib.request
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from fulcrum.adapters.web import WebCockpitAdapter
 from fulcrum.config import load_config, run_preflight_checks, write_json_secure
-from fulcrum.cli import _api_request
+from fulcrum.cli import _api_request, cmd_worktree
 from fulcrum.core.config_changes import prepare_changes
 from fulcrum.core.orchestrator import FulcrumKernel
+from fulcrum.core.types import StreamEvent
 from tests.test_orchestrator import FakeRuntime
 
 
@@ -32,6 +34,7 @@ class TestWebCockpitAPI(unittest.TestCase):
             {
                 "data_dir": os.path.join(self._tmp.name, "data"),
                 "workspace_root": self._tmp.name,
+                "worktrees_root": os.path.join(self._tmp.name, "worktrees"),
                 "adapters": {"web": {"enabled": True, "host": "127.0.0.1", "port": 0, "auth_token": self.token}},
             },
         )
@@ -55,6 +58,33 @@ class TestWebCockpitAPI(unittest.TestCase):
         req = urllib.request.Request(f"{self.base}{path}", data=raw, headers=headers, method=method)
         with self.opener.open(req, timeout=5) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
+
+    def test_online_cli_worktree_binding_survives_live_updates(self):
+        repo = os.path.join(self._tmp.name, "project")
+        subprocess.run(["git", "init", "-q", repo], check=True)
+        subprocess.run(["git", "-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                        "commit", "-q", "--allow-empty", "-m", "fixture"], check=True)
+        with patch.object(self.kernel.runtime, "submit", return_value="spawn") as submit:
+            result = self.kernel.submit_to_seat(seat_id="A", prompt="prepare repository")
+            turn = submit.call_args.kwargs
+        self.cfg.web_adapter["port"] = self.web.bound_port
+        tid = result["task_id"]
+        args = SimpleNamespace(config=self.cfg.config_path, task_id=tid, repo=repo, branch="feat/test")
+        with patch("fulcrum.cli.load_config", return_value=self.cfg), patch("builtins.print"):
+            self.assertEqual(cmd_worktree(args), 0)
+        turn["on_event"](StreamEvent("A", "Engineer A", tid, "text", "progress"))
+        self.assertEqual(self._req("GET", "/api/worktrees")[1]["worktrees"][0]["active_task_id"], tid)
+        turn["session"].status = "done"
+        turn["on_complete"](turn["session"], "finished", False)
+        binding = self.kernel.store.get_session(tid).worktrees["project"]
+        self.assertEqual(binding["branch"], "feat/test")
+        self.assertTrue(os.path.isfile(os.path.join(binding["worktree_path"], ".git")))
+        other = os.path.join(self._tmp.name, "another", "project")
+        subprocess.run(["git", "init", "-q", other], check=True)
+        with self.assertRaises(urllib.error.HTTPError) as conflict:
+            self._req("POST", "/api/worktrees/" + tid, {"repo": other})
+        self.assertEqual(conflict.exception.code, 400)
+        self.assertEqual(self.kernel.store.get_session(tid).worktrees["project"], binding)
 
     def test_extra_route_segments_never_mutate_a_valid_resource(self):
         for method, path in (("DELETE", "/api/gateways/primary/extra"), ("DELETE", "/api/gateways/primary%2Fextra"),

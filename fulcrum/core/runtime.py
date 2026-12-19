@@ -62,6 +62,16 @@ def capture_stderr(proc, path, scrub):
     return thread
 
 
+def stderr_tail(path: str, limit: int) -> str:
+    try:
+        with open(path, "rb") as log:
+            size = log.seek(0, os.SEEK_END)
+            log.seek(max(0, size - limit))
+            return log.read(limit).decode("utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+
+
 def awake_clock() -> float:
     """Monotonic clock that pauses during macOS sleep (prevents false sleep-wake timeouts)."""
     if hasattr(time, "CLOCK_UPTIME_RAW") and hasattr(time, "clock_gettime"):
@@ -415,7 +425,10 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
         stderr_reader = capture_stderr(proc, stderr_path, self._scrub)
 
         with handle.lock:
-            self._write_stdin_unlocked(handle, prompt)
+            try:
+                self._write_stdin_unlocked(handle, prompt)
+            except BrokenPipeError:
+                pass  # The reader delivers the startup error and releases the seat.
 
         threading.Thread(
             target=self._reader_loop,
@@ -531,6 +544,10 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
     def _reader_loop(self, h: _LiveHandle, stderr_reader: threading.Thread, stderr_path: str) -> None:
         try:
             self._read_handle(h, stderr_reader, stderr_path)
+        except Exception as exc:
+            if not h.aborted and h.inflight_turns and h.on_complete:
+                h.session.status = "failed"
+                h.on_complete(h.session, self._scrub(f"Claude stream failed: {exc}"), True)
         finally:
             with self._lock:
                 if self._handles.get(h.seat.id) is h:
@@ -543,6 +560,7 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
         needs_failover = False
         failover_reason = ""
         interrupted_mid_turn = False
+        stream_error = ""
         needs_overflow_heal = False
         guard_enabled = bool(self.config.runtime.get("l3_guardrails", True))
         protected_paths = collect_protected_paths(self.config) if guard_enabled else []
@@ -574,6 +592,7 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
                                 continue
                             btype = blk.get("type")
                             if btype == "tool_use":
+                                interrupted_mid_turn = True
                                 tname = str(blk.get("name") or "tool")
                                 inp = blk.get("input") if isinstance(blk.get("input"), dict) else {}
                                 cmd_str = str(inp.get("command") or "")
@@ -614,7 +633,7 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
                             if is_gw:
                                 needs_failover = True
                                 failover_reason = rsn
-                                interrupted_mid_turn = int(ev.get("num_turns") or 1) > 1
+                                interrupted_mid_turn = interrupted_mid_turn or int(ev.get("num_turns") or 1) > 1
                                 h.done_ev.set()
                                 break
 
@@ -639,6 +658,7 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
                             h.failover_retried = False
                             batch_results = []
                             batch_texts = []
+                            interrupted_mid_turn = False
 
                             max_mb = float(self.config.runtime.get("max_session_mb", 4.0))
                             max_turns = int(self.config.runtime.get("max_turns", 35))
@@ -657,6 +677,9 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
                                     if h.inflight_turns == 0:
                                         self._close_stdin_unlocked(h)
                                         break
+        except (TypeError, ValueError, AttributeError, UnicodeError) as exc:
+            stream_error = self._scrub(f"Claude stream failed: {exc}")
+            kill_process_group(h.proc.pid)
         finally:
             h.done_ev.set()
             self._cancel_permissions(h)
@@ -688,16 +711,10 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
         with h.lock:
             has_undelivered_turn = h.inflight_turns > 0
 
-        if has_undelivered_turn and not needs_failover and not needs_overflow_heal and not h.failover_retried:
+        if has_undelivered_turn and not (stream_error or needs_failover or needs_overflow_heal or h.failover_retried):
             rc = h.proc.returncode if h.proc else -1
             if rc not in (0, None):
-                err_tail = ""
-                if os.path.exists(stderr_path):
-                    try:
-                        with open(stderr_path, "r", encoding="utf-8", errors="replace") as fh:
-                            err_tail = fh.read()[-1500:]
-                    except Exception:
-                        pass
+                err_tail = stderr_tail(stderr_path, 1500)
                 is_gw, rsn = is_gateway_failover_error(None, err_tail, rc=rc)
                 if is_gw:
                     needs_failover = True
@@ -706,6 +723,14 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
         if needs_failover:
             next_slot, _next_prof, flipped = self.gateway.record_failure(h.gw_slot, failover_reason, provider="claude-code")
             if flipped:
+                has_prev = os.path.exists(claude_session_jsonl_path(h.cwd, h.session.session_id))
+                if interrupted_mid_turn and not has_prev:
+                    h.session.status = "failed"
+                    h.on_complete(h.session, "\n".join(batch_texts + [
+                        "Gateway interrupted tool execution. Check the worktree before retrying.",
+                        self._scrub(failover_reason),
+                    ]), True)
+                    return
                 self._emit(h, "system", f"Gateway {h.gw_slot} failed ({failover_reason[:60]}); failing over to {next_slot}", {})
                 retry_prompt = h.last_user_prompt
                 if interrupted_mid_turn:
@@ -714,7 +739,6 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
                         "rate limit / error. Ignore that synthetic gateway error text and continue directly from "
                         "your completed tool steps.]\n\nOriginal request:\n" + retry_prompt
                     )
-                has_prev = os.path.exists(claude_session_jsonl_path(h.cwd, h.session.session_id))
                 self._restart_handle(h, retry_prompt, use_resume=has_prev, failover_retried=True)
                 return
 
@@ -735,13 +759,7 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
 
         if has_undelivered_turn and h.on_complete:
             rc = h.proc.returncode if h.proc else -1
-            err_tail = ""
-            if os.path.exists(stderr_path):
-                try:
-                    with open(stderr_path, "r", encoding="utf-8", errors="replace") as fh:
-                        err_tail = self._scrub(fh.read()[-800:].strip())
-                except Exception:
-                    pass
+            err_tail = stream_error or self._scrub(stderr_tail(stderr_path, 800))
             if "cannot be used with root/sudo privileges" in err_tail and "skip-permissions" in err_tail:
                 err_tail += "\nClaude Code 拒绝以 root 启动 full_auto。请用普通系统用户运行服务，或在设置中为 Claude 席位选择 safe。"
             parts = []
@@ -923,6 +941,8 @@ class CodexRuntime(BaseAgentRuntime):
         stderr_path = os.path.join(run_dir, "codex_stderr.log")
         transcript_path = os.path.join(run_dir, "stream.jsonl")
         agent_messages: List[str] = []
+        turn_completed = False
+        used_tool = False
         had_failure_event = False
         failure_messages: List[str] = []
         l3_blocked: Optional[Tuple[str, str]] = None
@@ -938,7 +958,7 @@ class CodexRuntime(BaseAgentRuntime):
                     return
                 proc = subprocess.Popen(
                     cmd,
-                    cwd=work_dir if os.path.isdir(work_dir) else run_dir,
+                    cwd=work_dir,
                     env=proc_env,
                     stdin=prompt_input,
                     stdout=subprocess.PIPE,
@@ -974,6 +994,8 @@ class CodexRuntime(BaseAgentRuntime):
                     if etype == "thread.started" and ev.get("thread_id"):
                         session.session_id = str(ev["thread_id"])
                         session.initialized = True
+                    elif etype == "turn.completed":
+                        turn_completed = True
                     elif etype in ("item.completed", "item.started"):
                         item = ev.get("item") or {}
                         itype = str(item.get("type") or "")
@@ -990,6 +1012,7 @@ class CodexRuntime(BaseAgentRuntime):
                                 )
                             )
                         elif itype in ("command_execution", "mcp_tool_call", "file_change"):
+                            used_tool = True
                             cmd_str = str(item.get("command") or item.get("tool") or item.get("path") or itype)
                             if guard_enabled:
                                 hit = check_tool_invocation(itype, item, protected_paths=protected_paths, cwd=work_dir,
@@ -1028,6 +1051,10 @@ class CodexRuntime(BaseAgentRuntime):
                 had_failure_event = True
                 failure_messages.append("Codex execution timed out")
                 rc = -1
+        except Exception:
+            kill_process_group(proc.pid)
+            proc.wait()
+            raise
         finally:
             watchdog.cancel()
             if proc.stdout and not proc.stdout.closed:
@@ -1060,24 +1087,17 @@ class CodexRuntime(BaseAgentRuntime):
             )
             return
 
-        err_tail = "\n".join(failure_messages).strip()
-        if os.path.exists(stderr_path):
-            try:
-                with open(stderr_path, "r", encoding="utf-8", errors="replace") as fh:
-                    sd = self._scrub(fh.read()[-1200:].strip())
-                    if sd:
-                        err_tail = (err_tail + "\n" + sd).strip() if err_tail else sd
-            except Exception:
-                pass
-
-        # Strict failure judgment: NEVER report success if exit code != 0 OR any error/turn.failed event occurred
-        is_err = (rc != 0) or had_failure_event
+        if not turn_completed and not had_failure_event:
+            failure_messages.append("Codex stream ended before turn.completed")
+        failure_messages.append(self._scrub(stderr_tail(stderr_path, 1200)))
+        err_tail = "\n".join(filter(None, failure_messages))
+        is_err = rc != 0 or had_failure_event or not turn_completed
 
         if is_err and not failover_retried:
             is_gw, rsn = is_gateway_failover_error(None, err_tail, rc=rc)
             if is_gw:
                 next_slot, _prof, flipped = self.gateway.record_failure(gw_slot, rsn, provider="codex")
-                if flipped:
+                if flipped and (not used_tool or session.initialized):
                     on_event(
                         StreamEvent(
                             seat_id=seat.id,
@@ -1087,14 +1107,19 @@ class CodexRuntime(BaseAgentRuntime):
                             summary=f"Gateway {gw_slot} failed; failing over to {next_slot}",
                         )
                     )
-                    self._run_turn(
-                        seat, session, prompt, system_prompt, work_dir, run_dir, False, True, on_event, on_complete
-                    )
+                    retry_prompt = prompt
+                    if used_tool:
+                        retry_prompt = ("The gateway interrupted this turn. Check the results of previous tool calls "
+                                        "before continuing the original request. Avoid repeating completed steps.\n" + prompt)
+                    self._run_turn(seat, session, retry_prompt, system_prompt, work_dir, run_dir,
+                                   session.initialized, True, on_event, on_complete)
                     return
 
         if is_err:
             session.status = "failed"
             parts: List[str] = []
+            if used_tool:
+                parts.append("A tool ran during this turn. Verify its effects before retrying.")
             if agent_messages:
                 parts.append("[Partial progress before failure]\n" + "\n\n".join(agent_messages))
             parts.append(f"[Execution Error (exit={rc})]\n{err_tail or 'Codex exited with failure.'}")

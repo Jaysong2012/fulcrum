@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import fcntl
 import json
 import os
@@ -11,6 +12,7 @@ import signal
 import sys
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional
 
@@ -25,7 +27,6 @@ from fulcrum.core.orchestrator import FulcrumKernel
 from fulcrum.core.plugin_loader import instantiate_plugins
 from fulcrum.core.store import StateStore
 from fulcrum.core.types import OutboundMessage
-from fulcrum.core.worktree import WorktreeManager
 
 
 def _api_request(cfg: FulcrumConfig, method: str, path: str, body: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
@@ -169,7 +170,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 
     store = StateStore(cfg.db_path)
     gw = GatewayManager(cfg).status_dict(do_live_probe=False)
-    pending = len(store.list_decisions(status="pending"))
+    pending = store.pending_decision_count()
     counts = store.goal_counts()
     active_g = sum(counts.get(status, 0) for status in ("queued", "running", "working"))
     waiting_g = counts.get("waiting", 0)
@@ -218,50 +219,46 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
     return 0 if res.get("ok") else 1
 
 
+@contextmanager
+def _offline_worktree_kernel(cfg):
+    with open(os.path.join(cfg.data_dir, "kernel.lock"), "a") as owner:
+        try:
+            fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("内核正在运行，但 Web API 不可用。请恢复连接后重试。") from None
+        kernel = FulcrumKernel(cfg)
+        try:
+            yield kernel
+        finally:
+            kernel.store.close()
+
+
 def cmd_worktree(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
-    store = StateStore(cfg.db_path)
-    rec = store.get_session(args.task_id)
-    seat = cfg.get_seat(rec.seat_id) if rec else None
-    wt = WorktreeManager(cfg.workspace_for(seat) if seat else cfg.workspace_root, cfg.worktrees_root)
-    rpath, wt_path, br = wt.prepare(args.task_id, args.repo, args.branch)
-    if rec:
-        rname = os.path.basename(rpath)
-        rec.worktrees[rname] = {"repo_path": rpath, "worktree_path": wt_path, "branch": br}
-        store.upsert_session(rec)
-    store.close()
-    print(json.dumps({"ok": True, "repo": os.path.basename(rpath), "worktree_path": wt_path, "branch": br}, ensure_ascii=False))
+    tid = urllib.parse.quote(args.task_id, safe="")
+    try:
+        result = _api_request(cfg, "POST", f"/api/worktrees/{tid}", {"repo": args.repo, "branch": args.branch})
+        if result is None:
+            with _offline_worktree_kernel(cfg) as kernel:
+                result = {"ok": True, **kernel.attach_worktree(args.task_id, args.repo, args.branch)}
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    print(json.dumps(result, ensure_ascii=False))
     return 0
 
 
 def cmd_worktree_clean(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
-    import urllib.parse
-
+    tid = urllib.parse.quote(args.task_id, safe="")
     q = "?force=1" if args.force else ""
     try:
-        tid = urllib.parse.quote(args.task_id, safe="")
-        live = _api_request(cfg, "DELETE", f"/api/worktrees/{tid}{q}")
-    except RuntimeError as exc:
+        if _api_request(cfg, "DELETE", f"/api/worktrees/{tid}{q}") is None:
+            with _offline_worktree_kernel(cfg) as kernel:
+                kernel.cleanup_worktree(args.task_id, force=args.force)
+    except (OSError, RuntimeError, ValueError) as exc:
         print(exc, file=sys.stderr)
         return 1
-    if live is not None:
-        print(json.dumps({"ok": True, "cleaned_task_id": args.task_id}, ensure_ascii=False))
-        return 0
-    with open(os.path.join(cfg.data_dir, "kernel.lock"), "a") as owner:
-        try:
-            fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            print("内核正在运行，但 Web API 不可用。请恢复连接后清理。", file=sys.stderr)
-            return 1
-        kernel = FulcrumKernel(cfg)
-        try:
-            kernel.cleanup_worktree(args.task_id, force=args.force)
-        except RuntimeError as exc:
-            print(exc, file=sys.stderr)
-            return 1
-        finally:
-            kernel.store.close()
     print(json.dumps({"ok": True, "cleaned_task_id": args.task_id}, ensure_ascii=False))
     return 0
 

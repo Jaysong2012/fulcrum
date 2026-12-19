@@ -132,7 +132,7 @@ def try_handle_slash_command(
         stopped = kernel.stop_seat(seat.id)
         reply = f"⏹️ 已停止 **{seat.name}** 当前的任务。" if stopped else f"🟢 **{seat.name}** 当前空闲。"
     elif cmd in ("/new", "/clear", "/reset"):
-        kernel.reset_seat_session(seat.id, channel_id=msg.channel_id)
+        kernel.reset_seat_session(seat.id, channel_id=msg.channel_id or f"seat:{seat.id}", source=msg.source)
         reply = f"🧹 **{seat.name}** 的下一条消息将开启新会话。"
     else:
         return None

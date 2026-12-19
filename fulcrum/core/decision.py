@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional
 
 from fulcrum.core.event_bus import EventBus
 from fulcrum.core.store import StateStore
-from fulcrum.core.types import AuditLogEntry, DecisionItem, new_id
+from fulcrum.core.types import AuditLogEntry, DecisionItem, OutboundMessage, new_id
 
 
 def _slug(text: str) -> str:
@@ -66,6 +66,7 @@ class DecisionCenter:
         source_seat: str = "chief",
         source_task_id: str = "",
         links: Optional[List[Dict[str, str]]] = None,
+        message: Optional[OutboundMessage] = None,
     ) -> DecisionItem:
         now = time.time()
         did = _slug(decision_id) if decision_id else new_id("dec")
@@ -94,7 +95,7 @@ class DecisionCenter:
             created_at=now,
             updated_at=now,
         )
-        if not self.store.upsert_decision(item, create_only=True):
+        if not self.store.upsert_decision(item, create_only=True, message=message):
             existing = self.store.get_decision(did)
             if existing and existing.question == item.question and existing.links == item.links:
                 return existing
@@ -157,7 +158,9 @@ class DecisionCenter:
             lines.append("\n当前没有需要你答复的事项。")
             return "\n".join(lines)
 
-        lines.append(f"\n有 {len(pending)} 项需要你答复。")
+        count = self.store.pending_decision_count()
+        page = f"（列出最近 {len(pending)} 项）" if count > len(pending) else ""
+        lines.append(f"\n有 {count} 项需要你答复。{page}")
         for idx, item in enumerate(pending, 1):
             lines.append(f"\n**{idx}. {item.title}** (`{item.decision_id}`)")
             lines.append(f"   - **问题**　 {item.question}")

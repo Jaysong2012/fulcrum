@@ -9,7 +9,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, List, Optional
 
-from fulcrum.core.types import AuditLogEntry, DecisionItem, SessionRecord, StreamEvent
+from fulcrum.core.types import AuditLogEntry, DecisionItem, OutboundMessage, SessionRecord, StreamEvent
 
 _SCHEMA_SQL = """
 PRAGMA journal_mode = WAL;
@@ -38,6 +38,10 @@ CREATE TABLE IF NOT EXISTS sessions (
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_seat_updated ON sessions(seat_id, updated_at DESC);
 
+CREATE INDEX IF NOT EXISTS idx_sessions_conversation ON sessions(
+    seat_id, source_adapter, channel_id, conversational, updated_at DESC
+);
+
 CREATE TABLE IF NOT EXISTS goals (
     id TEXT PRIMARY KEY,
     status TEXT NOT NULL,
@@ -45,6 +49,8 @@ CREATE TABLE IF NOT EXISTS goals (
     document TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_goals_status ON goals(status, updated_at);
+
+CREATE INDEX IF NOT EXISTS idx_goals_updated ON goals(updated_at DESC, id);
 
 CREATE TABLE IF NOT EXISTS messages (
     message_id TEXT PRIMARY KEY,
@@ -131,7 +137,7 @@ class StateStore:
         with self._lock:
             self._conn.close()
 
-    def save_goal(self, goal: Dict[str, Any]) -> None:
+    def save_goal(self, goal: Dict[str, Any], *, message: Optional[OutboundMessage] = None) -> None:
         goal["updated_at"] = time.time()
         with self._lock, self._conn:
             self._conn.execute(
@@ -140,6 +146,9 @@ class StateStore:
                 "updated_at=excluded.updated_at, document=excluded.document",
                 (goal["id"], goal["status"], goal["updated_at"], json.dumps(goal, ensure_ascii=False)),
             )
+
+            if message:
+                self._insert_outbound(message)
 
     def migrate_goal_reports(self, compact: Callable) -> None:
         """Shrink pre-0.4 records at startup, preserving their order and in-flight state."""
@@ -160,9 +169,10 @@ class StateStore:
                 with self._conn:
                     self._conn.execute("PRAGMA user_version=1")
 
-    def goal_counts(self) -> Dict[str, int]:
+    def goal_counts(self, *, active_only: bool = False) -> Dict[str, int]:
+        where = " WHERE status IN ('queued','running','working','waiting')" if active_only else ""
         with self._lock:
-            return dict(self._conn.execute("SELECT status, COUNT(*) FROM goals GROUP BY status").fetchall())
+            return dict(self._conn.execute("SELECT status, COUNT(*) FROM goals" + where + " GROUP BY status").fetchall())
 
     def get_goal(self, goal_id: str) -> Dict[str, Any]:
         with self._lock:
@@ -179,6 +189,13 @@ class StateStore:
             rows = self._conn.execute(sql + " ORDER BY updated_at DESC, id LIMIT ? OFFSET ?",
                                       (*statuses, limit, offset)).fetchall()
         return [json.loads(row[0]) for row in rows]
+
+    def schedulable_goal_ids(self) -> List[str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id FROM goals WHERE status IN ('queued','working','waiting') ORDER BY updated_at, id DESC"
+            ).fetchall()
+        return [row[0] for row in rows]
 
     # ── Sessions ──────────────────────────────────────────────────────────────
 
@@ -268,6 +285,14 @@ class StateStore:
             row = self._conn.execute("SELECT * FROM sessions WHERE task_id = ?", (task_id,)).fetchone()
             return self._row_to_session(row) if row else None
 
+    def latest_channel_session(self, seat_id: str, source: str, channel_id: str, conversational: bool) -> Optional[SessionRecord]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM sessions WHERE seat_id=? AND source_adapter=? AND channel_id=? AND conversational=? "
+                "ORDER BY updated_at DESC, rowid DESC LIMIT 1", (seat_id, source, channel_id, conversational)
+            ).fetchone()
+            return self._row_to_session(row) if row else None
+
     def list_sessions(self, seat_id: Optional[str] = None, limit: int = 50) -> List[SessionRecord]:
         with self._lock:
             if seat_id:
@@ -287,19 +312,17 @@ class StateStore:
             rows = self._conn.execute("SELECT * FROM sessions WHERE status IN ('starting','running')").fetchall()
             return [self._row_to_session(row) for row in rows]
 
-    def mark_seat_sessions_closed(self, seat_id: str, channel_id: str = "") -> None:
-        with self._lock:
-            if channel_id:
-                self._conn.execute(
-                    "UPDATE sessions SET sticky_closed = 1, updated_at = ? WHERE seat_id = ? AND channel_id = ?",
-                    (time.time(), seat_id, channel_id),
-                )
-            else:
-                self._conn.execute(
-                    "UPDATE sessions SET sticky_closed = 1, updated_at = ? WHERE seat_id = ?",
-                    (time.time(), seat_id),
-                )
-            self._conn.commit()
+    def mark_seat_sessions_closed(self, seat_id: str, channel_id: str = "", *, source: str = "") -> None:
+        query = "UPDATE sessions SET sticky_closed=1 WHERE seat_id=? AND sticky_closed=0"
+        args = [seat_id]
+        if channel_id:
+            query += " AND channel_id=?"
+            args.append(channel_id)
+        if source:
+            query += " AND source_adapter=? AND conversational=1"
+            args.append(source)
+        with self._lock, self._conn:
+            self._conn.execute(query, args)
 
     def recover_interrupted_sessions(self) -> int:
         with self._lock:
@@ -319,7 +342,7 @@ class StateStore:
 
     # ── Messages ──────────────────────────────────────────────────────────────
 
-    def append_message(
+    def _insert_message(
         self,
         *,
         message_id: str,
@@ -334,31 +357,46 @@ class StateStore:
         reply_to: str = "",
         metadata: Optional[Dict[str, Any]] = None,
         created_at: Optional[float] = None,
-    ) -> None:
-        with self._lock:
-            self._conn.execute(
-                """
-                INSERT OR REPLACE INTO messages (
-                    message_id, direction, source, channel_id, seat_id, sender_name,
-                    text, task_id, kind, reply_to, metadata_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    message_id,
-                    direction,
-                    source,
-                    channel_id,
-                    seat_id,
-                    sender_name,
-                    text,
-                    task_id,
-                    kind,
-                    reply_to,
-                    json.dumps(metadata or {}, ensure_ascii=False),
-                    float(created_at or time.time()),
-                ),
-            )
-            self._conn.commit()
+    ) -> bool:
+        inserted = self._conn.execute(
+            """
+            INSERT INTO messages (
+                message_id, direction, source, channel_id, seat_id, sender_name,
+                text, task_id, kind, reply_to, metadata_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(message_id) DO NOTHING
+            """,
+            (
+                message_id,
+                direction,
+                source,
+                channel_id,
+                seat_id,
+                sender_name,
+                text,
+                task_id,
+                kind,
+                reply_to,
+                json.dumps(metadata or {}, ensure_ascii=False),
+                float(created_at or time.time()),
+            ),
+        )
+        return bool(inserted.rowcount)
+
+    def append_message(self, **fields) -> bool:
+        with self._lock, self._conn:
+            return self._insert_message(**fields)
+
+    def _insert_outbound(self, msg: OutboundMessage) -> bool:
+        return self._insert_message(
+            message_id=msg.message_id, direction="out", source=msg.target_adapter,
+            channel_id=msg.channel_id, seat_id=msg.seat_id, sender_name=msg.seat_name,
+            text=msg.text, task_id=msg.task_id, kind=msg.kind, reply_to=msg.reply_to,
+            metadata=msg.metadata, created_at=msg.created_at,
+        )
+
+    def append_outbound(self, msg: OutboundMessage) -> bool:
+        with self._lock, self._conn:
+            return self._insert_outbound(msg)
 
     def list_messages(self, seat_id: Optional[str] = None, channel_id: Optional[str] = None, limit: int = 100,
                       include_internal: bool = True, *, source: str = "", before: str = "") -> List[Dict[str, Any]]:
@@ -407,8 +445,9 @@ class StateStore:
 
     # ── Decisions (L2 Inbox Zero) ─────────────────────────────────────────────
 
-    def upsert_decision(self, item: DecisionItem, *, create_only: bool = False) -> bool:
-        with self._lock:
+    def upsert_decision(self, item: DecisionItem, *, create_only: bool = False,
+                        message: Optional[OutboundMessage] = None) -> bool:
+        with self._lock, self._conn:
             changed = self._conn.execute(
                 """
                 INSERT INTO decisions (
@@ -438,7 +477,8 @@ class StateStore:
                     int(create_only),
                 ),
             )
-            self._conn.commit()
+            if changed.rowcount and message:
+                self._insert_outbound(message)
             return bool(changed.rowcount)
 
     def _row_to_decision(self, row: sqlite3.Row) -> DecisionItem:
@@ -463,6 +503,10 @@ class StateStore:
                 "SELECT * FROM decisions WHERE decision_id = ?", (decision_id,)
             ).fetchone()
             return self._row_to_decision(row) if row else None
+
+    def pending_decision_count(self) -> int:
+        with self._lock:
+            return self._conn.execute("SELECT count(*) FROM decisions WHERE status='pending'").fetchone()[0]
 
     def list_decisions(self, status: Optional[str] = None, limit: int = 100) -> List[DecisionItem]:
         with self._lock:
