@@ -527,6 +527,8 @@ button { font-family: inherit; }
 }
 .inventory { margin-top: 16px; overflow-wrap: anywhere; }
 .inventory summary { cursor: pointer; }
+#advanced-settings:not([open]) > :not(summary) { display: none; }
+#advanced-settings[open] > summary { margin-bottom: 14px; }
 #seat-inventory > div { padding: 12px 0; line-height: 1.6; border-bottom: 1px solid var(--border); }
 
 #goal-report { width: min(48rem, 90vw); max-height: 80vh; overflow: auto; }

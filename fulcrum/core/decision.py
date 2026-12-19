@@ -110,10 +110,13 @@ class DecisionCenter:
         status: str = "resolved",
         actor: str = "owner",
         notify_chief: bool = True,
+        config_handled: bool = False,
     ) -> DecisionItem:
         existing = self.store.get_decision(decision_id)
         if not existing:
             raise KeyError(f"Decision not found: {decision_id}")
+        if not config_handled and any(link.get("kind") == "config_change" for link in existing.links):
+            raise ValueError("请通过运行中的内核签批配置变更。")
         if status not in ("resolved", "rejected") or not resolution.strip():
             raise ValueError("A decision requires a resolution and a resolved or rejected status")
         existing.status = status

@@ -48,7 +48,7 @@
           </button>
           <button class="nav-item" data-view="setup" id="nav-setup">
             <span class="nav-icon">⚙️</span>
-            <span class="nav-title">Setup & Readiness</span>
+            <span class="nav-title">设置</span>
             <span class="badge badge-err hidden" id="badge-setup">!</span>
           </button>
         </div>
@@ -62,8 +62,8 @@
 
     <main class="workspace">
       <div id="setup-banner" class="setup-banner hidden">
-        <span id="setup-banner-text">⚠️ Setup incomplete — please configure your workspace or LLM gateway.</span>
-        <button class="btn-sm btn-warn" id="btn-banner-fix">Complete Setup →</button>
+        <span id="setup-banner-text">连接模型网关后即可开始委托。</span>
+        <button class="btn-sm btn-warn" id="btn-banner-fix">前往设置</button>
       </div>
 
       <header class="topbar">
@@ -212,15 +212,33 @@
         <div class="panel-pad">
           <div class="panel-header">
             <div>
-              <h2>Setup & Local Readiness Checklist</h2>
-              <p class="muted">Fulcrum automatically validates your local runtime so you can go from clone to working fleet in one page.</p>
+              <h2>连接模型网关</h2>
+              <p class="muted" id="quick-fleet"></p>
             </div>
             <div class="btn-row">
-              <button class="btn-sm" id="btn-recheck-preflight">🔄 Re-check</button>
-              <button class="btn-primary hidden" id="btn-enter-cockpit">🚀 All Ready — Enter Cockpit</button>
+              <button class="btn-sm hidden" id="btn-enter-cockpit">进入我的委托</button>
             </div>
           </div>
 
+          <div class="card form-card">
+            <form id="quick-setup-form" class="grid-form">
+              <label><span>网关地址（Base URL）</span><input type="url" id="quick-url" required placeholder="https://api.anthropic.com" /></label>
+              <label><span>API Key</span><input type="password" id="quick-key" autocomplete="new-password" required /></label>
+              <label class="span-2"><span>模型名（Model）</span><input type="text" id="quick-model" required placeholder="请输入网关提供的模型 ID" /></label>
+              <div class="span-2 form-actions">
+                <button type="submit" id="quick-save" class="btn-primary">保存并准备环境</button>
+                <span id="quick-status" class="form-status" role="status"></span>
+              </div>
+            </form>
+            <p class="muted">首次使用会创建工作目录；缺少执行 CLI 时会通过 npm 安装到本机 Fulcrum 目录。</p>
+          </div>
+          <p id="settings-chat-hint" class="hidden">
+            <button type="button" class="btn-sm" id="btn-settings-chat">请助理调整配置</button>
+            <span class="muted">例如：把工作席位调到两个，让 A 负责测试。</span>
+          </p>
+          <details id="advanced-settings" class="card inventory">
+          <summary>高级设置与环境检查</summary>
+          <button class="btn-sm" id="btn-recheck-preflight">重新检查</button>
           <div id="preflight-checks" class="card-stack"></div>
           <details class="card inventory">
             <summary>当前席位的执行配置</summary>
@@ -324,6 +342,7 @@
             </div>
             <div id="worktrees-list" class="card-stack"></div>
           </div>
+          </details>
         </div>
       </section>
     </main>

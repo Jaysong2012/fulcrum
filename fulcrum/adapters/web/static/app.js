@@ -78,7 +78,7 @@
         .filter((c) => c.required && !c.ok)
         .map((c) => c.title)
         .join(", ");
-      $("setup-banner-text").textContent = `⚠️ Local setup incomplete (${missingTitles || "check settings"}) — complete setup to unlock agent execution.`;
+      $("setup-banner-text").textContent = `待准备：${missingTitles || "运行环境"}`;
       banner.classList.remove("hidden");
       badge.classList.remove("hidden");
     }
@@ -163,8 +163,8 @@
       $("view-title").textContent = "模型网关池";
       $("view-subtitle").textContent = "有序故障切换与热重载";
     } else if (state.view === "setup") {
-      $("view-title").textContent = "Setup & Readiness";
-      $("view-subtitle").textContent = "本机环境就绪检查与席位编排配置";
+      $("view-title").textContent = "设置";
+      $("view-subtitle").textContent = "";
     }
 
     document.querySelectorAll(".view").forEach((v) => v.classList.remove("active"));
@@ -324,8 +324,9 @@
     el.innerHTML = state.decisions
       .map((d) => {
         const isPending = d.status === "pending";
-        const link = (d.links || []).find((item) => item.goal_id);
-        const kind = link && link.kind === "authorization" ? "需要授权" : "需要决策";
+        const link = (d.links || []).find((item) => item.kind === "config_change") || (d.links || []).find((item) => item.goal_id);
+        const authorization = link && ["authorization","config_change"].includes(link.kind);
+        const kind = authorization ? "需要授权" : "需要决策";
         return `
         <div class="card ${isPending ? "pending" : "resolved"}" id="decision-${escapeHtml(d.decision_id)}">
           <div class="card-title">
@@ -336,10 +337,11 @@
 <strong>助理建议</strong>　${renderRichText(d.recommend)}${d.alternatives ? `\n<strong>备选方案</strong>　${renderRichText(d.alternatives)}` : ""}${d.resolution ? `\n<strong>你的答复</strong>　${renderRichText(d.resolution)}` : ""}</div>
           ${
             isPending
-              ? `<div class="card-actions">
-                  <button class="btn-sm btn-success" data-resolve-id="${escapeHtml(d.decision_id)}" data-resolve-choice="recommend">${link && link.kind === "authorization" ? "同意本次授权" : "采用建议"}</button>
+              ? `${(link?.private_fields || []).map(path => `<label>${escapeHtml(path)} <input type="password" autocomplete="new-password" data-private-field="${escapeHtml(path)}"></label>`).join("")}
+                 <div class="card-actions">
+                  <button class="btn-sm btn-success" data-resolve-id="${escapeHtml(d.decision_id)}" data-resolve-choice="recommend">${authorization ? "同意本次授权" : "采用建议"}</button>
                   ${d.alternatives ? `<button class="btn-sm" data-resolve-id="${escapeHtml(d.decision_id)}" data-resolve-choice="alt">采用备选方案</button>` : ""}
-                  ${link && link.kind === "authorization" ? "" : `<button class="btn-sm" data-resolve-id="${escapeHtml(d.decision_id)}" data-resolve-choice="custom">自行答复</button>`}
+                  ${authorization ? "" : `<button class="btn-sm" data-resolve-id="${escapeHtml(d.decision_id)}" data-resolve-choice="custom">自行答复</button>`}
                   <button class="btn-sm btn-danger" data-resolve-id="${escapeHtml(d.decision_id)}" data-resolve-choice="reject">拒绝</button>
                 </div>`
               : ""
@@ -364,9 +366,12 @@
         }
         btn.disabled = true;
         try {
+          const fields = btn.closest(".card").querySelectorAll("[data-private-field]");
+          const privateValues = Object.fromEntries(Array.from(fields, input => [input.dataset.privateField, input.value]));
           await api(`/api/decisions/${encodeURIComponent(id)}/resolve`, {
             method: "POST",
-            body: JSON.stringify({ resolution, status: choice === "reject" ? "rejected" : "resolved", notify_chief: true }),
+            body: JSON.stringify({ resolution, status: choice === "reject" ? "rejected" : "resolved", notify_chief: true,
+              private: choice === "reject" ? undefined : privateValues }),
           });
           await loadOverview();
         } catch (err) {
@@ -697,6 +702,12 @@ Cooldown: <code>${g.cooldown_remaining_sec || 0}s</code> · Probe: <span id="pro
     $("btn-enter-cockpit").classList.toggle("hidden", !pf.ready);
 
     const s = pf.settings || {};
+    $("quick-fleet").textContent = `1 名助理 · ${s.worker_count ?? 3} 个工作席位 · ${s.runtime_provider === "codex" ? "Codex" : "Claude Code"} · ${s.permission_mode || "safe"} 权限`;
+    $("settings-chat-hint").classList.toggle("hidden", !pf.ready);
+    const gateway = s.quick_gateway || {};
+    if (!$("quick-url").matches(":focus") && !$("quick-url").dataset.edited) $("quick-url").value = gateway.base_url || "";
+    if (!$("quick-model").matches(":focus") && !$("quick-model").dataset.edited) $("quick-model").value = gateway.configured ? gateway.model : "";
+    updateQuickKey();
     $("seat-inventory").innerHTML = (state.fleet.seats || []).map((seat) => `
       <div><strong>${escapeHtml(seat.name)}</strong> · ${escapeHtml(seat.role)}
       <br>运行时 ${escapeHtml(seat.runtime_provider)} · 权限 ${escapeHtml(seat.permission_mode)} · 网关 ${escapeHtml(seat.gateway_id || "自动选择")}
@@ -881,6 +892,45 @@ Cooldown: <code>${g.cooldown_remaining_sec || 0}s</code> · Probe: <span id="pro
   $("btn-seat-reset").onclick = () => sendChatText("/new");
   $("btn-seat-stop").onclick = () => sendChatText("/stop");
   $("btn-banner-fix").onclick = () => selectView("setup");
+  function updateQuickKey() {
+    const gw = state.preflight.settings.quick_gateway || {};
+    const saved = gw.configured && $("quick-url").value.trim().replace(/\/+$/, "") === gw.base_url;
+    $("quick-key").required = !saved;
+    $("quick-key").placeholder = saved ? "已保存，留空沿用当前密钥" : "输入网关密钥";
+  }
+  $("quick-model").oninput = () => { $("quick-model").dataset.edited = "true"; };
+  $("quick-url").oninput = () => {
+    $("quick-url").dataset.edited = "true";
+    updateQuickKey();
+  };
+  $("btn-settings-chat").onclick = () => selectSeat(state.preflight.settings.chief.id);
+  $("quick-setup-form").onsubmit = async (event) => {
+    event.preventDefault();
+    const status = $("quick-status");
+    $("quick-save").disabled = true;
+    status.className = "form-status";
+    status.textContent = "正在准备网关和执行环境，首次安装 CLI 可能需要几分钟…";
+    try {
+      const res = await api("/api/setup", {method: "POST", body: JSON.stringify({
+        base_url: $("quick-url").value.trim(), api_key: $("quick-key").value.trim(), model: $("quick-model").value.trim()
+      })});
+      $("quick-key").value = "";
+      delete $("quick-url").dataset.edited;
+      delete $("quick-model").dataset.edited;
+      state.preflight = res.preflight;
+      state.fleet = res.fleet;
+      renderSetup();
+      renderSidebar();
+      if (res.preflight.ready) await selectView("goals");
+      else $("advanced-settings").open = true;
+      status.textContent = res.preflight.ready ? "配置已保存，可以开始委托。" : "配置已保存，请查看尚未就绪的项目。";
+    } catch (err) {
+      status.textContent = err.message;
+      status.className = "form-status err";
+    } finally {
+      $("quick-save").disabled = false;
+    }
+  };
   $("btn-goto-gateways").onclick = () => selectView("gateway");
   $("btn-enter-cockpit").onclick = () => selectView("goals");
   $("btn-recheck-preflight").onclick = async () => {

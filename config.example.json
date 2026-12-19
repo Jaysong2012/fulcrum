@@ -1,87 +1,12 @@
 {
-  "node_name": "local-workstation",
-  "data_dir": "~/.fulcrum",
-  "workspace_root": "~/workspace",
-  "worktrees_root": "~/.fulcrum/worktrees",
-  "runtime": {
-    "provider": "claude-code",
-    "permission_mode": "safe",
-    "l3_guardrails": true,
-    "claude_bin": "claude",
-    "codex_bin": "codex",
-    "timeout_sec": 1800,
-    "sticky_window_sec": 5400,
-    "idle_warm_sec": 300,
-    "max_session_mb": 4.0,
-    "max_turns": 35,
-    "max_planning_turns": 15,
-    "extra_env": {
-      "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS": "0"
-    }
-  },
-  "fleet": {
-    "chief": {
-      "id": "chief",
-      "name": "Personal Assistant",
-      "role": "Manages delegated goals and requests owner decisions when needed",
-      "system_prompt_file": "",
-      "system_prompt": "",
-      "workspace": ""
-    },
-    "workers": [
-      {
-        "id": "A",
-        "name": "Engineer A",
-        "role": "Full-stack autonomous software engineer"
-      },
-      {
-        "id": "B",
-        "name": "Engineer B",
-        "role": "Full-stack autonomous software engineer"
-      },
-      {
-        "id": "C",
-        "name": "Engineer C",
-        "role": "Full-stack autonomous software engineer"
-      }
-    ]
-  },
   "gateways": {
-    "primary_cooldown_sec": 600,
-    "extend_cooldown_sec": 300,
-    "backup_cooldown_sec": 180,
     "pool": [
       {
         "id": "primary",
-        "label": "Primary Anthropic Gateway",
         "model": "claude-sonnet-4-5",
-        "provider": "claude-code",
         "base_url": "https://api.anthropic.com",
-        "api_key": "${ANTHROPIC_API_KEY}",
-        "proxy": "",
-        "enabled": true,
-        "extra_env": {}
-      },
-      {
-        "id": "backup-1",
-        "label": "Backup Failover Gateway",
-        "model": "claude-sonnet-4-5",
-        "provider": "claude-code",
-        "base_url": "",
-        "api_key": "",
-        "proxy": "",
-        "enabled": true,
-        "extra_env": {}
+        "api_key": "${ANTHROPIC_API_KEY}"
       }
     ]
-  },
-  "adapters": {
-    "web": {
-      "enabled": true,
-      "host": "127.0.0.1",
-      "port": 7788,
-      "auth_token": ""
-    },
-    "plugins": []
   }
 }

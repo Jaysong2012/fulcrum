@@ -25,10 +25,15 @@ python3 -m fulcrum serve
 
 For a remote server, run the same commands there, then run `ssh -N -L 7788:127.0.0.1:7788 user@server` on your computer. Open the local address below while the tunnel is running. Binding the server directly to an external interface requires `adapters.web.auth_token`.
 
-1. Open **http://127.0.0.1:7788**. On first load, the cockpit opens **Setup & Readiness** if required settings are missing.
-2. Choose the default runtime and workspace in **Setup & Readiness**. Set individual prompts and workspace overrides as needed. Readiness checks cover the CLIs, directories and prompt files used by the configured seats.
-3. Add an enabled gateway with a base URL, API key and model. Claude Code requires a Messages-compatible service. Codex requires a Responses API base URL, commonly ending in `/v1`. Mixed fleets can select a compatible preferred gateway per seat. **Test Connection** probes the models endpoint. A short goal verifies the execution path.
-4. Open **我的委托** (Goals), enter the objective and authority granted, then select **交给助理** (Delegate). The assistant can work directly or assign up to eight workers. Expand the execution record to inspect results. Answer requests in **决策与授权** (Decisions and authorization). Approval continues the same goal. Rejection ends it.
+1. Open **http://127.0.0.1:7788**, enter the gateway **Base URL**, **API Key** and **model ID** under **设置** (Settings), and select **保存并准备环境**.
+2. A fresh installation starts with one assistant, three workers (A, B and C), safe permissions and `~/workspace`. Setup creates the workspace and uses the supplied model ID. The default uses Claude Messages. The official OpenAI endpoint uses Codex Responses. If the CLI is missing, setup installs the official client under the Fulcrum data directory using npm. Install Node.js 18+ and npm or provide the CLI beforehand.
+3. Under **我的委托** (Goals), enter your objective and the authority granted. A short first goal verifies inference with your gateway.
+
+### Configure the kernel in natural language
+
+Ask the assistant in chat or submit a goal, for example “Keep two workers and put A in charge of tests”, “Change the primary model to my-model”, or “Set the planning budget to 20 turns”. The kernel validates, persists and reports the change. You can also ask about the current configuration.
+
+This covers seat prompts and workspaces, runtime limits, gateway profiles, Web, plugins and storage paths. To rotate a key, ask in chat and enter its value in the private field on the authorization card. Sensitive changes show the proposed fields for approval. The service reloads approved startup changes and restores the preceding configuration on startup failure. Changing the data directory switches the active state database. The advanced forms remain available.
 
 For interactive installation, run `bash scripts/bootstrap.sh` from the checkout, or use `python3 -m fulcrum setup`. The script can install the selected CLIs via npm, create the workspace and write the configuration. Run `python3 -m fulcrum doctor` to check readiness. An editable install (`python3 -m pip install -e .`) also makes the `fulcrum` command available from other directories.
 

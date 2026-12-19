@@ -105,7 +105,8 @@ def build_workers_by_count(
         if idx < len(prev):
             out.append(prev[idx])
         else:
-            wid = labels[idx] if idx < len(labels) else f"W{idx + 1}"
+            used = {s.id.lower() for s in out}
+            wid = next(label for label in labels if label.lower() not in used)
             out.append(
                 AgentSeatConfig(
                     id=wid,
@@ -418,6 +419,10 @@ def load_config(explicit_path: Optional[str] = None) -> FulcrumConfig:
             if isinstance(loaded, dict):
                 user_raw = loaded
 
+    return config_from_dict(path, user_raw, prepare_dirs=True)
+
+
+def config_from_dict(path: str, user_raw: Dict[str, Any], *, prepare_dirs: bool = False) -> FulcrumConfig:
     merged = _deep_merge(default_config_dict(), user_raw)
     # If user provided legacy primary/backup without pool, prefer user's legacy keys over default pool
     user_gw = user_raw.get("gateways") if isinstance(user_raw.get("gateways"), dict) else {}
@@ -437,8 +442,9 @@ def load_config(explicit_path: Optional[str] = None) -> FulcrumConfig:
     worktrees_root = os.path.abspath(
         os.path.expanduser(expanded.get("worktrees_root") or os.path.join(data_dir, "worktrees"))
     )
-    os.makedirs(data_dir, mode=0o700, exist_ok=True)
-    os.makedirs(os.path.join(data_dir, "tasks"), mode=0o700, exist_ok=True)
+    if prepare_dirs:
+        os.makedirs(data_dir, mode=0o700, exist_ok=True)
+        os.makedirs(os.path.join(data_dir, "tasks"), mode=0o700, exist_ok=True)
 
     fleet_raw = expanded.get("fleet") or {}
     chief_raw = fleet_raw.get("chief") or {}

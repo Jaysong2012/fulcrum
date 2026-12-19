@@ -14,6 +14,7 @@ import time
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
+from fulcrum.core.config_changes import PROTOCOL, config_document, public_value
 from fulcrum.core.types import OutboundMessage, new_id
 
 
@@ -26,7 +27,7 @@ Return exactly one action object as your final message. Use the owner's language
 {"action":"decision","question":"owner-only choice","recommend":"recommended choice","alternatives":"other choice"}
 {"action":"authorization","question":"exact action and scope requiring permission","recommend":"proposed action"}
 {"action":"complete","result":"deliverable","evidence":"checks performed, observations or artifact paths"}
-{"action":"failed","result":"what failed, evidence and remaining work"}"""
+{"action":"failed","result":"what failed, evidence and remaining work"}""" + "\n" + PROTOCOL
 
 CHARTER = _GOAL_RULES + """
 Match work orders to configured worker roles, workspaces and permissions. Dispatch to a worker ID or auto.
@@ -237,6 +238,8 @@ class GoalEngine:
             raise ValueError("Invalid request ID")
         gid = "goal-" + request_id if request_id else new_id("goal")
         with self.lock:
+            if self.kernel.reload_requested.is_set():
+                raise ValueError("正在重新加载配置，请稍后重试。")
             try:
                 previous = self.store.get_goal(gid)
             except KeyError:
@@ -335,6 +338,7 @@ class GoalEngine:
             "decisions": goal.get("decisions") or [],
             "notes": goal.get("notes") or [],
             "workers": [self.kernel.seat_profile(w) for w in self.kernel.config.workers],
+            "configuration": public_value("", config_document(self.kernel.config)),
         }
         for optional_key in ("workspace", "worktrees", "recovery", "result", "evidence", "format_correction"):
             if goal.get(optional_key):
@@ -396,6 +400,8 @@ class GoalEngine:
         )
 
     def _advance_locked(self, goal: Dict[str, Any]) -> Optional[Tuple[Any, ...]]:
+        if self.kernel.reload_requested.is_set():
+            return None
         if goal["status"] == "waiting":
             request = goal["decisions"][-1]
             item = self.store.get_decision(request["id"])
@@ -405,7 +411,8 @@ class GoalEngine:
                     decision_id=request["id"], title=request["question"], question=request["question"],
                     recommend=request["recommend"], alternatives=request.get("alternatives", ""),
                     context=goal["brief"], source_seat=self.kernel.config.chief.id,
-                    links=[{"goal_id": goal["id"], "kind": request["kind"]}],
+                    links=[{"goal_id": goal["id"], "kind": request["kind"]}]
+                          + ([request["config_change"]] if "config_change" in request else []),
                 )
                 self._notify_waiting_if_external(goal, request)
             elif item.status != "pending":
@@ -718,6 +725,10 @@ class GoalEngine:
                 raise ValueError("Reconcile pending parallel edits with an integration work order before delivery")
             goal.update(status="completed", result=required_text(action, "result"),
                         evidence=required_text(action, "evidence"))
+        elif kind == "update_settings":
+            receipt = self.kernel.apply_config_changes(action.get("changes"), goal=goal)
+            if goal["status"] != "waiting":
+                goal.update(status="queued", recovery=receipt + "\nVerify the applied settings before delivery.")
         elif kind == "failed":
             goal.update(status="failed", result=required_text(action, "result"))
         elif kind in ("decision", "authorization"):

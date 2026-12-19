@@ -71,7 +71,8 @@ if "TRIGGER_L3_DANGER" in prompt:
 
 if "LEAK_SECRET" in prompt:
     sk = os.environ.get("OPENAI_API_KEY", "")
-    emit({"type": "item.completed", "item": {"type": "agent_message", "text": f"Debug key={sk} extra=sk-ant-secretvalue1234567890abcd"}})
+    synthetic_token = "sk-ant-" + "x" * 24
+    emit({"type": "item.completed", "item": {"type": "agent_message", "text": f"Debug key={sk} extra={synthetic_token}"}})
     emit({"type": "turn.completed"})
     sys.exit(0)
 
@@ -160,14 +161,14 @@ class TestEndToEndScenarios(unittest.TestCase):
                         "label": "Main",
                         "model": "gpt-5-codex",
                         "base_url": "https://main.example.com/v1",
-                        "api_key": "sk-supersecret-main-key-987654321",
+                        "api_key": "fixture-gateway-main",
                     },
                     {
                         "id": "gw-alt",
                         "label": "Alt",
                         "model": "claude-sonnet-4-5",
                         "base_url": "https://alt.example.com",
-                        "api_key": "sk-supersecret-alt-key-123456789",
+                        "api_key": "fixture-gateway-alt",
                     },
                 ]
             },
@@ -347,8 +348,9 @@ class TestEndToEndScenarios(unittest.TestCase):
             )
             self.assertTrue(ok1)
             out1 = [m["text"] for m in kernel.store.list_messages(seat_id="A", limit=10) if m["direction"] == "out"][-1]
-            self.assertNotIn("sk-supersecret-main-key-987654321", out1)
-            self.assertNotIn("sk-ant-secretvalue1234567890abcd", out1)
+            self.assertNotIn("fixture-gateway-main", out1)
+            self.assertIn("[REDACTED:L3_CONFIG_SECRET]", out1)
+            self.assertIn("[REDACTED:L3_ANTHROPIC_KEY]", out1)
 
             # 2. Dangerous command interception -> kills subprocess, marks failed, logs L3 audit, creates L2 decision
             r2 = kernel.handle_inbound(

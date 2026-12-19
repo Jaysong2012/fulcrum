@@ -336,6 +336,8 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/decisions":
+                if any(link.get("kind") == "config_change" for link in body.get("links", []) if isinstance(link, dict)):
+                    raise ValueError("Configuration changes must originate in an owner conversation")
                 item = k.decisions.ask_l2(
                     decision_id=str(body.get("decision_id") or ""),
                     title=str(body.get("title") or "Untitled Decision"),
@@ -356,8 +358,12 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                 if not resolution:
                     self._send_json({"error": "resolution is required"}, HTTPStatus.BAD_REQUEST)
                     return
-                item = k.decisions.resolve_l2(
+                private = body.get("private")
+                if private is not None and not isinstance(private, dict):
+                    raise ValueError("Private inputs must be keyed by configuration field")
+                item = k.resolve_decision(
                     did,
+                    private=private,
                     resolution=resolution,
                     status=str(body.get("status") or "resolved"),
                     actor="owner@web",
@@ -377,6 +383,12 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                     links=body.get("links") or [],
                 )
                 self._send_json({"ok": True, "audit": entry.to_dict()}, HTTPStatus.CREATED)
+                return
+
+            if path == "/api/setup":
+                pf = k.quick_setup(str(body.get("base_url") or ""), str(body.get("api_key") or ""),
+                                   str(body.get("model") or ""))
+                self._send_json({"preflight": pf, "fleet": k.fleet_snapshot()})
                 return
 
             if path == "/api/settings":

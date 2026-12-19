@@ -16,13 +16,14 @@ from typing import Any, Dict, List, Optional
 
 from fulcrum import __version__
 from fulcrum.adapters.web import WebCockpitAdapter
-from fulcrum.config import FulcrumConfig, init_config_file, load_config, resolve_config_path, run_preflight_checks
+from fulcrum.config import FulcrumConfig, init_config_file, load_config, resolve_config_path, run_preflight_checks, write_json_secure
 from fulcrum.core.decision import DecisionCenter
 from fulcrum.core.event_bus import EventBus
 from fulcrum.core.gateway import GatewayManager
 from fulcrum.core.orchestrator import FulcrumKernel
 from fulcrum.core.plugin_loader import instantiate_plugins
 from fulcrum.core.store import StateStore
+from fulcrum.core.types import OutboundMessage
 from fulcrum.core.worktree import WorktreeManager
 
 
@@ -65,35 +66,60 @@ def cmd_serve(args: argparse.Namespace) -> int:
         init_config_file(target_cfg, force=False, with_token=is_remote)
         print(f"Initialized local config at {target_cfg} (mode 0600)")
 
-    cfg = load_config(target_cfg)
-    if args.host:
-        cfg.web_adapter["host"] = args.host
-    if args.port:
-        cfg.web_adapter["port"] = args.port
-
-    kernel = FulcrumKernel(cfg)
-
-    web_adapter: Optional[WebCockpitAdapter] = None
-    if cfg.web_adapter.get("enabled", True):
-        web_adapter = WebCockpitAdapter(kernel, cfg.web_adapter)
-        kernel.register_adapter(web_adapter)
-
-    for plugin in instantiate_plugins(kernel, cfg.plugins):
-        kernel.register_adapter(plugin)
-
     stop_ev = threading.Event()
+    signal.signal(signal.SIGINT, lambda *_: stop_ev.set())
+    signal.signal(signal.SIGTERM, lambda *_: stop_ev.set())
+    previous = None
+    overrides = {k: v for k, v in {"host": args.host, "port": args.port}.items() if v}
+    previous_overrides = overrides
+    notice = ""
+    origin = None
+    while not stop_ev.is_set():
+        kernel = None
+        web_adapter = None
+        try:
+            cfg = load_config(target_cfg)
+            cfg.web_adapter.update(overrides)
+            kernel = FulcrumKernel(cfg)
+            if cfg.web_adapter.get("enabled", True):
+                web_adapter = WebCockpitAdapter(kernel, cfg.web_adapter)
+                kernel.register_adapter(web_adapter)
+            for plugin in instantiate_plugins(kernel, cfg.plugins):
+                kernel.register_adapter(plugin)
+            kernel.start()
+        except Exception as exc:
+            if kernel:
+                kernel.stop()
+            if previous is None:
+                print(f"Cannot start Fulcrum: {exc}", file=sys.stderr)
+                return 1
+            write_json_secure(target_cfg, previous)
+            previous = None
+            overrides = previous_overrides
+            notice = f"新设置启动失败，已恢复上一次配置（{type(exc).__name__}）。"
+            continue
+        try:
+            if notice:
+                kernel.decisions.log_l1(title="内核配置加载结果", action=notice, reason="服务启动检查")
+                if origin:
+                    kernel._emit_outbound(OutboundMessage(target_adapter=origin.source_adapter,
+                        channel_id=origin.channel_id, seat_id=origin.seat_id, seat_name=origin.seat_name, text=notice))
+            _print_startup(kernel, web_adapter)
+            while not stop_ev.wait(0.5):
+                with kernel._dispatch_lock:
+                    if kernel.reload_requested.is_set():
+                        previous, origin = kernel.reload_previous, kernel.reload_origin
+                        previous_overrides = overrides
+                        overrides = {k: v for k, v in overrides.items() if f"adapters.web.{k}" not in kernel.reload_fields}
+                        notice = "内核已使用新配置重新启动。"
+                        break
+        finally:
+            kernel.stop()
+    return 0
 
-    def _on_sig(_sig: int, _frame: Any) -> None:
-        stop_ev.set()
 
-    signal.signal(signal.SIGINT, _on_sig)
-    signal.signal(signal.SIGTERM, _on_sig)
-
-    try:
-        kernel.start()
-    except (ValueError, OSError) as exc:
-        print(f"Cannot start Fulcrum: {exc}", file=sys.stderr)
-        return 1
+def _print_startup(kernel, web_adapter):
+    cfg = kernel.config
     pf = kernel.preflight()
     print(f"⚡ Fulcrum v{__version__} started (node={cfg.node_name})")
     print(f"   Config    : {cfg.config_path} (mode 0600)")
@@ -108,13 +134,6 @@ def cmd_serve(args: argparse.Namespace) -> int:
             print(f"   Auth Token: configured in {cfg.config_path}")
     print("Press Ctrl+C to stop.")
 
-    try:
-        while not stop_ev.wait(0.5):
-            pass
-    finally:
-        print("\nShutting down Fulcrum gracefully...")
-        kernel.stop()
-    return 0
 
 
 def cmd_status(args: argparse.Namespace) -> int:
