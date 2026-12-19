@@ -17,6 +17,8 @@ from typing import Any, Dict, List, Optional, Tuple
 from fulcrum.config import (
     FulcrumConfig,
     GatewayProfile,
+    expand_env_vars,
+    gateway_base_url,
     mask_secret,
     persist_config,
     provider_for_protocols,
@@ -165,6 +167,24 @@ def compute_smart_cooldown_until(now_ts: float, default_sec: int, reason_text: s
     return float(now_ts + default_sec)
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Authenticated control and probe requests must stay at the configured destination."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def gateway_credentials(existing: Optional[GatewayProfile], base_url: str, proxy: str,
+                        api_key: str) -> Tuple[str, Dict[str, str]]:
+    saved = existing if existing and existing.matches_destination(base_url, proxy) else None
+    key = expand_env_vars(api_key.strip())
+    if not api_key.strip() and saved:
+        key = saved.api_key
+    if not key:
+        raise ValueError("首次连接或更换网关地址、代理时需要填写 API Key。")
+    return key, saved.extra_env if saved else {}
+
+
 def probe_endpoint(
     base_url: str,
     api_key: str,
@@ -191,11 +211,8 @@ def probe_endpoint(
 
     models_url = f"{base}/models" if base.endswith("/v1") else f"{base}/v1/models"
     req = urllib.request.Request(models_url, headers=headers, method="GET")
-    opener = (
-        urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
-        if proxy
-        else urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    )
+    proxies = {"http": proxy, "https": proxy} if proxy else {}
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler(proxies), NoRedirect())
     t0 = time.time()
     try:
         with opener.open(req, timeout=timeout) as resp:
@@ -432,7 +449,7 @@ class GatewayManager:
         base_url: str,
         api_key: str = "",
         model: str = "claude-sonnet-4-5",
-        proxy: str = "",
+        proxy: Optional[str] = None,
         provider: str = "",
         protocols: Optional[List[str]] = None,
         enabled: bool = True,
@@ -444,14 +461,12 @@ class GatewayManager:
             provider = provider_for_protocols(protocols)
         if provider and provider not in ("claude-code", "codex", "both"):
             raise ValueError(f"Unknown gateway provider: {provider}")
-        clean_url = (base_url or "").strip().rstrip("/")
-        if not clean_url or not (clean_url.startswith("http://") or clean_url.startswith("https://")):
-            raise ValueError("base_url must start with http:// or https://")
-
+        clean_url = gateway_base_url(base_url)
         with self._lock:
             existing = self.config.gateways.get(gateway_id.strip().lower()) if gateway_id else None
-            if not api_key.strip() and not (existing and existing.api_key):
-                raise ValueError("api_key is required")
+            if proxy is None:
+                proxy = existing.proxy if existing else ""
+            key, overrides = gateway_credentials(existing, clean_url, proxy, api_key)
             if existing:
                 target = replace(existing)
             else:
@@ -463,16 +478,16 @@ class GatewayManager:
                     gid = f"{slug}-{idx}"
                     idx += 1
                 target = GatewayProfile(gid, gid, "", "", "", provider=self.config.runtime["provider"])
+            target.api_key = key
             if api_key.strip():
-                target.api_key = target.raw_api_key = api_key.strip()
+                target.raw_api_key = api_key.strip()
             target.label = (label or target.label).strip()
             target.base_url = clean_url
             target.model = (model or target.model or "claude-sonnet-4-5").strip()
             target.proxy = (proxy or "").strip()
             target.enabled = bool(enabled)
             target.provider = provider or target.provider
-            if extra_env is not None:
-                target.extra_env = {str(k): str(v) for k, v in extra_env.items()}
+            target.extra_env = overrides if extra_env is None else {str(k): str(v) for k, v in extra_env.items()}
 
             pool = [target if g.id == target.id else g for g in self.config.gateway_pool]
             if not existing:

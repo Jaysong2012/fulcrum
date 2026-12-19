@@ -8,7 +8,7 @@ Fulcrum is a **Personal Chief-of-Staff Agent Kernel** built on top of local Codi
 
 For example, you might ask, “Check that the client and server can ship together. Fix any compatibility issues and ask me before releasing.” The assistant can assign the investigations, coordinate interface changes on a shared goal feature branch, and arrange an integration test. You retain the release decision and can ask for progress at any time via Web, CLI, or chat.
 
-The web interface is the built-in communication channel, and the kernel natively handles channel-agnostic delegation and sign-off commands (`/goal`, `/goals`, `/approve`, `/reject`). Any attached IM `ChannelAdapter` (such as future WeChat or Feishu plugins) automatically inherits deduplicated decision cards, in-chat sign-off, and completion delivery backed by the workstation kernel.
+The built-in Web interface provides local setup, assistant chat and execution history, and the kernel natively handles channel-agnostic delegation and sign-off commands (`/goal`, `/goals`, `/approve`, `/reject`). Any attached IM `ChannelAdapter` (such as future WeChat or Feishu plugins) automatically inherits deduplicated decision cards, in-chat sign-off, and completion delivery backed by the workstation kernel.
 
 [![MIT license](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-blue.svg)](pyproject.toml)
@@ -23,7 +23,7 @@ cd fulcrum
 python3 -m fulcrum serve
 ```
 
-For a remote server, run the same commands there, then run `ssh -N -L 7788:127.0.0.1:7788 user@server` on your computer. Open the local address below while the tunnel is running. Binding the server directly to an external interface requires `adapters.web.auth_token`.
+Web listens exclusively on loopback, by default `127.0.0.1:7788`. Use the local browser for setup or direct assistant chat. An optional `adapters.web.auth_token` adds authentication for local clients. To test a remote instance, run `ssh -N -L 127.0.0.1:7788:127.0.0.1:7788 user@server` on your computer and open the local address below. When upgrading an installation that used an external listener, set `adapters.web.host` to `127.0.0.1` or `::1` and restart. WeChat QR pairing and Feishu account binding are planned mobile control channels.
 
 1. Open **http://127.0.0.1:7788**, enter the gateway **Base URL**, **API Key** and **model ID** under **设置** (Settings). Check every protocol the gateway supports, then select **保存并准备环境**.
 2. A fresh installation starts with one assistant, three workers (A, B and C), safe permissions and `~/workspace`. Setup creates the workspace and uses the supplied model ID. Messages prepares Claude Code. Responses prepares Codex. Checking both prepares both CLIs and preserves existing seat assignments. New seats inherit the fleet default (initially Claude Code). Setup reuses installed clients and installs missing ones under the Fulcrum data directory using npm. Provide the CLIs or install Node.js 18+ and npm.
@@ -33,7 +33,7 @@ For a remote server, run the same commands there, then run `ssh -N -L 7788:127.0
 
 Ask the assistant in chat, for example “Keep two workers and put A in charge of tests”, “Change the primary model to my-model”, or “Set the planning budget to 20 turns”. The kernel validates, persists and reports the change. You can also ask about the current configuration.
 
-This covers seat prompts and workspaces, runtime limits, gateway profiles, Web, plugins and storage paths. To rotate a key, ask in chat and enter its value in the private field on the authorization card. Sensitive changes show the proposed fields for approval. The service reloads approved startup changes and restores the preceding configuration on startup failure. Changing the data directory switches the active state database. The advanced forms remain available.
+This covers seat prompts and workspaces, runtime limits, gateway profiles, Web, plugins and storage paths. To rotate a key, ask in chat and enter its value in the private field on the authorization card. Changing a gateway’s Base URL or proxy also requires its credentials. Gateway-specific environment settings, including custom authentication headers, apply to their original destination. Specify any overrides needed for the new destination. Sensitive changes show the proposed fields for approval. The service reloads approved startup changes and restores the preceding configuration on startup failure. Changing the data directory switches the active state database. The advanced forms remain available.
 
 For interactive installation, run `bash scripts/bootstrap.sh` from the checkout, or use `python3 -m fulcrum setup`. The script can install the selected CLIs via npm, create the workspace and write the configuration. Run `python3 -m fulcrum doctor` to check readiness. An editable install (`python3 -m pip install -e .`) also makes the `fulcrum` command available from other directories.
 

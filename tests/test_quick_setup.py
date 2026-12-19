@@ -189,6 +189,21 @@ class QuickSetupTests(unittest.TestCase):
         self.assertNotIn(value, self.runtime.calls[-1])
         self.assertEqual(self.kernel.store.pending_continuations(), [])
 
+    def test_chat_gateway_move_requests_a_private_key_in_the_original_conversation(self):
+        (self.root / "workspace").mkdir()
+        self.kernel.gateway.upsert_gateway(gateway_id="primary", label="Main", base_url="https://one.example",
+            api_key="fixture-one", extra_env={"OPENAI_API_KEY": "fixture-override"})
+        self.ask("更换主网关地址", {"gateways.pool.primary.base_url": "https://two.example"})
+        item, = self.kernel.store.list_decisions("pending")
+        link = next(link for link in item.links if link.get("kind") == "config_change")
+        self.assertEqual(link["private_fields"], ["gateways.pool.primary.api_key"])
+        self.assertEqual(self.kernel.config.gateways["primary"].base_url, "https://one.example")
+        self.api(f"/api/decisions/{item.decision_id}/resolve", {"resolution": "批准",
+            "private": {"gateways.pool.primary.api_key": "fixture-two"}})
+        saved = load_config(str(self.file)).gateways["primary"]
+        self.assertEqual((saved.base_url, saved.api_key, saved.extra_env), ("https://two.example", "fixture-two", {}))
+        self.assertNotIn("fixture-two", json.dumps(self.api("/api/messages")))
+
     def test_decline_stale_approval_and_invalid_patch_preserve_configuration(self):
         (self.root/'workspace').mkdir()
         changes = {'runtime.l3_guardrails':False}

@@ -5,7 +5,7 @@ import shutil
 import subprocess
 import urllib.parse
 
-from fulcrum.config import PROTOCOL_RUNTIMES, detect_cli_binary, provider_for_protocols
+from fulcrum.config import PROTOCOL_RUNTIMES, detect_cli_binary, gateway_base_url, provider_for_protocols
 from fulcrum.core.config_changes import config_document, revision
 
 
@@ -50,10 +50,8 @@ def quick_gateway(config):
 
 
 def configure_quick_start(kernel, base_url, api_key, model, protocols=None):
-    base = base_url.strip().rstrip("/")
+    base = gateway_base_url(base_url)
     url = urllib.parse.urlsplit(base)
-    if url.scheme not in ("http", "https") or not url.hostname or url.username is not None or url.query or url.fragment:
-        raise ValueError("请输入完整的 HTTP(S) Base URL，密钥请填在 API Key 栏。")
     key = api_key.strip()
     cfg = kernel.config
     with kernel._dispatch_lock, kernel.gateway._lock:

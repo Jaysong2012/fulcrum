@@ -2,13 +2,19 @@
 
 import json
 import os
+import socket
+import subprocess
+import sys
 import tempfile
 import unittest
 import urllib.error
 import urllib.request
+from unittest.mock import patch
 
 from fulcrum.adapters.web import WebCockpitAdapter
-from fulcrum.config import load_config, write_json_secure
+from fulcrum.config import load_config, run_preflight_checks, write_json_secure
+from fulcrum.cli import _api_request
+from fulcrum.core.config_changes import prepare_changes
 from fulcrum.core.orchestrator import FulcrumKernel
 from tests.test_orchestrator import FakeRuntime
 
@@ -109,11 +115,87 @@ class TestWebCockpitAPI(unittest.TestCase):
         self.assertEqual([m["message_id"] for m in older["messages"]], ["a"])
         self.assertFalse(older["has_more"])
 
-    def test_remote_listener_requires_token(self):
-        adapter = WebCockpitAdapter(self.kernel, {"host": "0.0.0.0", "port": 0, "auth_token": ""})
-        self.addCleanup(adapter.stop)
-        with self.assertRaisesRegex(ValueError, "adapters.web.auth_token"):
-            adapter.start(self.kernel.handle_inbound)
+    def test_local_only_policy_applies_before_bind_and_config_approval(self):
+        for host in ("0.0.0.0", "::", "192.0.2.1", "gateway.example"):
+            for token in ("", self.token):
+                with self.subTest(host=host, token_set=bool(token)), patch.object(socket.socket, "bind") as bind:
+                    with self.assertRaisesRegex(ValueError, "adapters.web.host"):
+                        WebCockpitAdapter(self.kernel, {"host": host, "port": 0, "auth_token": token}).start(self.kernel.handle_inbound)
+                    bind.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "adapters.web.host"):
+                prepare_changes(self.cfg, {"adapters.web.host": host})
+        self.cfg.web_adapter["host"] = "0.0.0.0"
+        self.assertIn("web_host", run_preflight_checks(self.cfg)["missing"])
+
+    def test_serve_rejects_nonlocal_override_before_creating_config(self):
+        path = os.path.join(self._tmp.name, "new-config.json")
+        result = subprocess.run([sys.executable, "-m", "fulcrum", "--config", path, "serve", "--host", "0.0.0.0"],
+                                capture_output=True, text=True, timeout=5)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("adapters.web.host", result.stderr)
+        self.assertFalse(os.path.exists(path))
+
+    def test_localhost_and_ipv6_allow_local_chat_without_credentials(self):
+        for host in ("localhost", "::1"):
+            with self.subTest(host=host):
+                if host == "::1" and not socket.has_ipv6:
+                    continue
+                adapter = WebCockpitAdapter(self.kernel, {"host": host, "port": 0})
+                adapter.start(self.kernel.handle_inbound)
+                try:
+                    cfg = load_config(self.cfg.config_path)
+                    cfg.web_adapter.update(host=host, port=adapter.bound_port, auth_token="")
+                    self.assertTrue(_api_request(cfg, "POST", "/api/chat", {"text":"你好"})["ok"])
+                finally:
+                    adapter.stop()
+
+    def test_browser_requests_use_the_local_origin_including_port(self):
+        for path, method in (("/", "GET"), ("/api/overview", "GET"), ("/api/chat", "POST"), ("/api/worktrees/example", "DELETE")):
+            req = urllib.request.Request(self.base + path, method=method, headers={
+                "Authorization": f"Bearer {self.token}", "Content-Type": "application/json", "Origin": "http://localhost:1",
+            })
+            with self.subTest(path=path), self.assertRaises(urllib.error.HTTPError) as denied:
+                self.opener.open(req, timeout=3)
+            self.assertEqual(denied.exception.code, 403)
+        req = urllib.request.Request(self.base + "/api/health", headers={"Origin": self.base})
+        with self.opener.open(req, timeout=3) as response:
+            self.assertTrue(json.load(response)["ok"])
+
+    def test_invalid_history_pagination_returns_json_error(self):
+        for path in ("messages", "audits", "stream", "goals"):
+            with self.subTest(path=path):
+                with self.assertRaises(urllib.error.HTTPError) as err:
+                    self._req("GET", f"/api/{path}?limit=invalid")
+                self.assertEqual(err.exception.code, 400)
+                self.assertIn("error", json.load(err.exception))
+
+    def test_gateway_edits_scope_saved_credentials_to_the_same_destination(self):
+        original = dict(id="primary", base_url="https://one.example/v1", api_key="fixture-one")
+        self._req("POST", "/api/gateways", original)
+        existing = self.cfg.gateways["primary"]
+        existing.extra_env = {"ANTHROPIC_CUSTOM_HEADERS": "X-Fixture: first"}
+        with patch("fulcrum.adapters.web.server.probe_endpoint", return_value=(True, "ok", 0)) as probe:
+            self._req("POST", "/api/gateways/test", {"id": "primary"})
+            self.assertEqual(probe.call_args.args[1], original["api_key"])
+            self.assertEqual(probe.call_args.kwargs["extra_env"], existing.extra_env)
+            probe.reset_mock()
+            for change in ({"base_url": "https://two.example/v1"}, {"proxy": "http://proxy.example"}):
+                candidate = {**original, **change, "api_key": ""}
+                for endpoint in ("/api/gateways/test", "/api/gateways"):
+                    with self.subTest(endpoint=endpoint, change=change):
+                        with self.assertRaises(urllib.error.HTTPError) as err:
+                            self._req("POST", endpoint, candidate)
+                        self.assertEqual(err.exception.code, 400)
+                self.assertEqual(load_config(self.cfg.config_path).gateways["primary"].api_key, original["api_key"])
+            probe.assert_not_called()
+            candidate = dict(id="primary", base_url="https://two.example/v1", api_key="fixture-two")
+            self._req("POST", "/api/gateways/test", candidate)
+            self.assertEqual(probe.call_args.args, (candidate["base_url"], candidate["api_key"]))
+            self.assertFalse(probe.call_args.kwargs["extra_env"])
+            self._req("POST", "/api/gateways", candidate)
+            saved = load_config(self.cfg.config_path).gateways["primary"]
+            self.assertEqual(saved.api_key, candidate["api_key"])
+            self.assertEqual(saved.extra_env, {})
 
     def test_preflight_settings_solo_chief_and_gateway_crud(self):
         # Preflight reports missing LLM gateway initially (default placeholder key is empty)

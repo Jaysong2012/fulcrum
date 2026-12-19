@@ -16,10 +16,10 @@ from typing import Any, Dict, List, Optional
 
 from fulcrum import __version__
 from fulcrum.adapters.web import WebCockpitAdapter
-from fulcrum.config import FulcrumConfig, init_config_file, load_config, resolve_config_path, run_preflight_checks, write_json_secure
+from fulcrum.config import FulcrumConfig, init_config_file, load_config, local_web_host, resolve_config_path, run_preflight_checks, write_json_secure
 from fulcrum.core.decision import DecisionCenter
 from fulcrum.core.event_bus import EventBus
-from fulcrum.core.gateway import GatewayManager
+from fulcrum.core.gateway import GatewayManager, NoRedirect
 from fulcrum.core.orchestrator import FulcrumKernel
 from fulcrum.core.plugin_loader import instantiate_plugins
 from fulcrum.core.store import StateStore
@@ -32,7 +32,9 @@ def _api_request(cfg: FulcrumConfig, method: str, path: str, body: Optional[Dict
     web = cfg.web_adapter
     if not web.get("enabled", True):
         return None
-    host = str(web.get("host") or "127.0.0.1")
+    host = local_web_host(web.get("host") or "127.0.0.1")
+    if ":" in host:
+        host = f"[{host}]"
     port = int(web.get("port") or 7788)
     url = f"http://{host}:{port}{path}"
     headers = {"Content-Type": "application/json"}
@@ -41,7 +43,7 @@ def _api_request(cfg: FulcrumConfig, method: str, path: str, body: Optional[Dict
         headers["Authorization"] = f"Bearer {tok}"
     raw = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
     req = urllib.request.Request(url, data=raw, headers=headers, method=method)
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
     try:
         with opener.open(req, timeout=10) as resp:
             return json.loads(resp.read().decode("utf-8"))
@@ -61,9 +63,14 @@ def cmd_init(args: argparse.Namespace) -> int:
 
 def cmd_serve(args: argparse.Namespace) -> int:
     target_cfg = resolve_config_path(args.config)
+    if args.host is not None:
+        try:
+            args.host = local_web_host(args.host)
+        except ValueError as exc:
+            print(exc, file=sys.stderr)
+            return 1
     if not os.path.exists(target_cfg):
-        is_remote = bool(args.host and args.host not in ("127.0.0.1", "localhost"))
-        init_config_file(target_cfg, force=False, with_token=is_remote)
+        init_config_file(target_cfg, force=False, with_token=False)
         print(f"Initialized local config at {target_cfg} (mode 0600)")
 
     stop_ev = threading.Event()
@@ -128,7 +135,7 @@ def _print_startup(kernel, web_adapter):
     print(f"   Runtime   : {cfg.runtime.get('provider', 'claude-code')}")
     print(f"   Readiness : {'🟢 READY' if pf['ready'] else '🟠 SETUP REQUIRED -> open Web UI to finish configuration'}")
     if web_adapter:
-        url = f"http://{web_adapter.host}:{web_adapter.bound_port}"
+        url = f"http://{web_adapter.url_host}:{web_adapter.bound_port}"
         print(f"   Web UI    : {url}")
         if web_adapter.auth_token:
             print(f"   Auth Token: configured in {cfg.config_path}")
@@ -452,7 +459,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.set_defaults(func=cmd_init)
 
     p_srv = sub.add_parser("serve", help="Start Fulcrum Kernel, Web Cockpit, and configured ChannelAdapters")
-    p_srv.add_argument("--host", default=None)
+    p_srv.add_argument("--host", default=None, help="Local Web listener (localhost or a loopback IP only)")
     p_srv.add_argument("--port", type=int, default=None)
     p_srv.set_defaults(func=cmd_serve)
 

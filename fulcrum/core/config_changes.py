@@ -8,7 +8,7 @@ import re
 from urllib.parse import urlsplit
 
 from fulcrum.config import (AgentSeatConfig, GatewayProfile, build_workers_by_count, config_from_dict,
-                            default_config_dict, provider_for_protocols, run_preflight_checks)
+                            default_config_dict, gateway_base_url, local_web_host, provider_for_protocols, run_preflight_checks)
 from fulcrum.core.guardrails import check_protected_file_path, collect_protected_paths
 
 COLLECTIONS = {"fleet.workers": "id", "gateways.pool": "id", "adapters.plugins": "name"}
@@ -76,6 +76,16 @@ def prepare_changes(cfg, changes, private=None):
     if not isinstance(changes, dict) or not changes or len(changes) > 80:
         raise ValueError("请指定要调整的配置项。")
     doc = config_document(cfg)
+    changes = dict(changes)
+    for raw in doc["gateways"]["pool"]:
+        gateway = cfg.gateways[raw["id"]]
+        prefix = f"gateways.pool.{gateway.id}."
+        base = changes.get(prefix + "base_url", gateway.base_url)
+        proxy = changes.get(prefix + "proxy", gateway.proxy)
+        if isinstance(base, str) and isinstance(proxy, str) and not gateway.matches_destination(base, proxy):
+            # Only carry overrides explicitly supplied for this destination into the new profile.
+            raw["extra_env"] = {}
+            changes.setdefault(prefix + "api_key", SECRET_INPUT)
     schema = default_config_dict()
     seat = AgentSeatConfig("A", "Engineer A", "Full-stack autonomous software engineer").to_dict()
     gateway = GatewayProfile("primary", "Primary", "claude-sonnet-4-5", "", "").to_raw_dict()
@@ -163,6 +173,8 @@ def prepare_changes(cfg, changes, private=None):
                 if expected is not None and not dynamic and type(value) is not type(expected):
                     if not (type(expected) is float and type(value) is int):
                         raise ValueError(f"配置值类型不正确：{path}")
+                if value and parts[:2] == ["gateways", "pool"] and len(parts) == 4 and name == "base_url":
+                    value = gateway_base_url(value)
                 current[name] = value
         restart |= path.startswith(("adapters.", "data_dir")) or path == "fleet.chief.id"
         needs_auth |= (restart or secret_field(path) or path.startswith("gateways.pool") and not path.endswith((".model", ".label"))
@@ -171,6 +183,8 @@ def prepare_changes(cfg, changes, private=None):
     if len(doc["fleet"]["workers"]) > 8 or not doc["gateways"]["pool"]:
         raise ValueError("最多支持 8 个工作席位，网关池至少保留一个条目。")
     after = config_from_dict(cfg.config_path, doc)
+    if "adapters.web.host" in changes or changes.get("adapters.web.enabled") is True:
+        local_web_host(after.web_adapter["host"])
     if "gateway_mode" in changes:
         mode = changes["gateway_mode"]
         if restart:

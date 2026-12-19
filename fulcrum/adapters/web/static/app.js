@@ -21,6 +21,9 @@
 
   if (new URLSearchParams(location.search).get("token")) {
     localStorage.setItem("fulcrum_token", state.token);
+    const url = new URL(location.href);
+    url.searchParams.delete("token");
+    history.replaceState(history.state, "", url);
   }
 
   const $ = (id) => document.getElementById(id);
@@ -422,7 +425,7 @@
     $("gw-enabled").checked = g.enabled !== false;
     $("gw-form-heading").textContent = `✏️ Edit Gateway: ${g.id}`;
     $("btn-gw-cancel-edit").classList.remove("hidden");
-    $("gw-form-status").textContent = g.has_api_key ? `Current key: ${g.api_key_masked} (leave blank to keep)` : "";
+    $("gw-form-status").textContent = g.has_api_key ? `当前密钥 ${g.api_key_masked}。更换地址或代理时，请填写对应的密钥。` : "";
     $("gw-form-status").className = "form-status";
     $("gw-label").focus();
   }

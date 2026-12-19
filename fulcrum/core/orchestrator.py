@@ -1216,6 +1216,10 @@ class FulcrumKernel:
             before = config_document(self.config)
             doc, cfg, sensitive, inputs, restart = prepare_changes(self.config, changes, private)
             summary = "\n".join(f"{k} = {json.dumps(public_value(k, v), ensure_ascii=False)}" for k, v in changes.items())
+            for gateway in cfg.gateway_pool:
+                old = self.config.gateways.get(gateway.id)
+                if old and not old.matches_destination(gateway.base_url, gateway.proxy) and old.extra_env:
+                    summary += f"\n网关 {gateway.id} 的新地址或代理仅使用本次指定的网关环境变量。"
             if sensitive and approval is None:
                 description = summary
                 if restart:

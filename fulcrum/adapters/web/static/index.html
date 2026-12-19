@@ -143,7 +143,7 @@
               </label>
               <label class="span-2">
                 <span>API Key / Auth Token <small id="gw-key-hint" class="muted">(stored locally in 0600 config.json)</small></span>
-                <input id="gw-key" type="password" placeholder="sk-ant-... (leave blank when editing to keep existing key)" />
+                <input id="gw-key" type="password" autocomplete="new-password" placeholder="地址和代理相同时，留空沿用当前密钥" />
               </label>
               <label>
                 <span>HTTP Proxy (optional)</span>
@@ -211,7 +211,7 @@
           <details class="card inventory">
             <summary>当前席位的执行配置</summary>
             <div id="seat-inventory"></div>
-            <p class="muted">通信渠道：Web 已接入 · 微信、飞书待接入</p>
+            <p class="muted">本机 Web 可用于配置和对话 · 微信扫码、飞书绑定待接入</p>
           </details>
 
           <div class="card form-card" style="margin-top: 16px;">

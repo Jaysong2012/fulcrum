@@ -235,7 +235,7 @@ class TestGatewayFailover(unittest.TestCase):
             mgr.upsert_gateway(
                 gateway_id="gw-3",
                 label="Tertiary Renamed",
-                base_url="https://three-v2.example.com",
+                base_url="https://three.example.com/",
                 api_key="",
                 model="m-3-new",
             )

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import ipaddress
 import json
 import os
 import re
@@ -11,6 +12,7 @@ import shutil
 import tempfile
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit
 
 DEFAULT_DATA_DIR = os.path.expanduser("~/.fulcrum")
 DEFAULT_CONFIG_PATH = os.path.join(DEFAULT_DATA_DIR, "config.json")
@@ -223,6 +225,14 @@ class AgentSeatConfig:
 PROTOCOL_RUNTIMES = {"messages": "claude-code", "responses": "codex"}
 
 
+def gateway_base_url(value: str) -> str:
+    base = value.strip().rstrip("/")
+    url = urlsplit(base)
+    if url.scheme not in ("http", "https") or not url.hostname or url.username is not None or url.query or url.fragment:
+        raise ValueError("请输入完整的 HTTP(S) Base URL，密钥请填在 API Key 栏。")
+    return base
+
+
 def provider_for_protocols(protocols: List[str]) -> str:
     if not isinstance(protocols, list) or not protocols or any(
         not isinstance(p, str) or p not in PROTOCOL_RUNTIMES for p in protocols
@@ -247,6 +257,9 @@ class GatewayProfile:
 
     def supports(self, engine: str) -> bool:
         return self.provider in (engine, "both")
+
+    def matches_destination(self, base_url: str, proxy: str) -> bool:
+        return self.base_url.rstrip("/") == base_url.strip().rstrip("/") and self.proxy == proxy.strip()
 
     @property
     def protocols(self) -> List[str]:
@@ -323,6 +336,20 @@ class FulcrumConfig:
             if seat.id.lower() == key:
                 return seat
         return None
+
+
+def local_web_host(value: str) -> str:
+    """Resolve the built-in Web listener to a numeric loopback address without DNS."""
+    host = str(value).strip().lower()
+    if host == "localhost":
+        return "127.0.0.1"
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        addr = None
+    if addr and addr.is_loopback and "%" not in host:
+        return str(addr)
+    raise ValueError("adapters.web.host 仅允许 localhost 或回环 IP，例如 127.0.0.1、::1。")
 
 
 def resolve_config_path(explicit_path: Optional[str] = None) -> str:
@@ -579,6 +606,13 @@ def run_preflight_checks(config: FulcrumConfig, seat: Optional[AgentSeatConfig] 
     4. Git CLI available for isolated multi-repo worktrees.
     """
     checks: List[Dict[str, Any]] = []
+
+    if seat is None and config.web_adapter.get("enabled", True):
+        try:
+            local_web_host(config.web_adapter.get("host") or "127.0.0.1")
+        except ValueError as exc:
+            checks.append({"id": "web_host", "title": "Local Web listener", "ok": False, "required": True,
+                           "detail": str(exc), "fix_hint": "Set adapters.web.host to 127.0.0.1 or ::1."})
 
     provider = str(config.runtime.get("provider") or "claude-code").strip().lower()
     if provider not in ("claude-code", "codex"):

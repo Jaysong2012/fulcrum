@@ -8,6 +8,8 @@ import json
 import mimetypes
 import os
 import queue
+import re
+import socket
 import threading
 import urllib.parse
 from http import HTTPStatus
@@ -15,7 +17,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Dict, Optional
 
 from fulcrum.adapters.base import ChannelAdapter
-from fulcrum.core.gateway import probe_endpoint
+from fulcrum.config import gateway_base_url, local_web_host
+from fulcrum.core.gateway import gateway_credentials, probe_endpoint
 from fulcrum.core.types import AuditLogEntry, DecisionItem, InboundMessage, OutboundMessage, StreamEvent
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
@@ -27,13 +30,16 @@ class _FulcrumHTTPServer(ThreadingHTTPServer):
 
     def __init__(self, server_address, handler_cls, adapter: "WebCockpitAdapter") -> None:
         self.adapter = adapter
+        if ":" in adapter.host:
+            self.address_family = socket.AF_INET6
         super().__init__(server_address, handler_cls)
 
     def server_activate(self) -> None:
-        # Validate the actual bound address before listen(), including hosts resolved via DNS.
-        if not self.adapter.auth_token and not ipaddress.ip_address(self.server_address[0]).is_loopback:
-            raise ValueError("Set adapters.web.auth_token to listen outside loopback, or bind to 127.0.0.1.")
+        local_web_host(self.server_address[0])
         super().server_activate()
+
+    def verify_request(self, request, client_address) -> bool:
+        return ipaddress.ip_address(client_address[0]).is_loopback
 
 
 class _WebRequestHandler(BaseHTTPRequestHandler):
@@ -53,13 +59,18 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
         auth_hdr = self.headers.get("Authorization", "")
         if auth_hdr.startswith("Bearer "):
             candidate = auth_hdr[7:].strip()
-            if hmac.compare_digest(candidate, expected):
+            if hmac.compare_digest(candidate.encode(), expected.encode()):
                 return True
         qs = urllib.parse.parse_qs(parsed.query)
         qtok = (qs.get("token") or [""])[0]
-        if qtok and hmac.compare_digest(qtok, expected):
+        if qtok and hmac.compare_digest(qtok.encode(), expected.encode()):
             return True
         return False
+
+    def end_headers(self) -> None:
+        self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
+        self.send_header("Referrer-Policy", "no-referrer")
+        super().end_headers()
 
     def _send_json(self, obj: Any, status: int = HTTPStatus.OK) -> None:
         raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -67,6 +78,8 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
+        if status >= 400:
+            self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(raw)
 
@@ -82,31 +95,25 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
             raise ValueError("JSON body must be an object")
         return data
 
-    def _check_host_and_origin(
-        self, parsed: urllib.parse.ParseResult, *, require_json_ct: bool = False
-    ) -> Optional[str]:
+    def _check_host_and_origin(self, *, require_json_ct: bool = False) -> Optional[str]:
         """Protects localhost Web Cockpit against DNS Rebinding & cross-site CSRF even when auth_token is empty."""
-        host_hdr = (self.headers.get("Host") or "").strip().lower()
-        host_only = host_hdr.split(":")[0] if not host_hdr.startswith("[") else host_hdr.split("]")[0] + "]"
-        bind_host = self.adapter.host.lower()
-        wildcard_bind = bind_host in ("0.0.0.0", "::", "[::]")
-        allowed_hosts = {"127.0.0.1", "localhost", "[::1]", bind_host}
-        if host_only and host_only not in allowed_hosts:
-            if not (wildcard_bind and self.adapter.auth_token):
-                return f"forbidden host: {host_only}"
-
-        origin = (self.headers.get("Origin") or "").strip()
-        if origin:
-            orig_parsed = urllib.parse.urlparse(origin)
-            orig_host = (orig_parsed.hostname or "").lower()
-            orig_netloc = (orig_parsed.netloc or "").lower()
-            if orig_host not in {"127.0.0.1", "localhost", "::1", bind_host}:
-                if not (wildcard_bind and self.adapter.auth_token and orig_netloc == host_hdr):
-                    return f"cross-origin request rejected: {origin}"
+        hosts = self.headers.get_all("Host") or []
+        if len(hosts) != 1:
+            return "invalid Host"
+        host_hdr = hosts[0].strip().lower()
+        authority = re.fullmatch(r"(localhost|[0-9.]+|\[[0-9a-f:]+\])(?::([0-9]{1,5}))?", host_hdr)
+        if not authority or authority[1] not in {"localhost", "127.0.0.1", "[::1]", self.adapter.url_host}:
+            return "forbidden Host"
+        # SSH local forwarding can use a different browser port from the bound port.
+        origins = self.headers.get_all("Origin") or []
+        if origins and (len(origins) != 1 or origins[0].lower() != "http://" + host_hdr):
+            return "cross-origin request rejected"
+        if any(name in self.headers for name in ("Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Real-IP")):
+            return "Web requests must connect directly to the local listener"
 
         if require_json_ct:
             ct = (self.headers.get("Content-Type") or "").lower()
-            if not ct.startswith("application/json"):
+            if ct.split(";", 1)[0].strip() != "application/json":
                 return "Content-Type must be application/json"
         return None
 
@@ -162,7 +169,7 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
-        sec_err = self._check_host_and_origin(parsed, require_json_ct=False)
+        sec_err = self._check_host_and_origin()
         if sec_err:
             self._send_json({"error": sec_err}, HTTPStatus.FORBIDDEN)
             return
@@ -186,13 +193,16 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/preflight":
             self._send_json(k.preflight())
             return
-        if path == "/api/goals":
+        if path in ("/api/goals", "/api/messages", "/api/audits", "/api/stream"):
             try:
-                limit = min(100, max(1, int(qs.get("limit", ["30"])[0])))
-                offset = max(0, int(qs.get("offset", ["0"])[0]))
+                default, maximum = (30, 100) if path == "/api/goals" else (80, 200)
+                limit = min(maximum, max(1, int(qs.get("limit", [default])[0])))
+                if path == "/api/goals":
+                    offset = min(2**63 - 1, max(0, int(qs.get("offset", ["0"])[0])))
             except ValueError:
                 self._send_json({"error": "Invalid pagination"}, HTTPStatus.BAD_REQUEST)
                 return
+        if path == "/api/goals":
             goals = k.store.list_goals(limit=limit + 1, offset=offset)
             counts = k.store.goal_counts()
             active = sum(counts.get(status, 0) for status in ("queued", "running", "working", "waiting"))
@@ -225,7 +235,6 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/messages":
             seat_id = (qs.get("seat_id") or [""])[0] or None
-            limit = min(200, max(1, int((qs.get("limit") or ["80"])[0])))
             messages = k.store.list_messages(seat_id=seat_id, channel_id=qs.get("channel_id", [""])[0],
                 source=qs.get("source", [""])[0], before=qs.get("before", [""])[0], limit=limit + 1, include_internal=False)
             page = messages[-limit:]
@@ -242,12 +251,10 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"decisions": [d.to_dict() for d in k.decisions.list_decisions(status=st)]})
             return
         if path == "/api/audits":
-            limit = min(200, max(1, int((qs.get("limit") or ["80"])[0])))
             self._send_json({"audits": [a.to_dict() for a in k.decisions.list_audits(limit=limit)]})
             return
         if path == "/api/stream":
             seat_id = (qs.get("seat_id") or [""])[0] or None
-            limit = min(200, max(1, int((qs.get("limit") or ["80"])[0])))
             self._send_json({"events": k.store.list_stream_events(seat_id=seat_id, limit=limit)})
             return
         if path == "/api/gateway":
@@ -263,7 +270,7 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
-        sec_err = self._check_host_and_origin(parsed, require_json_ct=True)
+        sec_err = self._check_host_and_origin(require_json_ct=True)
         if sec_err:
             self._send_json({"error": sec_err}, HTTPStatus.FORBIDDEN)
             return
@@ -431,7 +438,7 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                     base_url=str(body.get("base_url") or ""),
                     api_key=str(body.get("api_key") or ""),
                     model=str(body.get("model") or "claude-sonnet-4-5"),
-                    proxy=str(body.get("proxy") or ""),
+                    proxy=str(body.get("proxy") or "") if "proxy" in body else None,
                     enabled=bool(body.get("enabled", True)),
                 )
                 self._send_json(
@@ -454,17 +461,10 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/gateways/test":
-                gid = str(body.get("id") or "").strip()
-                base_url = str(body.get("base_url") or "").strip()
-                api_key = str(body.get("api_key") or "").strip()
-                proxy = str(body.get("proxy") or "").strip()
-                extra_env = None
-                if gid and gid in k.config.gateways:
-                    existing = k.config.gateways[gid]
-                    base_url = base_url or existing.base_url
-                    api_key = api_key or existing.api_key
-                    proxy = proxy if "proxy" in body else existing.proxy
-                    extra_env = existing.extra_env
+                existing = k.config.gateways.get(str(body.get("id") or "").strip().lower())
+                base_url = gateway_base_url(str(body.get("base_url", existing.base_url if existing else "") or ""))
+                proxy = str(body.get("proxy", existing.proxy if existing else "") or "").strip()
+                api_key, extra_env = gateway_credentials(existing, base_url, proxy, str(body.get("api_key") or ""))
                 ok, detail, ms = probe_endpoint(base_url, api_key, proxy=proxy, extra_env=extra_env, timeout=5.0)
                 self._send_json({"ok": ok, "detail": detail, "latency_ms": ms})
                 return
@@ -493,7 +493,7 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
-        sec_err = self._check_host_and_origin(parsed, require_json_ct=False)
+        sec_err = self._check_host_and_origin()
         if sec_err:
             self._send_json({"error": sec_err}, HTTPStatus.FORBIDDEN)
             return
@@ -540,13 +540,17 @@ class WebCockpitAdapter(ChannelAdapter):
 
     def __init__(self, kernel: Any, settings: Dict[str, Any]) -> None:
         super().__init__(kernel, settings)
-        self.host = str(self.settings.get("host") or "127.0.0.1")
+        self.host = local_web_host(self.settings.get("host") or "127.0.0.1")
         self.port = int(self.settings.get("port", 7788))
         self.auth_token = str(self.settings.get("auth_token") or "").strip()
         self.stop_event = threading.Event()
         self._on_message: Optional[Callable[[InboundMessage], Dict[str, Any]]] = None
         self._httpd: Optional[_FulcrumHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
+
+    @property
+    def url_host(self) -> str:
+        return f"[{self.host}]" if ":" in self.host else self.host
 
     @property
     def bound_port(self) -> int:
