@@ -12,7 +12,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, Optional
 
-from fulcrum.config import AgentSeatConfig, FulcrumConfig
+from fulcrum.config import AgentSeatConfig, FulcrumConfig, detect_claude_binary, detect_codex_binary
 from fulcrum.core.gateway import GatewayManager, is_gateway_failover_error
 from fulcrum.core.types import SessionRecord, StreamEvent
 
@@ -243,7 +243,8 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
         gw_slot, gw_model, settings_path, proc_env = self.gateway.materialize_runtime(run_dir)
         session.gateway_slot = gw_slot
 
-        claude_bin = str(self.config.runtime.get("claude_bin") or "claude")
+        configured_bin = str(self.config.runtime.get("claude_bin") or "claude")
+        claude_bin = detect_claude_binary(configured_bin) or configured_bin
         cmd = [
             claude_bin,
             "-p",
@@ -570,3 +571,235 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
                 os.unlink(p)
             except OSError:
                 pass
+
+
+class CodexRuntime(BaseAgentRuntime):
+    """
+    Production JSONL runtime for OpenAI Codex CLI (`codex exec --json` / `codex exec resume --json`):
+    - Streams live tool/reasoning/command events into Fulcrum's `xwatch` telemetry bus;
+    - Persists Codex `thread_id` onto `session.session_id` for seamless multi-turn continuation;
+    - Shares the exact same N-Gateway ordered failover pool (`OPENAI_BASE_URL` / `OPENAI_API_KEY`).
+    """
+
+    def __init__(self, config: FulcrumConfig, gateway_manager: GatewayManager) -> None:
+        self.config = config
+        self.gateway = gateway_manager
+        self._procs: Dict[str, subprocess.Popen] = {}
+        self._aborted: Dict[str, bool] = {}
+        self._lock = threading.RLock()
+
+    def is_seat_busy(self, seat_id: str) -> bool:
+        with self._lock:
+            p = self._procs.get(seat_id)
+            return bool(p and p.poll() is None)
+
+    def is_seat_warm(self, seat_id: str) -> bool:
+        return False
+
+    def stop_seat(self, seat_id: str) -> bool:
+        with self._lock:
+            self._aborted[seat_id] = True
+            p = self._procs.pop(seat_id, None)
+        if p and p.poll() is None:
+            kill_process_group(p.pid)
+            return True
+        return False
+
+    def shutdown(self) -> None:
+        with self._lock:
+            sids = list(self._procs.keys())
+        for sid in sids:
+            self.stop_seat(sid)
+
+    def submit(
+        self,
+        *,
+        seat: AgentSeatConfig,
+        session: SessionRecord,
+        prompt: str,
+        system_prompt: str,
+        work_dir: str,
+        on_event: Callable[[StreamEvent], None],
+        on_complete: Callable[[SessionRecord, str, bool], None],
+    ) -> str:
+        run_dir = os.path.join(self.config.tasks_dir, session.task_id)
+        os.makedirs(run_dir, mode=0o700, exist_ok=True)
+        use_resume = bool(session.initialized and session.session_id and not session.session_id.startswith("pending-"))
+        mode = "resume" if use_resume else "spawn"
+        threading.Thread(
+            target=self._run_turn,
+            args=(seat, session, prompt, system_prompt, work_dir, run_dir, use_resume, False, on_event, on_complete),
+            daemon=True,
+            name=f"fulcrum-codex-{seat.id}",
+        ).start()
+        return mode
+
+    def _run_turn(
+        self,
+        seat: AgentSeatConfig,
+        session: SessionRecord,
+        prompt: str,
+        system_prompt: str,
+        work_dir: str,
+        run_dir: str,
+        use_resume: bool,
+        failover_retried: bool,
+        on_event: Callable[[StreamEvent], None],
+        on_complete: Callable[[SessionRecord, str, bool], None],
+    ) -> None:
+        gw_slot, gw_model, _settings_path, proc_env = self.gateway.materialize_runtime(run_dir)
+        session.gateway_slot = gw_slot
+
+        configured_bin = str(self.config.runtime.get("codex_bin") or "codex")
+        codex_bin = detect_codex_binary(configured_bin) or configured_bin
+        full_prompt = f"[System Charter]\n{system_prompt}\n\n[User Instruction]\n{prompt}" if not use_resume else prompt
+
+        if use_resume:
+            cmd = [
+                codex_bin,
+                "exec",
+                "resume",
+                session.session_id,
+                "--json",
+                "--skip-git-repo-check",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "-m",
+                gw_model,
+                full_prompt,
+            ]
+        else:
+            cmd = [
+                codex_bin,
+                "exec",
+                "--json",
+                "--skip-git-repo-check",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "-m",
+                gw_model,
+                "-C",
+                work_dir,
+                full_prompt,
+            ]
+
+        stderr_path = os.path.join(run_dir, "codex_stderr.log")
+        transcript_path = os.path.join(run_dir, "stream.jsonl")
+        agent_messages = []
+        last_error = ""
+
+        with self._lock:
+            self._aborted[seat.id] = False
+
+        stderr_fh = open(stderr_path, "a", encoding="utf-8")
+        proc = subprocess.Popen(
+            cmd,
+            cwd=work_dir if os.path.isdir(work_dir) else run_dir,
+            env=proc_env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=stderr_fh,
+            text=True,
+            bufsize=1,
+            start_new_session=True,
+        )
+        with self._lock:
+            self._procs[seat.id] = proc
+
+        try:
+            assert proc.stdout is not None
+            with open(transcript_path, "a", encoding="utf-8") as tf:
+                for raw_line in iter(proc.stdout.readline, ""):
+                    tf.write(raw_line)
+                    line = raw_line.strip()
+                    if not line.startswith("{"):
+                        continue
+                    try:
+                        ev = json.loads(line)
+                    except ValueError:
+                        continue
+                    etype = str(ev.get("type") or "")
+                    if etype == "thread.started" and ev.get("thread_id"):
+                        session.session_id = str(ev["thread_id"])
+                        session.initialized = True
+                    elif etype in ("item.completed", "item.started"):
+                        item = ev.get("item") or {}
+                        itype = str(item.get("type") or "")
+                        if itype == "agent_message" and item.get("text"):
+                            txt = str(item["text"]).strip()
+                            agent_messages.append(txt)
+                            on_event(
+                                StreamEvent(
+                                    seat_id=seat.id,
+                                    seat_name=seat.name,
+                                    task_id=session.task_id,
+                                    kind="text",
+                                    summary=txt[:180],
+                                )
+                            )
+                        elif itype in ("command_execution", "mcp_tool_call", "file_change"):
+                            cmd_str = item.get("command") or item.get("tool") or item.get("path") or itype
+                            on_event(
+                                StreamEvent(
+                                    seat_id=seat.id,
+                                    seat_name=seat.name,
+                                    task_id=session.task_id,
+                                    kind="tool_use",
+                                    summary=f"{itype}: {' '.join(str(cmd_str).split())[:80]}",
+                                )
+                            )
+                    elif etype in ("error", "turn.failed"):
+                        last_error = str(ev.get("message") or (ev.get("error") or {}).get("message") or ev)[:300]
+            rc = proc.wait(timeout=int(self.config.runtime.get("timeout_sec", 1800)))
+        finally:
+            try:
+                stderr_fh.close()
+            except Exception:
+                pass
+            with self._lock:
+                if self._procs.get(seat.id) is proc:
+                    self._procs.pop(seat.id, None)
+            ClaudeCodeRuntime._cleanup_settings(run_dir)
+
+        if self._aborted.get(seat.id):
+            return
+
+        err_tail = last_error
+        if os.path.exists(stderr_path):
+            try:
+                with open(stderr_path, "r", encoding="utf-8", errors="replace") as fh:
+                    err_tail = (err_tail + "\n" + fh.read()[-1200:]).strip()
+            except Exception:
+                pass
+
+        if rc != 0 and not failover_retried:
+            is_gw, rsn = is_gateway_failover_error(None, err_tail, rc=rc)
+            if is_gw:
+                next_slot, _prof, flipped = self.gateway.record_failure(gw_slot, rsn)
+                if flipped:
+                    on_event(
+                        StreamEvent(
+                            seat_id=seat.id,
+                            seat_name=seat.name,
+                            task_id=session.task_id,
+                            kind="system",
+                            summary=f"Gateway {gw_slot} failed; failing over to {next_slot}",
+                        )
+                    )
+                    self._run_turn(
+                        seat, session, prompt, system_prompt, work_dir, run_dir, False, True, on_event, on_complete
+                    )
+                    return
+
+        is_err = rc != 0 and not agent_messages
+        if not is_err:
+            session.turn_count += 1
+        session.status = "failed" if is_err else "done"
+        final_text = "\n\n".join(agent_messages) if agent_messages else (err_tail or "Codex exited with no output.")
+        on_complete(session, final_text, is_err)
+
+
+def create_runtime(config: FulcrumConfig, gateway_manager: GatewayManager) -> BaseAgentRuntime:
+    """Factory that instantiates the configured local coding CLI runtime (`claude-code` or `codex`)."""
+    provider = str(config.runtime.get("provider") or "claude-code").strip().lower()
+    if provider == "codex":
+        return CodexRuntime(config, gateway_manager)
+    return ClaudeCodeRuntime(config, gateway_manager)

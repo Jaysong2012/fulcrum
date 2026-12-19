@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional
 
 from fulcrum import __version__
 from fulcrum.adapters.web import WebCockpitAdapter
-from fulcrum.config import FulcrumConfig, init_config_file, load_config
+from fulcrum.config import FulcrumConfig, init_config_file, load_config, resolve_config_path, run_preflight_checks
 from fulcrum.core.decision import DecisionCenter
 from fulcrum.core.event_bus import EventBus
 from fulcrum.core.gateway import GatewayManager
@@ -51,20 +51,20 @@ def _api_request(cfg: FulcrumConfig, method: str, path: str, body: Optional[Dict
 
 
 def cmd_init(args: argparse.Namespace) -> int:
-    path = init_config_file(args.config, force=args.force)
+    path = init_config_file(args.config, force=args.force, with_token=args.with_token)
     print(f"Fulcrum config initialized at: {path} (mode 0600)")
-    print("Next steps:")
-    print(f"  1. Edit {path} to set your workspace_root and gateways.primary.api_key")
-    print("  2. Run: python3 -m fulcrum serve")
+    print("Next step: run `python3 -m fulcrum serve` and complete setup in your browser.")
     return 0
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
-    if not os.path.exists(args.config) if args.config else False:
-        print(f"Config not found: {args.config}. Run `fulcrum init` first.", file=sys.stderr)
-        return 1
+    target_cfg = resolve_config_path(args.config)
+    if not os.path.exists(target_cfg):
+        is_remote = bool(args.host and args.host not in ("127.0.0.1", "localhost"))
+        init_config_file(target_cfg, force=False, with_token=is_remote)
+        print(f"Initialized local config at {target_cfg} (mode 0600)")
 
-    cfg = load_config(args.config)
+    cfg = load_config(target_cfg)
     if args.host:
         cfg.web_adapter["host"] = args.host
     if args.port:
@@ -89,10 +89,13 @@ def cmd_serve(args: argparse.Namespace) -> int:
     signal.signal(signal.SIGTERM, _on_sig)
 
     kernel.start()
+    pf = kernel.preflight()
     print(f"⚡ Fulcrum v{__version__} started (node={cfg.node_name})")
+    print(f"   Config    : {cfg.config_path} (mode 0600)")
     print(f"   Workspace : {cfg.workspace_root}")
-    print(f"   Data Dir  : {cfg.data_dir}")
-    print(f"   Fleet     : Chief={cfg.chief.name} + {len(cfg.workers)} workers ({', '.join(w.id for w in cfg.workers)})")
+    print(f"   Fleet     : Chief={cfg.chief.name} + {len(cfg.workers)} worker(s) ({', '.join(w.id for w in cfg.workers) or 'Solo Mode'})")
+    print(f"   Runtime   : {cfg.runtime.get('provider', 'claude-code')}")
+    print(f"   Readiness : {'🟢 READY' if pf['ready'] else '🟠 SETUP REQUIRED -> open Web UI to finish configuration'}")
     if web_adapter:
         url = f"http://{web_adapter.host}:{web_adapter.bound_port}"
         print(f"   Web UI    : {url}")
@@ -253,20 +256,42 @@ def cmd_gateway(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_setup(args: argparse.Namespace) -> int:
+    """Runs the interactive bootstrapper script to install Claude Code / Codex CLI and write ~/.fulcrum/config.json."""
+    import subprocess
+
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    script = os.path.join(repo_root, "scripts", "bootstrap.sh")
+    if not os.path.isfile(script):
+        print(f"Bootstrap script not found at {script}", file=sys.stderr)
+        return 1
+    cmd = ["bash", script]
+    if args.config:
+        cmd.extend(["--config", args.config])
+    if args.runtime:
+        cmd.extend(["--runtime", args.runtime])
+    if args.workers is not None:
+        cmd.extend(["--workers", str(args.workers)])
+    if args.workspace:
+        cmd.extend(["--workspace", args.workspace])
+    if args.skip_install:
+        cmd.append("--skip-install")
+    if args.non_interactive:
+        cmd.append("--non-interactive")
+    return subprocess.call(cmd)
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
-    claude_bin = str(cfg.runtime.get("claude_bin") or "claude")
-    claude_found = shutil.which(claude_bin) or (claude_bin if os.path.exists(claude_bin) else None)
-    git_found = shutil.which("git")
-    print(f"Fulcrum Doctor (v{__version__})")
-    print(f"  Python    : {sys.version.split()[0]} (OK)")
-    print(f"  Config    : {cfg.config_path} ({'exists' if os.path.exists(cfg.config_path) else 'using defaults'})")
-    print(f"  Workspace : {cfg.workspace_root} ({'OK' if os.path.isdir(cfg.workspace_root) else 'MISSING'})")
-    print(f"  Git CLI   : {git_found or 'NOT FOUND'}")
-    print(f"  Claude CLI: {claude_found or 'NOT FOUND'}")
-    for slot, prof in cfg.gateways.items():
-        print(f"  Gateway[{slot}]: {'configured' if prof.configured else 'not configured'} ({prof.base_url or '-'})")
-    return 0
+    pf = run_preflight_checks(cfg)
+    print(f"Fulcrum Doctor (v{__version__}) — {'READY' if pf['ready'] else 'SETUP REQUIRED'}")
+    print(f"  Config    : {cfg.config_path} ({'exists' if os.path.exists(cfg.config_path) else 'not yet saved'})")
+    for chk in pf["checks"]:
+        icon = "🟢" if chk["ok"] else ("🔴" if chk["required"] else "🟡")
+        print(f"  {icon} {chk['title']}: {chk['detail']}")
+        if not chk["ok"]:
+            print(f"     -> {chk['fix_hint']}")
+    return 0 if pf["ready"] else 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -278,6 +303,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_init = sub.add_parser("init", help="Generate a secure 0600 starter config.json")
     p_init.add_argument("--force", action="store_true", help="Overwrite existing config file")
+    p_init.add_argument("--with-token", action="store_true", help="Pre-generate a random Web Cockpit Bearer auth_token")
     p_init.set_defaults(func=cmd_init)
 
     p_srv = sub.add_parser("serve", help="Start Fulcrum Kernel, Web Cockpit, and configured ChannelAdapters")
@@ -336,13 +362,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_res.add_argument("--status", default="resolved", choices=["resolved", "rejected"])
     p_res.set_defaults(func=cmd_decision)
 
-    p_gw = sub.add_parser("gateway", help="Inspect or switch primary/backup LLM gateways")
-    p_gw.add_argument("mode", nargs="?", choices=["auto", "primary", "backup"], default=None)
+    p_gw = sub.add_parser("gateway", help="Inspect or switch ordered LLM gateway pool")
+    p_gw.add_argument("mode", nargs="?", default=None, help="auto | <gateway_id>")
     p_gw.add_argument("--no-probe", action="store_true")
     p_gw.set_defaults(func=cmd_gateway)
 
     p_doc = sub.add_parser("doctor", help="Check local environment readiness")
     p_doc.set_defaults(func=cmd_doctor)
+
+    p_setup = sub.add_parser("setup", help="Interactive bootstrap wizard (install Claude Code/Codex, workers 0-8, gateways)")
+    p_setup.add_argument("--runtime", choices=["claude", "codex", "both", "skip"], default=None)
+    p_setup.add_argument("--workers", type=int, default=None, help="0 (Solo Chief) to 8 workers")
+    p_setup.add_argument("--workspace", default=None)
+    p_setup.add_argument("--skip-install", action="store_true")
+    p_setup.add_argument("--non-interactive", action="store_true")
+    p_setup.set_defaults(func=cmd_setup)
 
     return p
 

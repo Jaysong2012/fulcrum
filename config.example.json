@@ -6,6 +6,7 @@
   "runtime": {
     "provider": "claude-code",
     "claude_bin": "claude",
+    "codex_bin": "codex",
     "timeout_sec": 1800,
     "sticky_window_sec": 5400,
     "idle_warm_sec": 300,
@@ -46,22 +47,28 @@
     "primary_cooldown_sec": 600,
     "extend_cooldown_sec": 300,
     "backup_cooldown_sec": 180,
-    "primary": {
-      "label": "Primary Anthropic Gateway",
-      "model": "claude-sonnet-4-5",
-      "base_url": "https://api.anthropic.com",
-      "api_key": "${ANTHROPIC_API_KEY}",
-      "proxy": "",
-      "extra_env": {}
-    },
-    "backup": {
-      "label": "Backup Failover Gateway (optional)",
-      "model": "claude-sonnet-4-5",
-      "base_url": "",
-      "api_key": "",
-      "proxy": "",
-      "extra_env": {}
-    }
+    "pool": [
+      {
+        "id": "primary",
+        "label": "Primary Anthropic Gateway",
+        "model": "claude-sonnet-4-5",
+        "base_url": "https://api.anthropic.com",
+        "api_key": "${ANTHROPIC_API_KEY}",
+        "proxy": "",
+        "enabled": true,
+        "extra_env": {}
+      },
+      {
+        "id": "backup-1",
+        "label": "Backup Failover Gateway",
+        "model": "claude-sonnet-4-5",
+        "base_url": "",
+        "api_key": "",
+        "proxy": "",
+        "enabled": true,
+        "extra_env": {}
+      }
+    ]
   },
   "adapters": {
     "web": {

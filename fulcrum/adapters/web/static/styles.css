@@ -38,6 +38,20 @@ html, body {
 }
 .shell.no-telemetry .telemetry { display: none; }
 
+/* Setup Banner */
+.setup-banner {
+  background: rgba(245, 158, 11, 0.14);
+  border-bottom: 1px solid rgba(245, 158, 11, 0.35);
+  color: #fde68a;
+  padding: 8px 20px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12.5px;
+  flex-shrink: 0;
+}
+
 /* Sidebar */
 .sidebar {
   background: var(--panel);
@@ -135,6 +149,7 @@ html, body {
   border-radius: 999px;
 }
 .badge-warn { background: rgba(245, 158, 11, 0.2); color: #fbbf24; }
+.badge-err { background: rgba(239, 68, 68, 0.22); color: #fca5a5; }
 .pill {
   font-size: 10px;
   font-family: var(--mono);
@@ -211,7 +226,7 @@ html, body {
   color: var(--muted);
   margin-bottom: 5px;
 }
-.msg code {
+.msg code, .card code {
   font-family: var(--mono);
   background: rgba(0, 0, 0, 0.35);
   padding: 1px 5px;
@@ -241,7 +256,7 @@ html, body {
 }
 .chat-composer textarea:focus { border-color: var(--accent); }
 
-/* Panels */
+/* Panels & Forms */
 .panel-pad {
   flex: 1;
   overflow-y: auto;
@@ -266,10 +281,71 @@ html, body {
 }
 .card.pending { border-left: 3px solid var(--amber); }
 .card.resolved { opacity: 0.72; border-left: 3px solid var(--green); }
-.card.audit { border-left: 3px solid var(--green); }
-.card-title { font-weight: 650; font-size: 14px; margin-bottom: 6px; display: flex; justify-content: space-between; gap: 10px; }
+.card.audit, .card.check-ok { border-left: 3px solid var(--green); }
+.card.check-err { border-left: 3px solid var(--red); }
+.card.check-warn { border-left: 3px solid var(--amber); }
+
+.card-title { font-weight: 650; font-size: 14px; margin-bottom: 6px; display: flex; justify-content: space-between; align-items: center; gap: 10px; }
 .card-body { font-size: 13px; color: #cbd5e1; line-height: 1.55; margin-bottom: 10px; white-space: pre-wrap; }
 .card-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+
+.form-card { background: #141a27; }
+.grid-form {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+  margin-top: 10px;
+}
+.grid-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.grid-form input[type="text"],
+.grid-form input[type="url"],
+.grid-form input[type="password"],
+.grid-form input[type="number"],
+.grid-form select {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--text);
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  outline: none;
+}
+.grid-form input:focus,
+.grid-form select:focus { border-color: var(--accent); }
+.worker-picker {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.span-2 { grid-column: span 2; }
+.checkbox-row {
+  flex-direction: row !important;
+  align-items: center;
+  gap: 8px !important;
+  color: var(--text) !important;
+  cursor: pointer;
+}
+.form-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 4px;
+}
+.form-status {
+  font-size: 12px;
+  font-family: var(--mono);
+}
+.form-status.ok { color: #86efac; }
+.form-status.err { color: #fca5a5; }
 
 /* Telemetry */
 .telemetry {
@@ -328,7 +404,7 @@ button { font-family: inherit; }
   color: #fff;
   border: none;
   border-radius: 9px;
-  padding: 9px 16px;
+  padding: 8px 15px;
   font-weight: 600;
   cursor: pointer;
 }
@@ -345,6 +421,7 @@ button { font-family: inherit; }
 .btn-sm:hover { background: var(--surface-hover); }
 .btn-danger { border-color: rgba(239, 68, 68, 0.45); color: #fca5a5; }
 .btn-success { border-color: rgba(34, 197, 94, 0.45); color: #86efac; }
+.btn-warn { border-color: rgba(245, 158, 11, 0.5); color: #fde68a; background: rgba(245, 158, 11, 0.16); }
 .btn-ghost {
   flex: 1;
   background: transparent;
@@ -391,4 +468,8 @@ button { font-family: inherit; }
 @media (max-width: 1080px) {
   .shell { grid-template-columns: 220px 1fr; }
   .telemetry { display: none; }
+}
+@media (max-width: 720px) {
+  .grid-form { grid-template-columns: 1fr; }
+  .span-2 { grid-column: span 1; }
 }

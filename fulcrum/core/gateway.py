@@ -1,16 +1,23 @@
-"""High-availability primary/backup LLM gateway controller with synthetic-200 quota detection."""
+"""High-availability N-gateway ordered failover pool with synthetic-200 quota detection & live CRUD."""
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import time
 import urllib.error
 import urllib.request
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
-from fulcrum.config import FulcrumConfig, GatewayProfile, mask_secret, write_json_secure
+from fulcrum.config import (
+    FulcrumConfig,
+    GatewayProfile,
+    mask_secret,
+    persist_config,
+    write_json_secure,
+)
 from fulcrum.core.event_bus import EventBus
 
 MANAGED_LLM_ENV_KEYS = (
@@ -31,7 +38,6 @@ MANAGED_LLM_ENV_KEYS = (
     "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
 )
 
-# Short gateway quota banners sometimes disguised inside HTTP 200 OK assistant payloads
 FAKE_200_QUOTA_BANNERS = (
     "当前小时请求过于频繁",
     "请下个整点重试",
@@ -149,8 +155,59 @@ def compute_smart_cooldown_until(now_ts: float, default_sec: int, reason_text: s
     return float(now_ts + default_sec)
 
 
+def probe_endpoint(
+    base_url: str,
+    api_key: str,
+    proxy: str = "",
+    extra_env: Optional[Dict[str, str]] = None,
+    timeout: float = 4.0,
+) -> Tuple[bool, str, int]:
+    """Tests connectivity against `<base_url>/v1/models` with Bearer + x-api-key headers."""
+    base = (base_url or "").strip().rstrip("/")
+    tok = (api_key or "").strip()
+    if not base or not tok:
+        return False, "missing base_url or api_key", 0
+
+    headers = {
+        "Authorization": f"Bearer {tok}",
+        "x-api-key": tok,
+        "anthropic-version": "2023-06-01",
+    }
+    custom_hdr = (extra_env or {}).get("ANTHROPIC_CUSTOM_HEADERS") or ""
+    for line in custom_hdr.splitlines():
+        if ":" in line:
+            hk, hv = line.split(":", 1)
+            headers[hk.strip()] = hv.strip()
+
+    req = urllib.request.Request(f"{base}/v1/models", headers=headers, method="GET")
+    opener = (
+        urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+        if proxy
+        else urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    )
+    t0 = time.time()
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            ms = int((time.time() - t0) * 1000)
+            return (200 <= resp.status < 300), f"HTTP {resp.status}", ms
+    except urllib.error.HTTPError as he:
+        ms = int((time.time() - t0) * 1000)
+        # Some Anthropic-compatible proxies reject /v1/models with 404/405 while auth works
+        if he.code in (404, 405):
+            return True, f"Reachable (HTTP {he.code} on /v1/models)", ms
+        return False, f"HTTP {he.code}", ms
+    except Exception as exc:
+        return False, str(exc)[:90], int((time.time() - t0) * 1000)
+
+
 class GatewayManager:
-    """Coordinates primary/backup LLM gateways across all seats with automatic health failback."""
+    """
+    Coordinates an ordered pool of N LLM gateways across all seats:
+    - Always selects the highest-priority enabled, configured, non-cooled-down gateway;
+    - On failure, cools down the failed gateway and cascades to the next healthy peer;
+    - When a higher-priority gateway's cooldown expires, probes `/v1/models` before failing back;
+    - Supports hot CRUD & priority reordering directly from Web Cockpit (persists 0600 to config.json).
+    """
 
     def __init__(self, config: FulcrumConfig, event_bus: Optional[EventBus] = None) -> None:
         self.config = config
@@ -160,19 +217,25 @@ class GatewayManager:
         self._state = self._load_state()
 
     def _load_state(self) -> Dict[str, Any]:
+        default_active = self.config.gateway_pool[0].id if self.config.gateway_pool else "primary"
         if os.path.exists(self._state_path):
             try:
                 with open(self._state_path, "r", encoding="utf-8") as fh:
                     data = json.load(fh)
                 if isinstance(data, dict):
+                    data.setdefault("cooldowns", {})
+                    # Migrate legacy primary/backup cooldown fields if present
+                    for legacy in ("primary", "backup"):
+                        val = float(data.get(f"{legacy}_cooldown_until") or 0.0)
+                        if val > 0 and legacy not in data["cooldowns"]:
+                            data["cooldowns"][legacy] = val
                     return data
             except Exception:
                 pass
         return {
-            "mode": "auto",
-            "active_slot": "primary",
-            "primary_cooldown_until": 0.0,
-            "backup_cooldown_until": 0.0,
+            "mode": "auto",  # auto | pin:<gateway_id>
+            "active_slot": default_active,
+            "cooldowns": {},
             "last_switch_at": "",
             "last_switch_reason": "",
             "switch_count": 0,
@@ -181,162 +244,293 @@ class GatewayManager:
     def _save_state_locked(self) -> None:
         write_json_secure(self._state_path, self._state)
 
-    def has_backup(self) -> bool:
-        bk = self.config.gateways.get("backup")
-        return bool(bk and bk.configured)
+    def configured_pool(self) -> List[GatewayProfile]:
+        return [g for g in self.config.gateway_pool if g.configured]
 
-    def probe_health(self, slot: str, timeout: float = 4.0) -> Tuple[bool, str, int]:
-        prof = self.config.gateways.get(slot)
+    def has_failover_peer(self) -> bool:
+        return len(self.configured_pool()) >= 2
+
+    def probe_health(self, gateway_id: str, timeout: float = 4.0) -> Tuple[bool, str, int]:
+        prof = self.config.gateways.get(gateway_id)
         if not prof or not prof.configured:
             return False, "not_configured", 0
+        return probe_endpoint(prof.base_url, prof.api_key, proxy=prof.proxy, extra_env=prof.extra_env, timeout=timeout)
 
-        headers = {"Authorization": f"Bearer {prof.api_key}", "x-api-key": prof.api_key}
-        custom_hdr = prof.extra_env.get("ANTHROPIC_CUSTOM_HEADERS") or ""
-        for line in custom_hdr.splitlines():
-            if ":" in line:
-                hk, hv = line.split(":", 1)
-                headers[hk.strip()] = hv.strip()
-
-        req = urllib.request.Request(f"{prof.base_url}/v1/models", headers=headers, method="GET")
-        opener = (
-            urllib.request.build_opener(urllib.request.ProxyHandler({"http": prof.proxy, "https": prof.proxy}))
-            if prof.proxy
-            else urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        )
-        t0 = time.time()
-        try:
-            with opener.open(req, timeout=timeout) as resp:
-                ms = int((time.time() - t0) * 1000)
-                return (200 <= resp.status < 300), f"HTTP {resp.status}", ms
-        except urllib.error.HTTPError as he:
-            return False, f"HTTP {he.code}", int((time.time() - t0) * 1000)
-        except Exception as exc:
-            return False, str(exc)[:80], int((time.time() - t0) * 1000)
+    def _pinned_id(self, mode: str) -> Optional[str]:
+        if mode == "force_primary":
+            return self.config.gateway_pool[0].id if self.config.gateway_pool else "primary"
+        if mode == "force_backup":
+            return self.config.gateway_pool[1].id if len(self.config.gateway_pool) >= 2 else None
+        if mode.startswith("pin:"):
+            return mode[4:].strip()
+        return None
 
     def select_active(self, allow_probe: bool = True) -> Tuple[str, GatewayProfile, Optional[str]]:
-        primary = self.config.gateways["primary"]
-        if not self.has_backup():
-            return "primary", primary, None
+        pool = self.configured_pool()
+        if not pool:
+            fallback = self.config.gateway_pool[0]
+            return fallback.id, fallback, None
 
-        backup = self.config.gateways["backup"]
         now = time.time()
-        need_probe = False
+        probe_candidates: List[GatewayProfile] = []
 
         with self._lock:
-            mode = self._state.get("mode") or "auto"
-            if mode == "force_primary":
-                return "primary", primary, None
-            if mode == "force_backup":
-                return "backup", backup, None
-
-            p_cd = float(self._state.get("primary_cooldown_until") or 0.0)
-            b_cd = float(self._state.get("backup_cooldown_until") or 0.0)
-            cur = self._state.get("active_slot") or "primary"
-
-            if now < p_cd:
-                chosen = "backup" if (now >= b_cd or b_cd <= p_cd) else "primary"
-                if cur != chosen:
-                    self._state["active_slot"] = chosen
+            mode = str(self._state.get("mode") or "auto")
+            pinned_id = self._pinned_id(mode)
+            if pinned_id and pinned_id in {g.id for g in pool}:
+                chosen = self.config.gateways[pinned_id]
+                if self._state.get("active_slot") != chosen.id:
+                    self._state["active_slot"] = chosen.id
                     self._save_state_locked()
-                return chosen, self.config.gateways[chosen], None
+                return chosen.id, chosen, None
 
-            if cur == "backup":
-                if not allow_probe:
-                    return "backup", backup, None
-                need_probe = True
+            cooldowns: Dict[str, float] = self._state.setdefault("cooldowns", {})
+            cur_id = str(self._state.get("active_slot") or pool[0].id)
+            cur_idx = next((i for i, g in enumerate(pool) if g.id == cur_id), len(pool))
 
-        if need_probe:
-            ok, detail, ms = self.probe_health("primary", timeout=4.0)
+            # Check if any higher-priority gateway's cooldown has just expired
+            for i, g in enumerate(pool):
+                cd_until = float(cooldowns.get(g.id) or 0.0)
+                if cd_until > 0 and now >= cd_until and i < cur_idx:
+                    probe_candidates.append(g)
+
+            if not probe_candidates or not allow_probe:
+                for g in pool:
+                    if now >= float(cooldowns.get(g.id) or 0.0):
+                        if self._state.get("active_slot") != g.id:
+                            self._state["active_slot"] = g.id
+                            self._save_state_locked()
+                        return g.id, g, None
+                # All gateways cooling down -> pick the one whose cooldown expires earliest
+                soonest = min(pool, key=lambda g: float(cooldowns.get(g.id) or 0.0))
+                return soonest.id, soonest, None
+
+        # Outside lock: actively probe higher-priority gateway(s) before failing back
+        for cand in probe_candidates:
+            ok, detail, ms = self.probe_health(cand.id, timeout=4.0)
             with self._lock:
-                if (self._state.get("mode") or "auto") != "auto":
-                    s = "backup" if self._state.get("mode") == "force_backup" else "primary"
-                    return s, self.config.gateways[s], None
+                cooldowns = self._state.setdefault("cooldowns", {})
                 if ok:
-                    self._state["active_slot"] = "primary"
-                    self._state["primary_cooldown_until"] = 0.0
+                    cooldowns[cand.id] = 0.0
+                    self._state["active_slot"] = cand.id
                     self._state["last_switch_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
-                    self._state["last_switch_reason"] = f"Primary recovered ({detail}, {ms}ms); failed back to primary"
+                    self._state["last_switch_reason"] = f"{cand.id} recovered ({detail}, {ms}ms); failed back"
                     self._save_state_locked()
                     self._emit_status()
-                    return "primary", primary, self._state["last_switch_reason"]
+                    return cand.id, cand, self._state["last_switch_reason"]
                 ext = int(self.config.gateway_timings.get("extend_cooldown_sec", 300))
-                self._state["primary_cooldown_until"] = time.time() + ext
-                self._state["last_switch_reason"] = f"Primary probe failed ({detail}); staying on backup (+{ext}s)"
+                cooldowns[cand.id] = time.time() + ext
+                self._state["last_switch_reason"] = f"{cand.id} still unhealthy ({detail}); extended +{ext}s"
                 self._save_state_locked()
-                return "backup", backup, None
 
-        return "primary", primary, None
+        return self.select_active(allow_probe=False)
 
-    def record_failure(self, failed_slot: str, reason: str) -> Tuple[str, GatewayProfile, bool]:
-        primary = self.config.gateways["primary"]
-        if not self.has_backup():
-            return "primary", primary, False
+    def record_failure(self, failed_id: str, reason: str) -> Tuple[str, GatewayProfile, bool]:
+        pool = self.configured_pool()
+        if len(pool) < 2:
+            fb = pool[0] if pool else self.config.gateway_pool[0]
+            return fb.id, fb, False
 
         now = time.time()
         with self._lock:
-            mode = self._state.get("mode") or "auto"
-            if mode in ("force_primary", "force_backup"):
-                forced = "backup" if mode == "force_backup" else "primary"
-                return forced, self.config.gateways[forced], False
+            mode = str(self._state.get("mode") or "auto")
+            pinned_id = self._pinned_id(mode)
+            if pinned_id and pinned_id in {g.id for g in pool}:
+                return pinned_id, self.config.gateways[pinned_id], False
 
-            if failed_slot == "primary":
-                cd_sec = int(self.config.gateway_timings.get("primary_cooldown_sec", 600))
-                cd_until = compute_smart_cooldown_until(now, cd_sec, reason)
-                self._state["primary_cooldown_until"] = max(float(self._state.get("primary_cooldown_until") or 0.0), cd_until)
-                next_slot = "backup"
-            else:
-                cd_sec = int(self.config.gateway_timings.get("backup_cooldown_sec", 180))
-                cd_until = compute_smart_cooldown_until(now, cd_sec, reason)
-                self._state["backup_cooldown_until"] = max(float(self._state.get("backup_cooldown_until") or 0.0), cd_until)
-                next_slot = "primary"
-                self._state["primary_cooldown_until"] = 0.0
+            cooldowns: Dict[str, float] = self._state.setdefault("cooldowns", {})
+            is_top = pool[0].id == failed_id
+            default_cd = int(
+                self.config.gateway_timings.get("primary_cooldown_sec", 600)
+                if is_top
+                else self.config.gateway_timings.get("backup_cooldown_sec", 180)
+            )
+            cd_until = compute_smart_cooldown_until(now, default_cd, reason)
+            cooldowns[failed_id] = max(float(cooldowns.get(failed_id) or 0.0), cd_until)
+
+            # Pick the next healthy gateway in priority order (excluding failed_id)
+            next_gw: Optional[GatewayProfile] = None
+            for g in pool:
+                if g.id == failed_id:
+                    continue
+                if now >= float(cooldowns.get(g.id) or 0.0):
+                    next_gw = g
+                    break
+            if next_gw is None:
+                peers = [g for g in pool if g.id != failed_id]
+                next_gw = min(peers, key=lambda g: float(cooldowns.get(g.id) or 0.0))
+                cooldowns[next_gw.id] = 0.0
 
             delta = max(1, int(cd_until - now))
-            self._state["active_slot"] = next_slot
+            self._state["active_slot"] = next_gw.id
             self._state["last_switch_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
-            self._state["last_switch_reason"] = f"{failed_slot} tripped ({reason[:90]}, cooldown {delta}s) -> {next_slot}"
+            self._state["last_switch_reason"] = f"{failed_id} tripped ({reason[:90]}, cooldown {delta}s) -> {next_gw.id}"
             self._state["switch_count"] = int(self._state.get("switch_count") or 0) + 1
             self._save_state_locked()
             self._emit_status()
-            return next_slot, self.config.gateways[next_slot], True
+            return next_gw.id, next_gw, True
 
     def set_mode(self, mode_arg: str) -> Dict[str, Any]:
-        m = (mode_arg or "auto").strip().lower()
+        m = (mode_arg or "auto").strip()
+        m_low = m.lower()
         with self._lock:
-            if m in ("primary", "force_primary"):
-                self._state["mode"] = "force_primary"
-                self._state["active_slot"] = "primary"
-                self._state["primary_cooldown_until"] = 0.0
-                self._state["last_switch_reason"] = "Manually pinned to primary"
-            elif m in ("backup", "force_backup"):
-                if not self.has_backup():
-                    raise ValueError("Backup gateway is not configured in config.json")
-                self._state["mode"] = "force_backup"
-                self._state["active_slot"] = "backup"
-                self._state["last_switch_reason"] = "Manually pinned to backup"
-            else:
+            if m_low == "auto":
                 self._state["mode"] = "auto"
-                self._state["active_slot"] = "primary"
-                self._state["primary_cooldown_until"] = 0.0
-                self._state["backup_cooldown_until"] = 0.0
-                self._state["last_switch_reason"] = "Restored automatic failover mode"
+                self._state["cooldowns"] = {}
+                pool = self.configured_pool() or self.config.gateway_pool
+                self._state["active_slot"] = pool[0].id
+                self._state["last_switch_reason"] = "Restored automatic ordered failover mode"
+            else:
+                target_id = m_low
+                if target_id == "force_primary" or (target_id == "primary" and "primary" not in self.config.gateways):
+                    target_id = self.config.gateway_pool[0].id
+                elif target_id in ("force_backup", "backup") and target_id not in self.config.gateways:
+                    if len(self.config.gateway_pool) < 2:
+                        raise ValueError("No backup gateway configured")
+                    target_id = self.config.gateway_pool[1].id
+                elif target_id.startswith("pin:"):
+                    target_id = target_id[4:]
+
+                prof = self.config.gateways.get(target_id)
+                if not prof or not prof.configured:
+                    raise ValueError(f"Gateway '{target_id}' is not configured or disabled")
+                self._state["mode"] = f"pin:{prof.id}"
+                self._state["active_slot"] = prof.id
+                self._state.setdefault("cooldowns", {})[prof.id] = 0.0
+                self._state["last_switch_reason"] = f"Manually pinned to {prof.id} ({prof.label})"
             self._state["last_switch_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
             self._save_state_locked()
             self._emit_status()
             return self.status_dict(do_live_probe=False)
 
+    # ── Live Multi-Gateway Pool CRUD (Hot-Persisted 0600) ─────────────────────
+
+    def upsert_gateway(
+        self,
+        *,
+        gateway_id: str = "",
+        label: str,
+        base_url: str,
+        api_key: str = "",
+        model: str = "claude-sonnet-4-5",
+        proxy: str = "",
+        enabled: bool = True,
+        extra_env: Optional[Dict[str, str]] = None,
+    ) -> GatewayProfile:
+        clean_url = (base_url or "").strip().rstrip("/")
+        if not clean_url or not (clean_url.startswith("http://") or clean_url.startswith("https://")):
+            raise ValueError("base_url must start with http:// or https://")
+
+        with self._lock:
+            existing = self.config.gateways.get(gateway_id.strip().lower()) if gateway_id else None
+            if existing:
+                final_key = api_key.strip() if api_key.strip() else existing.api_key
+                if not final_key:
+                    raise ValueError("api_key is required")
+                existing.label = (label or existing.label).strip()
+                existing.base_url = clean_url
+                existing.api_key = final_key
+                existing.model = (model or existing.model).strip()
+                existing.proxy = (proxy or "").strip()
+                existing.enabled = bool(enabled)
+                if extra_env is not None:
+                    existing.extra_env = {str(k): str(v) for k, v in extra_env.items()}
+                target = existing
+            else:
+                if not api_key.strip():
+                    raise ValueError("api_key is required when creating a new gateway")
+                raw_slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", (gateway_id or label or "gw")).strip("-").lower()[:28]
+                gid = raw_slug or f"gw-{len(self.config.gateway_pool) + 1}"
+                base_gid = gid
+                idx = 2
+                while gid in self.config.gateways:
+                    gid = f"{base_gid}-{idx}"
+                    idx += 1
+                target = GatewayProfile(
+                    id=gid,
+                    label=(label or gid).strip(),
+                    model=(model or "claude-sonnet-4-5").strip(),
+                    base_url=clean_url,
+                    api_key=api_key.strip(),
+                    proxy=(proxy or "").strip(),
+                    enabled=bool(enabled),
+                    extra_env={str(k): str(v) for k, v in (extra_env or {}).items()},
+                )
+                self.config.gateway_pool.append(target)
+
+            # Reset cooldown on updated gateway & switch active slot if it's the first ready one
+            self._state.setdefault("cooldowns", {})[target.id] = 0.0
+            ready = self.configured_pool()
+            if ready and self._state.get("active_slot") not in {g.id for g in ready}:
+                self._state["active_slot"] = ready[0].id
+            persist_config(self.config)
+            self._save_state_locked()
+            self._emit_status()
+            return target
+
+    def delete_gateway(self, gateway_id: str) -> None:
+        with self._lock:
+            before = len(self.config.gateway_pool)
+            self.config.gateway_pool = [g for g in self.config.gateway_pool if g.id != gateway_id]
+            if len(self.config.gateway_pool) == before:
+                raise KeyError(f"Gateway not found: {gateway_id}")
+            if not self.config.gateway_pool:
+                self.config.gateway_pool.append(
+                    GatewayProfile(
+                        id="primary",
+                        label="Primary Gateway",
+                        model="claude-sonnet-4-5",
+                        base_url="https://api.anthropic.com",
+                        api_key="",
+                        enabled=True,
+                    )
+                )
+            self._state.setdefault("cooldowns", {}).pop(gateway_id, None)
+            if self._state.get("active_slot") == gateway_id:
+                ready = self.configured_pool() or self.config.gateway_pool
+                self._state["active_slot"] = ready[0].id
+                if self._state.get("mode") == f"pin:{gateway_id}":
+                    self._state["mode"] = "auto"
+            persist_config(self.config)
+            self._save_state_locked()
+            self._emit_status()
+
+    def reorder_gateways(self, ordered_ids: List[str]) -> List[GatewayProfile]:
+        with self._lock:
+            by_id = self.config.gateways
+            new_pool: List[GatewayProfile] = []
+            for gid in ordered_ids:
+                if gid in by_id and by_id[gid] not in new_pool:
+                    new_pool.append(by_id[gid])
+            for g in self.config.gateway_pool:
+                if g not in new_pool:
+                    new_pool.append(g)
+            self.config.gateway_pool = new_pool
+            if self._state.get("mode") == "auto":
+                ready = self.configured_pool()
+                if ready:
+                    self._state["active_slot"] = ready[0].id
+            persist_config(self.config)
+            self._save_state_locked()
+            self._emit_status()
+            return list(self.config.gateway_pool)
+
+    # ── Subprocess Runtime Materialization ────────────────────────────────────
+
     def materialize_runtime(self, run_dir: str, slot: Optional[str] = None) -> Tuple[str, str, str, Dict[str, str]]:
         if not slot:
             slot, prof, _ = self.select_active()
         else:
-            prof = self.config.gateways.get(slot) or self.config.gateways["primary"]
+            prof = self.config.gateways.get(slot) or self.config.gateway_pool[0]
 
         env_payload: Dict[str, str] = {}
         if prof.base_url:
             env_payload["ANTHROPIC_BASE_URL"] = prof.base_url
+            env_payload["OPENAI_BASE_URL"] = prof.base_url
         if prof.api_key:
             env_payload["ANTHROPIC_AUTH_TOKEN"] = prof.api_key
             env_payload["ANTHROPIC_API_KEY"] = prof.api_key
+            env_payload["OPENAI_API_KEY"] = prof.api_key
         if prof.model:
             env_payload["ANTHROPIC_MODEL"] = prof.model
         env_payload.update(prof.extra_env)
@@ -369,58 +563,71 @@ class GatewayManager:
             for pv in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
                 proc_env.pop(pv, None)
 
-        return slot, prof.model, settings_path, proc_env
+        return prof.id, prof.model, settings_path, proc_env
+
+    # ── Status & Formatting ───────────────────────────────────────────────────
 
     def status_dict(self, do_live_probe: bool = False) -> Dict[str, Any]:
         with self._lock:
             st = dict(self._state)
+            cooldowns = dict(st.get("cooldowns") or {})
+            pool = list(self.config.gateway_pool)
         now = time.time()
-        slots = {}
-        for s in ("primary", "backup"):
-            prof = self.config.gateways.get(s)
-            if not prof:
-                continue
-            cd_until = float(st.get(f"{s}_cooldown_until") or 0.0)
+        slots: Dict[str, Dict[str, Any]] = {}
+        pool_list: List[Dict[str, Any]] = []
+        for idx, prof in enumerate(pool):
+            cd_until = float(cooldowns.get(prof.id) or 0.0)
             entry: Dict[str, Any] = {
-                "slot": s,
+                "id": prof.id,
+                "slot": prof.id,
+                "priority": idx + 1,
                 "label": prof.label,
                 "model": prof.model,
                 "base_url": prof.base_url,
+                "proxy": prof.proxy,
+                "enabled": prof.enabled,
                 "api_key_masked": mask_secret(prof.api_key),
+                "has_api_key": bool(prof.api_key),
                 "configured": prof.configured,
-                "active": st.get("active_slot") == s,
+                "active": st.get("active_slot") == prof.id,
                 "cooldown_remaining_sec": max(0, int(cd_until - now)),
             }
             if do_live_probe and prof.configured:
-                ok, detail, ms = self.probe_health(s, timeout=3.5)
+                ok, detail, ms = self.probe_health(prof.id, timeout=3.5)
                 entry["probe"] = {"ok": ok, "detail": detail, "latency_ms": ms}
-            slots[s] = entry
+            slots[prof.id] = entry
+            pool_list.append(entry)
+
         return {
             "mode": st.get("mode", "auto"),
-            "active_slot": st.get("active_slot", "primary"),
+            "active_slot": st.get("active_slot", pool[0].id if pool else "primary"),
             "switch_count": int(st.get("switch_count") or 0),
             "last_switch_at": st.get("last_switch_at", ""),
             "last_switch_reason": st.get("last_switch_reason", ""),
+            "config_path": self.config.config_path,
+            "pool": pool_list,
             "slots": slots,
         }
 
     def format_markdown(self, do_live_probe: bool = True) -> str:
         st = self.status_dict(do_live_probe=do_live_probe)
         lines = [
-            "🌐 **Fulcrum LLM Gateway HA Status**",
+            "🌐 **Fulcrum Multi-Gateway HA Pool**",
             f"- **Mode**: `{st['mode']}` | **Active**: **`{st['active_slot']}`** | **Switches**: `{st['switch_count']}`",
+            f"- **Config File**: `{st['config_path']}` (mode 0600)",
         ]
         if st["last_switch_reason"]:
             lines.append(f"- **Last Event**: `{st['last_switch_at']}` — {st['last_switch_reason']}")
-        for s, info in st["slots"].items():
+        for info in st["pool"]:
             tag = " 👈 **ACTIVE**" if info["active"] else ""
             cd = f" ⏳cooldown `{info['cooldown_remaining_sec']}s`" if info["cooldown_remaining_sec"] > 0 else ""
+            dis = " [DISABLED]" if not info["enabled"] else ""
             probe = ""
             if "probe" in info:
                 pr = info["probe"]
                 probe = f" · {'🟢' if pr['ok'] else '🔴'} {pr['detail']} (`{pr['latency_ms']}ms`)"
             lines.append(
-                f"- **`{s}`** ({info['label']}){tag}{cd}\n"
+                f"- **#{info['priority']} `{info['id']}`** ({info['label']}){dis}{tag}{cd}\n"
                 f"  URL: `{info['base_url'] or '(unset)'}` · Model: `{info['model']}` · Key: `{info['api_key_masked']}`{probe}"
             )
         return "\n".join(lines)

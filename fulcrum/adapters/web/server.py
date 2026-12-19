@@ -14,6 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Dict, Optional
 
 from fulcrum.adapters.base import ChannelAdapter
+from fulcrum.core.gateway import probe_endpoint
 from fulcrum.core.types import AuditLogEntry, DecisionItem, InboundMessage, OutboundMessage, StreamEvent
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
@@ -139,9 +140,13 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/events":
             self._handle_sse()
             return
+        if path == "/api/preflight":
+            self._send_json(k.preflight())
+            return
         if path == "/api/overview":
             self._send_json(
                 {
+                    "preflight": k.preflight(),
                     "fleet": k.fleet_snapshot(),
                     "decisions": [d.to_dict() for d in k.decisions.list_decisions()],
                     "audits": [a.to_dict() for a in k.decisions.list_audits(limit=60)],
@@ -297,7 +302,74 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "audit": entry.to_dict()}, HTTPStatus.CREATED)
                 return
 
-            if path == "/api/gateway/mode":
+            if path == "/api/settings":
+                pf = k.update_settings(
+                    node_name=body.get("node_name"),
+                    workspace_root=body.get("workspace_root"),
+                    runtime_provider=body.get("runtime_provider"),
+                    claude_bin=body.get("claude_bin"),
+                    codex_bin=body.get("codex_bin"),
+                    idle_warm_sec=body.get("idle_warm_sec"),
+                    worker_count=body.get("worker_count"),
+                    workers=body.get("workers"),
+                    chief_name=body.get("chief_name"),
+                    create_workspace_dir=bool(body.get("create_workspace_dir", False)),
+                )
+                self._send_json({"ok": True, "preflight": pf, "fleet": k.fleet_snapshot()})
+                return
+
+            if path == "/api/gateways":
+                prof = k.gateway.upsert_gateway(
+                    gateway_id=str(body.get("id") or ""),
+                    label=str(body.get("label") or ""),
+                    base_url=str(body.get("base_url") or ""),
+                    api_key=str(body.get("api_key") or ""),
+                    model=str(body.get("model") or "claude-sonnet-4-5"),
+                    proxy=str(body.get("proxy") or ""),
+                    enabled=bool(body.get("enabled", True)),
+                )
+                self._send_json(
+                    {
+                        "ok": True,
+                        "gateway_id": prof.id,
+                        "gateway": k.gateway.status_dict(do_live_probe=False),
+                        "preflight": k.preflight(),
+                    }
+                )
+                return
+
+            if path == "/api/gateways/reorder":
+                order = body.get("order") or []
+                if not isinstance(order, list):
+                    self._send_json({"error": "order must be a list of gateway ids"}, HTTPStatus.BAD_REQUEST)
+                    return
+                k.gateway.reorder_gateways([str(x) for x in order])
+                self._send_json({"ok": True, "gateway": k.gateway.status_dict(do_live_probe=False)})
+                return
+
+            if path == "/api/gateways/test":
+                gid = str(body.get("id") or "").strip()
+                base_url = str(body.get("base_url") or "").strip()
+                api_key = str(body.get("api_key") or "").strip()
+                proxy = str(body.get("proxy") or "").strip()
+                extra_env = None
+                if gid and gid in k.config.gateways:
+                    existing = k.config.gateways[gid]
+                    base_url = base_url or existing.base_url
+                    api_key = api_key or existing.api_key
+                    proxy = proxy if "proxy" in body else existing.proxy
+                    extra_env = existing.extra_env
+                ok, detail, ms = probe_endpoint(base_url, api_key, proxy=proxy, extra_env=extra_env, timeout=5.0)
+                self._send_json({"ok": ok, "detail": detail, "latency_ms": ms})
+                return
+
+            if path.startswith("/api/gateways/") and path.endswith("/probe"):
+                gid = path.split("/")[3]
+                ok, detail, ms = k.gateway.probe_health(gid, timeout=5.0)
+                self._send_json({"ok": ok, "id": gid, "detail": detail, "latency_ms": ms})
+                return
+
+            if path in ("/api/gateway/mode", "/api/gateways/mode"):
                 mode = str(body.get("mode") or "auto")
                 st = k.gateway.set_mode(mode)
                 self._send_json({"ok": True, "gateway": st})
@@ -308,6 +380,31 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
         except ValueError as exc:
             self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+        except Exception as exc:
+            self._send_json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+
+    def do_DELETE(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        if not self._check_auth(parsed):
+            self._send_json({"error": "unauthorized"}, HTTPStatus.UNAUTHORIZED)
+            return
+        k = self.adapter.kernel
+        try:
+            if path.startswith("/api/gateways/"):
+                gid = path.split("/")[3]
+                k.gateway.delete_gateway(gid)
+                self._send_json(
+                    {
+                        "ok": True,
+                        "gateway": k.gateway.status_dict(do_live_probe=False),
+                        "preflight": k.preflight(),
+                    }
+                )
+                return
+            self._send_json({"error": "not_found"}, HTTPStatus.NOT_FOUND)
+        except KeyError as exc:
+            self._send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
         except Exception as exc:
             self._send_json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
 

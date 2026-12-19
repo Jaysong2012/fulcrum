@@ -10,11 +10,23 @@ import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
 from fulcrum.adapters.base import ChannelAdapter
-from fulcrum.config import AgentSeatConfig, FulcrumConfig
+from fulcrum.config import (
+    AgentSeatConfig,
+    FulcrumConfig,
+    build_workers_by_count,
+    persist_config,
+    run_preflight_checks,
+)
 from fulcrum.core.decision import DecisionCenter
 from fulcrum.core.event_bus import EventBus
 from fulcrum.core.gateway import GatewayManager
-from fulcrum.core.runtime import BaseAgentRuntime, ClaudeCodeRuntime, claude_session_size_mb
+from fulcrum.core.runtime import (
+    BaseAgentRuntime,
+    ClaudeCodeRuntime,
+    CodexRuntime,
+    claude_session_size_mb,
+    create_runtime,
+)
 from fulcrum.core.store import StateStore
 from fulcrum.core.types import (
     InboundMessage,
@@ -56,7 +68,8 @@ class FulcrumKernel:
         self.gateway = GatewayManager(config, event_bus=self.event_bus)
         self.worktrees = WorktreeManager(config.workspace_root, config.worktrees_root)
         self.decisions = DecisionCenter(self.store, self.event_bus)
-        self.runtime: BaseAgentRuntime = runtime or ClaudeCodeRuntime(config, self.gateway)
+        self._custom_runtime = runtime is not None
+        self.runtime: BaseAgentRuntime = runtime or create_runtime(config, self.gateway)
 
         self._adapters: Dict[str, ChannelAdapter] = {}
         self._dispatch_lock = threading.RLock()
@@ -115,9 +128,25 @@ class FulcrumKernel:
         worker_ids = ", ".join(w.id for w in self.config.workers)
 
         if seat.is_chief:
+            if not self.config.workers:
+                return (
+                    f"You are [{seat.name}] — running in Solo Autonomous Mode (0 worker seats configured) inside "
+                    f"the Fulcrum Multi-Agent OS (node: {self.config.node_name}, workspace: {self.config.workspace_root}).\n\n"
+                    "Operating Charter (Solo Chief · Exception-Driven L1 / L2 / L3 Governance):\n"
+                    "1. Solo Execution: There are 0 delegated worker seats configured. Execute all analysis, coding, "
+                    "debugging, testing, and verification directly yourself end-to-end. Before editing any git repository, "
+                    f"isolate changes via `python3 -m fulcrum --config \"{self.config.config_path}\" worktree --task-id {task_id} --repo <repo> --branch feat/<name>`.\n"
+                    "2. L1 Autonomous Closure: Execute clear, low-risk, reversible engineering work without bothering "
+                    "the owner; log concise traces via `python3 -m fulcrum decision log-l1 --title ... --action ... --reason ...`.\n"
+                    "3. L2 Escalation: Only escalate irreversible production changes, multi-option architectural trade-offs, "
+                    "or external commitments using `python3 -m fulcrum decision ask-l2 ...` with a concrete recommendation.\n"
+                    "4. L3 Hard Boundaries: Never leak credentials, private chats, or secrets; never force-push protected branches.\n"
+                    "5. Keep responses crisp, factual, and verified."
+                )
+
             return (
                 f"You are [{seat.name}] — the Chief of Staff & Lead Orchestrator of the Fulcrum Multi-Agent OS "
-                f"(node: {self.config.node_name}, workspace: {self.config.workspace_root}).\n\n"
+                f"(node: {self.config.node_name}, workspace: {self.config.workspace_root}, workers: {len(self.config.workers)}).\n\n"
                 "Operating Charter (Exception-Driven L1 / L2 / L3 Governance):\n"
                 "1. Delegate heavy coding, debugging, code reviews, and multi-file investigations by default to idle "
                 f"engineers ({worker_ids}) via `python3 -m fulcrum --config \"{self.config.config_path}\" dispatch ...` "
@@ -182,6 +211,33 @@ class FulcrumKernel:
             cmd_reply = self._try_handle_slash_command(msg, seat, text)
             if cmd_reply is not None:
                 return cmd_reply
+
+        # Guard: if using live local CLI runtime and prerequisites are incomplete, guide user cleanly instead of crashing
+        if isinstance(self.runtime, (ClaudeCodeRuntime, CodexRuntime)):
+            pf = self.preflight()
+            if not pf["ready"]:
+                missing_lines = [
+                    f"- **{c['title']}**: {c['detail']} ({c['fix_hint']})"
+                    for c in pf["checks"]
+                    if c["required"] and not c["ok"]
+                ]
+                guide = (
+                    "⚠️ **Fulcrum is not ready to run agents yet** — please complete the missing setup items "
+                    "in **⚙️ Setup & Readiness** (or `~/.fulcrum/config.json`):\n\n"
+                    + "\n".join(missing_lines)
+                )
+                self._emit_outbound(
+                    OutboundMessage(
+                        target_adapter=msg.source,
+                        channel_id=msg.channel_id,
+                        seat_id=seat.id,
+                        seat_name=seat.name,
+                        text=guide,
+                        reply_to=msg.message_id,
+                        kind="error",
+                    )
+                )
+                return {"ok": False, "error": "preflight_not_ready", "missing": pf["missing"]}
 
         return self.submit_to_seat(
             seat_id=seat.id,
@@ -277,6 +333,8 @@ class FulcrumKernel:
     ) -> Dict[str, Any]:
         """Dedicated Chief-to-Worker dispatch creating an isolated non-conversational work order."""
         with self._dispatch_lock:
+            if not self.config.workers:
+                return {"ok": False, "error": "no_workers_configured"}
             seat = self.pick_idle_worker(worker)
             if not seat:
                 return {"ok": False, "error": "all_workers_busy"}
@@ -568,9 +626,94 @@ class FulcrumKernel:
             "latest_task": latest.to_dict() if latest else None,
         }
 
+    def preflight(self) -> Dict[str, Any]:
+        return run_preflight_checks(self.config)
+
+    def update_settings(
+        self,
+        *,
+        node_name: Optional[str] = None,
+        workspace_root: Optional[str] = None,
+        runtime_provider: Optional[str] = None,
+        claude_bin: Optional[str] = None,
+        codex_bin: Optional[str] = None,
+        idle_warm_sec: Optional[int] = None,
+        worker_count: Optional[int] = None,
+        workers: Optional[List[Dict[str, Any]]] = None,
+        chief_name: Optional[str] = None,
+        create_workspace_dir: bool = False,
+    ) -> Dict[str, Any]:
+        with self._dispatch_lock:
+            if node_name is not None and node_name.strip():
+                self.config.node_name = node_name.strip()[:64]
+            if chief_name is not None and chief_name.strip():
+                self.config.chief.name = chief_name.strip()[:64]
+            if workspace_root is not None and workspace_root.strip():
+                ws = os.path.abspath(os.path.expanduser(workspace_root.strip()))
+                if create_workspace_dir and not os.path.exists(ws):
+                    os.makedirs(ws, exist_ok=True)
+                self.config.workspace_root = ws
+                self.worktrees.workspace_root = ws
+
+            prev_provider = str(self.config.runtime.get("provider") or "claude-code").strip().lower()
+            if runtime_provider is not None and runtime_provider.strip():
+                rp = runtime_provider.strip().lower()
+                if rp not in ("claude-code", "codex"):
+                    raise ValueError("runtime_provider must be 'claude-code' or 'codex'")
+                self.config.runtime["provider"] = rp
+            if claude_bin is not None and claude_bin.strip():
+                self.config.runtime["claude_bin"] = claude_bin.strip()
+            if codex_bin is not None and codex_bin.strip():
+                self.config.runtime["codex_bin"] = codex_bin.strip()
+            if idle_warm_sec is not None:
+                self.config.runtime["idle_warm_sec"] = max(0, int(idle_warm_sec))
+
+            # Flexible 0..8 worker fleet topology customization
+            old_worker_ids = {w.id for w in self.config.workers}
+            if isinstance(workers, list):
+                new_workers: List[AgentSeatConfig] = []
+                seen = {self.config.chief.id.lower()}
+                for item in workers[:8]:
+                    if not isinstance(item, dict):
+                        continue
+                    wid = str(item.get("id") or "").strip()
+                    if not wid or wid.lower() in seen:
+                        continue
+                    seen.add(wid.lower())
+                    new_workers.append(
+                        AgentSeatConfig(
+                            id=wid,
+                            name=str(item.get("name") or f"Engineer {wid}").strip(),
+                            role=str(item.get("role") or "Full-stack autonomous software engineer").strip(),
+                            is_chief=False,
+                            system_prompt_file=str(item.get("system_prompt_file") or ""),
+                        )
+                    )
+                self.config.workers = new_workers
+            elif worker_count is not None:
+                self.config.workers = build_workers_by_count(int(worker_count), self.config.workers)
+
+            new_worker_ids = {w.id for w in self.config.workers}
+            for removed_id in old_worker_ids - new_worker_ids:
+                self.runtime.stop_seat(removed_id)
+
+            new_provider = str(self.config.runtime.get("provider") or "claude-code").strip().lower()
+            if not self._custom_runtime and new_provider != prev_provider:
+                self.runtime.shutdown()
+                self.runtime = create_runtime(self.config, self.gateway)
+
+            persist_config(self.config)
+            pf = self.preflight()
+            self.event_bus.publish("preflight.updated", pf)
+            self.event_bus.publish("fleet.updated", self.fleet_snapshot())
+            return pf
+
     def fleet_snapshot(self) -> Dict[str, Any]:
+        pf = self.preflight()
         return {
             "node_name": self.config.node_name,
+            "ready": pf["ready"],
+            "missing": pf["missing"],
             "seats": [self.seat_snapshot(s.id) for s in self.config.all_seats()],
             "pending_decisions_count": len(self.decisions.list_decisions(status="pending")),
             "gateway": self.gateway.status_dict(do_live_probe=False),

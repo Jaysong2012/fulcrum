@@ -1,14 +1,16 @@
 (() => {
   const state = {
     token: new URLSearchParams(location.search).get("token") || localStorage.getItem("fulcrum_token") || "",
-    view: "chat", // chat | decisions | audits | gateway
+    view: "chat", // chat | decisions | audits | gateway | setup
     activeSeatId: "chief",
-    fleet: { node_name: "", seats: [], gateway: {}, pending_decisions_count: 0 },
+    preflight: { ready: true, missing: [], checks: [], settings: {} },
+    fleet: { node_name: "", seats: [], gateway: { pool: [] }, pending_decisions_count: 0 },
     messagesBySeat: {},
     decisions: [],
     audits: [],
     stream: [],
     sse: null,
+    firstLoadDone: false,
   };
 
   if (new URLSearchParams(location.search).get("token")) {
@@ -59,6 +61,24 @@
     $("auth-modal").classList.add("hidden");
   }
 
+  function renderSetupBanner() {
+    const pf = state.preflight || { ready: true, checks: [] };
+    const banner = $("setup-banner");
+    const badge = $("badge-setup");
+    if (pf.ready) {
+      banner.classList.add("hidden");
+      badge.classList.add("hidden");
+    } else {
+      const missingTitles = (pf.checks || [])
+        .filter((c) => c.required && !c.ok)
+        .map((c) => c.title)
+        .join(", ");
+      $("setup-banner-text").textContent = `⚠️ Local setup incomplete (${missingTitles || "check settings"}) — complete setup to unlock agent execution.`;
+      banner.classList.remove("hidden");
+      badge.classList.remove("hidden");
+    }
+  }
+
   function renderSidebar() {
     $("node-name").textContent = state.fleet.node_name || "local";
     const pending = state.decisions.filter((d) => d.status === "pending").length;
@@ -66,7 +86,7 @@
     badge.textContent = String(pending);
     badge.classList.toggle("hidden", pending === 0);
 
-    const gwSlot = (state.fleet.gateway && state.fleet.gateway.active_slot) || "primary";
+    const gwSlot = (state.fleet.gateway && state.fleet.gateway.active_slot) || "none";
     $("gw-pill").textContent = gwSlot;
 
     const listEl = $("seat-list");
@@ -100,18 +120,16 @@
     document.querySelectorAll("[data-view]").forEach((el) => {
       el.classList.toggle("active", state.view === el.dataset.view);
     });
+    renderSetupBanner();
   }
 
   function renderTopbar() {
-    const showSeatActions = state.view === "chat";
-    $("seat-actions").classList.toggle("hidden", !showSeatActions);
+    $("seat-actions").classList.toggle("hidden", state.view !== "chat");
 
     if (state.view === "chat") {
       const seat = (state.fleet.seats || []).find((s) => s.id === state.activeSeatId);
       $("view-title").textContent = seat ? seat.name : state.activeSeatId;
-      $("view-subtitle").textContent = seat
-        ? `${seat.role} · state: ${seat.state}`
-        : "Agent workspace";
+      $("view-subtitle").textContent = seat ? `${seat.role} · state: ${seat.state}` : "Agent workspace";
     } else if (state.view === "decisions") {
       $("view-title").textContent = "Pending Decisions";
       $("view-subtitle").textContent = "Exception-driven L2 Inbox Zero";
@@ -119,8 +137,11 @@
       $("view-title").textContent = "L1 Autonomous Log";
       $("view-subtitle").textContent = "Zero-interruption decision audit trail";
     } else if (state.view === "gateway") {
-      $("view-title").textContent = "LLM Gateway HA";
-      $("view-subtitle").textContent = "Primary / Backup failover & live health probes";
+      $("view-title").textContent = "LLM Gateways";
+      $("view-subtitle").textContent = "Multi-gateway failover pool & hot reload";
+    } else if (state.view === "setup") {
+      $("view-title").textContent = "Setup & Readiness";
+      $("view-subtitle").textContent = "Auto-detected environment checks & local configuration";
     }
 
     document.querySelectorAll(".view").forEach((v) => v.classList.remove("active"));
@@ -222,7 +243,7 @@ ${d.context ? `\n<strong>Context:</strong> ${renderRichText(d.context)}` : ""}
         <div class="card-body"><strong>Action:</strong> ${renderRichText(a.action)}
 <strong>Reason:</strong> ${renderRichText(a.reason)}</div>
         <div class="card-actions">
-          <button class="btn-sm" data-correct-title="${escapeHtml(a.title)}" data-correct-action="${escapeHtml(a.action)}">↩ Correct / Follow-up</button>
+          <button class="btn-sm" data-correct-title="${escapeHtml(a.title)}">↩ Correct / Follow-up</button>
         </div>
       </div>`
       )
@@ -237,36 +258,177 @@ ${d.context ? `\n<strong>Context:</strong> ${renderRichText(d.context)}` : ""}
     });
   }
 
+  function resetGatewayForm() {
+    $("gw-id").value = "";
+    $("gw-label").value = "";
+    $("gw-model").value = "claude-sonnet-4-5";
+    $("gw-url").value = "";
+    $("gw-key").value = "";
+    $("gw-proxy").value = "";
+    $("gw-enabled").checked = true;
+    $("gw-form-heading").textContent = "➕ Add LLM Gateway";
+    $("btn-gw-cancel-edit").classList.add("hidden");
+    $("gw-form-status").textContent = "";
+    $("gw-form-status").className = "form-status";
+  }
+
+  function populateGatewayEdit(g) {
+    $("gw-id").value = g.id;
+    $("gw-label").value = g.label || "";
+    $("gw-model").value = g.model || "claude-sonnet-4-5";
+    $("gw-url").value = g.base_url || "";
+    $("gw-key").value = "";
+    $("gw-proxy").value = g.proxy || "";
+    $("gw-enabled").checked = g.enabled !== false;
+    $("gw-form-heading").textContent = `✏️ Edit Gateway: ${g.id}`;
+    $("btn-gw-cancel-edit").classList.remove("hidden");
+    $("gw-form-status").textContent = g.has_api_key ? `Current key: ${g.api_key_masked} (leave blank to keep)` : "";
+    $("gw-form-status").className = "form-status";
+    $("gw-label").focus();
+  }
+
   function renderGateway(gwData) {
     const gw = gwData || state.fleet.gateway || {};
+    state.fleet.gateway = gw;
+    const pool = gw.pool || Object.values(gw.slots || {});
     const el = $("gateway-cards");
-    const slots = gw.slots || {};
-    const header = `
+
+    const summary = `
       <div class="card">
         <div class="card-title">
-          <span>Mode: <code>${escapeHtml(gw.mode || "auto")}</code> · Active: <code>${escapeHtml(gw.active_slot || "primary")}</code></span>
-          <span class="pill">Total Switches: ${gw.switch_count || 0}</span>
+          <span>Failover Mode: <code>${escapeHtml(gw.mode || "auto")}</code> · Active: <code>${escapeHtml(gw.active_slot || "none")}</code></span>
+          <span class="pill">Switches: ${gw.switch_count || 0} · Stored in ${escapeHtml(gw.config_path || "~/.fulcrum/config.json")}</span>
         </div>
-        <div class="muted">${escapeHtml(gw.last_switch_reason || "No failover events recorded.")}</div>
+        <div class="muted">${escapeHtml(gw.last_switch_reason || "Ordered failover active — priority #1 is preferred unless cooling down.")}</div>
       </div>`;
-    const slotCards = Object.values(slots)
-      .map((s) => {
-        const probe = s.probe
-          ? `${s.probe.ok ? "🟢" : "🔴"} ${escapeHtml(s.probe.detail)} (${s.probe.latency_ms}ms)`
-          : "Click Live Probe to test";
+
+    const cards = pool
+      .map((g, idx) => {
+        const probe = g.probe
+          ? `${g.probe.ok ? "🟢" : "🔴"} ${escapeHtml(g.probe.detail)} (${g.probe.latency_ms}ms)`
+          : "Not probed yet";
+        const statusClass = g.active ? "pending" : g.configured ? "check-ok" : "check-err";
         return `
-        <div class="card ${s.active ? "pending" : ""}">
+        <div class="card ${statusClass}">
           <div class="card-title">
-            <span>${s.active ? "⚡ " : ""}${escapeHtml(s.slot.toUpperCase())} — ${escapeHtml(s.label)}</span>
-            <span class="pill">${s.configured ? "configured" : "not configured"}</span>
+            <span>#${idx + 1} ${g.active ? "⚡ " : ""}${escapeHtml(g.label)} <code>${escapeHtml(g.id)}</code></span>
+            <span class="pill">${!g.enabled ? "disabled" : g.configured ? "ready" : "missing key/url"}</span>
           </div>
-          <div class="card-body">Base URL: <code>${escapeHtml(s.base_url || "(unset)")}</code>
-Model: <code>${escapeHtml(s.model)}</code> · Key: <code>${escapeHtml(s.api_key_masked)}</code>
-Cooldown: <code>${s.cooldown_remaining_sec || 0}s</code> · Probe: ${probe}</div>
+          <div class="card-body">Base URL: <code>${escapeHtml(g.base_url || "(unset)")}</code>
+Model: <code>${escapeHtml(g.model)}</code> · Key: <code>${escapeHtml(g.api_key_masked)}</code>${g.proxy ? ` · Proxy: <code>${escapeHtml(g.proxy)}</code>` : ""}
+Cooldown: <code>${g.cooldown_remaining_sec || 0}s</code> · Probe: <span id="probe-res-${escapeHtml(g.id)}">${probe}</span></div>
+          <div class="card-actions">
+            ${g.configured ? `<button class="btn-sm btn-success" data-gw-pin="${escapeHtml(g.id)}">📌 Pin Active</button>` : ""}
+            ${g.configured ? `<button class="btn-sm" data-gw-probe-one="${escapeHtml(g.id)}">🔍 Probe</button>` : ""}
+            ${idx > 0 ? `<button class="btn-sm" data-gw-move="${escapeHtml(g.id)}" data-dir="-1">↑ Up</button>` : ""}
+            ${idx < pool.length - 1 ? `<button class="btn-sm" data-gw-move="${escapeHtml(g.id)}" data-dir="1">↓ Down</button>` : ""}
+            <button class="btn-sm" data-gw-edit="${escapeHtml(g.id)}">✏️ Edit</button>
+            ${pool.length > 1 ? `<button class="btn-sm btn-danger" data-gw-del="${escapeHtml(g.id)}">🗑 Delete</button>` : ""}
+          </div>
         </div>`;
       })
       .join("");
-    el.innerHTML = header + slotCards;
+
+    el.innerHTML = summary + cards;
+
+    el.querySelectorAll("[data-gw-pin]").forEach((btn) => {
+      btn.onclick = async () => {
+        const res = await api("/api/gateways/mode", { method: "POST", body: JSON.stringify({ mode: btn.dataset.gwPin }) });
+        renderGateway(res.gateway);
+        renderSidebar();
+      };
+    });
+    el.querySelectorAll("[data-gw-probe-one]").forEach((btn) => {
+      btn.onclick = async () => {
+        const gid = btn.dataset.gwProbeOne;
+        const span = $(`probe-res-${gid}`);
+        if (span) span.textContent = "Probing...";
+        const res = await api(`/api/gateways/${encodeURIComponent(gid)}/probe`, { method: "POST", body: "{}" });
+        if (span) span.textContent = `${res.ok ? "🟢" : "🔴"} ${res.detail} (${res.latency_ms}ms)`;
+      };
+    });
+    el.querySelectorAll("[data-gw-edit]").forEach((btn) => {
+      btn.onclick = () => {
+        const g = pool.find((x) => x.id === btn.dataset.gwEdit);
+        if (g) populateGatewayEdit(g);
+      };
+    });
+    el.querySelectorAll("[data-gw-del]").forEach((btn) => {
+      btn.onclick = async () => {
+        const gid = btn.dataset.gwDel;
+        if (!confirm(`Delete gateway "${gid}"?`)) return;
+        const res = await api(`/api/gateways/${encodeURIComponent(gid)}`, { method: "DELETE" });
+        state.preflight = res.preflight;
+        renderGateway(res.gateway);
+        renderSidebar();
+      };
+    });
+    el.querySelectorAll("[data-gw-move]").forEach((btn) => {
+      btn.onclick = async () => {
+        const gid = btn.dataset.gwMove;
+        const dir = Number(btn.dataset.dir);
+        const ids = pool.map((x) => x.id);
+        const i = ids.indexOf(gid);
+        const j = i + dir;
+        if (i < 0 || j < 0 || j >= ids.length) return;
+        [ids[i], ids[j]] = [ids[j], ids[i]];
+        const res = await api("/api/gateways/reorder", { method: "POST", body: JSON.stringify({ order: ids }) });
+        renderGateway(res.gateway);
+        renderSidebar();
+      };
+    });
+  }
+
+  function updateWorkerHint(count) {
+    const n = Math.max(0, Math.min(8, Number(count) || 0));
+    const el = $("worker-mode-hint");
+    if (!el) return;
+    if (n === 0) {
+      el.textContent = "Solo Chief Mode: Chief of Staff executes all tasks directly without delegation.";
+    } else {
+      const names = ["A", "B", "C", "D", "E", "F", "G", "H"].slice(0, n).join(", ");
+      el.textContent = `1 Chief + ${n} Engineer seat(s): ${names} (each isolated in independent worktrees).`;
+    }
+  }
+
+  function renderSetup() {
+    const pf = state.preflight || { ready: false, checks: [], settings: {} };
+    $("btn-enter-cockpit").classList.toggle("hidden", !pf.ready);
+
+    const s = pf.settings || {};
+    $("setup-config-path").textContent = s.config_path || "~/.fulcrum/config.json";
+    $("set-node-name").value = s.node_name || "";
+    $("set-runtime-provider").value = s.runtime_provider || "claude-code";
+    $("set-chief-name").value = (s.chief && s.chief.name) || "Chief of Staff";
+    $("set-workspace").value = s.workspace_root || "";
+    $("set-claude-bin").value = s.claude_bin || "";
+    $("set-codex-bin").value = s.codex_bin || "";
+    $("set-warm-sec").value = String(s.idle_warm_sec ?? 300);
+    $("set-worker-count").value = String(s.worker_count ?? 3);
+    updateWorkerHint(s.worker_count ?? 3);
+
+    const el = $("preflight-checks");
+    el.innerHTML = (pf.checks || [])
+      .map((c) => {
+        const cls = c.ok ? "check-ok" : c.required ? "check-err" : "check-warn";
+        const icon = c.ok ? "🟢" : c.required ? "🔴" : "🟡";
+        const actionBtn =
+          !c.ok && c.id === "llm_gateway"
+            ? `<button class="btn-sm btn-warn" id="btn-fix-gw-inline">Configure Gateway →</button>`
+            : "";
+        return `
+        <div class="card ${cls}">
+          <div class="card-title">
+            <span>${icon} ${escapeHtml(c.title)} ${c.required ? "" : '<span class="pill">optional</span>'}</span>
+            ${actionBtn}
+          </div>
+          <div class="card-body" style="margin-bottom:0;">${renderRichText(c.detail)}${!c.ok ? `\n<span class="muted">💡 ${renderRichText(c.fix_hint)}</span>` : ""}</div>
+        </div>`;
+      })
+      .join("");
+
+    const inlineGwBtn = $("btn-fix-gw-inline");
+    if (inlineGwBtn) inlineGwBtn.onclick = () => selectView("gateway");
   }
 
   function renderTelemetry() {
@@ -302,10 +464,16 @@ Cooldown: <code>${s.cooldown_remaining_sec || 0}s</code> · Probe: ${probe}</div
     if (viewName === "decisions") renderDecisions();
     if (viewName === "audits") renderAudits();
     if (viewName === "gateway") renderGateway(await api("/api/gateway?probe=0"));
+    if (viewName === "setup") {
+      state.preflight = await api("/api/preflight");
+      renderSetup();
+      renderSetupBanner();
+    }
   }
 
   async function loadOverview() {
     const data = await api("/api/overview");
+    state.preflight = data.preflight || state.preflight;
     state.fleet = data.fleet;
     state.decisions = data.decisions || [];
     state.audits = data.audits || [];
@@ -316,6 +484,7 @@ Cooldown: <code>${s.cooldown_remaining_sec || 0}s</code> · Probe: ${probe}</div
     if (state.view === "decisions") renderDecisions();
     if (state.view === "audits") renderAudits();
     if (state.view === "gateway") renderGateway(state.fleet.gateway);
+    if (state.view === "setup") renderSetup();
   }
 
   function connectSSE() {
@@ -323,19 +492,11 @@ Cooldown: <code>${s.cooldown_remaining_sec || 0}s</code> · Probe: ${probe}</div
     const url = state.token ? `/api/events?token=${encodeURIComponent(state.token)}` : "/api/events";
     const es = new EventSource(url);
     state.sse = es;
-    es.onopen = () => {
-      $("sse-dot").className = "conn-dot ok";
-    };
-    es.onerror = () => {
-      $("sse-dot").className = "conn-dot err";
-    };
+    es.onopen = () => { $("sse-dot").className = "conn-dot ok"; };
+    es.onerror = () => { $("sse-dot").className = "conn-dot err"; };
     es.onmessage = (evt) => {
       let msg;
-      try {
-        msg = JSON.parse(evt.data);
-      } catch {
-        return;
-      }
+      try { msg = JSON.parse(evt.data); } catch { return; }
       const { topic, data } = msg;
       if (topic === "stream.event" && data) {
         state.stream.push(data);
@@ -344,10 +505,7 @@ Cooldown: <code>${s.cooldown_remaining_sec || 0}s</code> · Probe: ${probe}</div
       } else if (topic === "message.inbound" || topic === "message.outbound") {
         const sid = data.seat_id;
         if (!state.messagesBySeat[sid]) state.messagesBySeat[sid] = [];
-        const normalized = Object.assign(
-          { direction: topic === "message.inbound" ? "in" : "out" },
-          data
-        );
+        const normalized = Object.assign({ direction: topic === "message.inbound" ? "in" : "out" }, data);
         if (!state.messagesBySeat[sid].some((m) => m.message_id === normalized.message_id)) {
           state.messagesBySeat[sid].push(normalized);
         }
@@ -357,7 +515,14 @@ Cooldown: <code>${s.cooldown_remaining_sec || 0}s</code> · Probe: ${probe}</div
         if (idx >= 0) state.fleet.seats[idx] = data;
         renderSidebar();
         renderTopbar();
-      } else if (topic === "decision.created" || topic === "decision.resolved" || topic === "audit.created" || topic === "gateway.changed") {
+      } else if (
+        topic === "decision.created" ||
+        topic === "decision.resolved" ||
+        topic === "audit.created" ||
+        topic === "gateway.changed" ||
+        topic === "preflight.updated" ||
+        topic === "fleet.updated"
+      ) {
         loadOverview().catch(() => {});
       }
     };
@@ -365,13 +530,17 @@ Cooldown: <code>${s.cooldown_remaining_sec || 0}s</code> · Probe: ${probe}</div
 
   async function sendChatText(text) {
     if (!text.trim()) return;
-    await api("/api/chat", {
-      method: "POST",
-      body: JSON.stringify({ seat_id: state.activeSeatId, text }),
-    });
+    try {
+      await api("/api/chat", {
+        method: "POST",
+        body: JSON.stringify({ seat_id: state.activeSeatId, text }),
+      });
+    } catch (err) {
+      console.error(err);
+    }
   }
 
-  // Event bindings
+  // Event Bindings
   $("chat-form").onsubmit = async (e) => {
     e.preventDefault();
     const input = $("chat-input");
@@ -382,15 +551,125 @@ Cooldown: <code>${s.cooldown_remaining_sec || 0}s</code> · Probe: ${probe}</div
   };
 
   $("chat-input").addEventListener("keydown", (e) => {
-    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-      $("chat-form").requestSubmit();
-    }
+    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") $("chat-form").requestSubmit();
   });
 
   $("btn-cmd-todo").onclick = () => sendChatText("/todo");
   $("btn-cmd-status").onclick = () => sendChatText("/status");
   $("btn-seat-reset").onclick = () => sendChatText("/new");
   $("btn-seat-stop").onclick = () => sendChatText("/stop");
+  $("btn-banner-fix").onclick = () => selectView("setup");
+  $("btn-goto-gateways").onclick = () => selectView("gateway");
+  $("btn-enter-cockpit").onclick = () => selectSeat("chief");
+  $("btn-recheck-preflight").onclick = async () => {
+    state.preflight = await api("/api/preflight");
+    renderSetup();
+    renderSetupBanner();
+  };
+
+  $("set-worker-count").addEventListener("input", (e) => updateWorkerHint(e.target.value));
+  document.querySelectorAll("[data-wcount]").forEach((btn) => {
+    btn.onclick = () => {
+      $("set-worker-count").value = btn.dataset.wcount;
+      updateWorkerHint(btn.dataset.wcount);
+    };
+  });
+
+  $("settings-form").onsubmit = async (e) => {
+    e.preventDefault();
+    const stEl = $("settings-status");
+    stEl.textContent = "Saving...";
+    stEl.className = "form-status";
+    try {
+      const res = await api("/api/settings", {
+        method: "POST",
+        body: JSON.stringify({
+          node_name: $("set-node-name").value.trim(),
+          runtime_provider: $("set-runtime-provider").value,
+          chief_name: $("set-chief-name").value.trim(),
+          worker_count: Number($("set-worker-count").value || 0),
+          workspace_root: $("set-workspace").value.trim(),
+          claude_bin: $("set-claude-bin").value.trim(),
+          codex_bin: $("set-codex-bin").value.trim(),
+          idle_warm_sec: Number($("set-warm-sec").value || 300),
+          create_workspace_dir: $("set-create-ws").checked,
+        }),
+      });
+      state.preflight = res.preflight;
+      if (res.fleet) state.fleet = res.fleet;
+      // If active seat was removed (e.g. switched to 0 workers), fall back to chief
+      if (!(state.fleet.seats || []).some((s) => s.id === state.activeSeatId)) {
+        state.activeSeatId = "chief";
+      }
+      renderSetup();
+      renderSidebar();
+      stEl.textContent = "✅ Saved & hot-reloaded";
+      stEl.className = "form-status ok";
+    } catch (err) {
+      stEl.textContent = `❌ ${err.message}`;
+      stEl.className = "form-status err";
+    }
+  };
+
+  $("btn-gw-test").onclick = async () => {
+    const stEl = $("gw-form-status");
+    stEl.textContent = "Testing connection...";
+    stEl.className = "form-status";
+    try {
+      const res = await api("/api/gateways/test", {
+        method: "POST",
+        body: JSON.stringify({
+          id: $("gw-id").value.trim(),
+          base_url: $("gw-url").value.trim(),
+          api_key: $("gw-key").value.trim(),
+          proxy: $("gw-proxy").value.trim(),
+        }),
+      });
+      stEl.textContent = `${res.ok ? "🟢" : "🔴"} ${res.detail} (${res.latency_ms}ms)`;
+      stEl.className = `form-status ${res.ok ? "ok" : "err"}`;
+    } catch (err) {
+      stEl.textContent = `❌ ${err.message}`;
+      stEl.className = "form-status err";
+    }
+  };
+
+  $("gw-form").onsubmit = async (e) => {
+    e.preventDefault();
+    const stEl = $("gw-form-status");
+    stEl.textContent = "Saving...";
+    stEl.className = "form-status";
+    try {
+      const res = await api("/api/gateways", {
+        method: "POST",
+        body: JSON.stringify({
+          id: $("gw-id").value.trim(),
+          label: $("gw-label").value.trim(),
+          model: $("gw-model").value.trim(),
+          base_url: $("gw-url").value.trim(),
+          api_key: $("gw-key").value.trim(),
+          proxy: $("gw-proxy").value.trim(),
+          enabled: $("gw-enabled").checked,
+        }),
+      });
+      state.preflight = res.preflight;
+      resetGatewayForm();
+      renderGateway(res.gateway);
+      renderSidebar();
+      $("gw-form-status").textContent = "✅ Gateway saved & active immediately";
+      $("gw-form-status").className = "form-status ok";
+    } catch (err) {
+      stEl.textContent = `❌ ${err.message}`;
+      stEl.className = "form-status err";
+    }
+  };
+
+  $("btn-gw-cancel-edit").onclick = resetGatewayForm;
+  $("btn-gw-probe-all").onclick = async () => renderGateway(await api("/api/gateway?probe=1"));
+  $("btn-gw-auto").onclick = async () => {
+    const res = await api("/api/gateways/mode", { method: "POST", body: JSON.stringify({ mode: "auto" }) });
+    renderGateway(res.gateway);
+    renderSidebar();
+  };
 
   document.querySelectorAll("[data-view]").forEach((btn) => {
     btn.onclick = () => selectView(btn.dataset.view);
@@ -406,20 +685,6 @@ Cooldown: <code>${s.cooldown_remaining_sec || 0}s</code> · Probe: ${probe}</div
     closeAuthModal();
     await bootstrap();
   };
-
-  $("btn-gw-probe").onclick = async () => {
-    renderGateway(await api("/api/gateway?probe=1"));
-  };
-  document.querySelectorAll("[data-gw-mode]").forEach((btn) => {
-    btn.onclick = async () => {
-      const res = await api("/api/gateway/mode", {
-        method: "POST",
-        body: JSON.stringify({ mode: btn.dataset.gwMode }),
-      });
-      renderGateway(res.gateway);
-      await loadOverview();
-    };
-  });
 
   $("btn-new-decision").onclick = async () => {
     const title = prompt("Decision title:");
@@ -439,7 +704,14 @@ Cooldown: <code>${s.cooldown_remaining_sec || 0}s</code> · Probe: ${probe}</div
   async function bootstrap() {
     try {
       await loadOverview();
-      await selectSeat(state.activeSeatId);
+      if (!state.firstLoadDone) {
+        state.firstLoadDone = true;
+        if (state.preflight && !state.preflight.ready) {
+          await selectView("setup");
+        } else {
+          await selectSeat(state.activeSeatId);
+        }
+      }
       connectSSE();
     } catch (err) {
       console.error("Bootstrap error:", err);

@@ -96,6 +96,125 @@ class TestWebCockpitAPI(unittest.TestCase):
         _, ov2 = self._req("GET", "/api/overview")
         self.assertEqual(ov2["fleet"]["pending_decisions_count"], 0)
 
+    def test_preflight_settings_solo_chief_and_gateway_crud(self):
+        # Preflight reports missing LLM gateway initially (default placeholder key is empty)
+        st, pf = self._req("GET", "/api/preflight")
+        self.assertEqual(st, 200)
+        self.assertIn("llm_gateway", pf["missing"])
+
+        # Add two gateways via Web API & verify reordering and deletion
+        st, g1 = self._req(
+            "POST",
+            "/api/gateways",
+            {
+                "id": "primary",
+                "label": "Main Proxy",
+                "base_url": "https://api.example.com",
+                "api_key": "sk-test-main-000111",
+                "model": "claude-sonnet-4-5",
+            },
+        )
+        self.assertEqual(st, 200)
+        self.assertNotIn("llm_gateway", g1["preflight"]["missing"])
+
+        st, g2 = self._req(
+            "POST",
+            "/api/gateways",
+            {
+                "label": "Backup Proxy",
+                "base_url": "https://backup.example.com",
+                "api_key": "sk-test-backup-222333",
+                "model": "gpt-5-codex",
+            },
+        )
+        self.assertEqual(st, 200)
+        gw2_id = g2["gateway_id"]
+        self.assertEqual(len(g2["gateway"]["pool"]), 2)
+
+        st, reordered = self._req("POST", "/api/gateways/reorder", {"order": [gw2_id, "primary"]})
+        self.assertEqual(st, 200)
+        self.assertEqual(reordered["gateway"]["pool"][0]["id"], gw2_id)
+
+        st, deleted = self._req("DELETE", f"/api/gateways/{gw2_id}")
+        self.assertEqual(st, 200)
+        self.assertEqual(len(deleted["gateway"]["pool"]), 1)
+
+        # Switch to 0 workers (Solo Chief Mode) + Codex runtime + auto-create workspace dir
+        new_ws = os.path.join(self._tmp.name, "new-workspace")
+        st, res = self._req(
+            "POST",
+            "/api/settings",
+            {
+                "runtime_provider": "codex",
+                "worker_count": 0,
+                "workspace_root": new_ws,
+                "create_workspace_dir": True,
+                "chief_name": "Solo Commander",
+            },
+        )
+        self.assertEqual(st, 200)
+        self.assertTrue(os.path.isdir(new_ws))
+        self.assertEqual(res["preflight"]["settings"]["runtime_provider"], "codex")
+        self.assertEqual(res["preflight"]["settings"]["worker_count"], 0)
+        self.assertEqual(len(res["fleet"]["seats"]), 1)
+        self.assertEqual(res["fleet"]["seats"][0]["name"], "Solo Commander")
+
+        # Solo Chief prompt adapts & dispatch returns no_workers_configured cleanly
+        chief_prompt = self.kernel.build_system_prompt(self.cfg.chief, "solo-task-1")
+        self.assertIn("Solo Autonomous Mode", chief_prompt)
+        st, disp = self._req("POST", "/api/dispatch", {"title": "Test", "prompt": "Do work"})
+        self.assertEqual(st, 200)
+        self.assertFalse(disp["ok"])
+        self.assertEqual(disp["error"], "no_workers_configured")
+
+        # Scale up to 5 workers dynamically
+        st, res5 = self._req("POST", "/api/settings", {"worker_count": 5, "runtime_provider": "claude-code"})
+        self.assertEqual(st, 200)
+        self.assertEqual(len(res5["fleet"]["seats"]), 6)  # 1 Chief + 5 Workers (A..E)
+        self.assertEqual([s["id"] for s in res5["fleet"]["seats"]], ["chief", "A", "B", "C", "D", "E"])
+
+    def test_bootstrap_script_non_interactive_end_to_end(self):
+        import subprocess
+
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        script = os.path.join(repo_root, "scripts", "bootstrap.sh")
+        cfg_out = os.path.join(self._tmp.name, "bootstrapped_config.json")
+        ws_out = os.path.join(self._tmp.name, "bootstrapped_ws")
+        proc = subprocess.run(
+            [
+                "bash",
+                script,
+                "--runtime",
+                "codex",
+                "--workers",
+                "0",
+                "--workspace",
+                ws_out,
+                "--config",
+                cfg_out,
+                "--gateway-url",
+                "https://api.example.com/v1",
+                "--gateway-key",
+                "sk-boot-test-999999",
+                "--model",
+                "gpt-5-codex",
+                "--skip-install",
+                "--non-interactive",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+        self.assertTrue(os.path.isdir(ws_out))
+        self.assertTrue(os.path.isfile(cfg_out))
+        self.assertEqual(os.stat(cfg_out).st_mode & 0o777, 0o600)
+        loaded = load_config(cfg_out)
+        self.assertEqual(loaded.runtime["provider"], "codex")
+        self.assertEqual(len(loaded.workers), 0)
+        self.assertEqual(loaded.gateway_pool[0].base_url, "https://api.example.com/v1")
+        self.assertEqual(loaded.gateway_pool[0].api_key, "sk-boot-test-999999")
+
 
 if __name__ == "__main__":
     unittest.main()

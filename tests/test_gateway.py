@@ -96,8 +96,77 @@ class TestGatewayFailover(unittest.TestCase):
 
             # Manual override to primary
             st = mgr.set_mode("primary")
-            self.assertEqual(st["mode"], "force_primary")
+            self.assertEqual(st["mode"], "pin:primary")
             self.assertEqual(st["active_slot"], "primary")
+
+    def test_n_gateway_pool_cascade_crud_and_reorder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = os.path.join(tmp, "config.json")
+            write_json_secure(
+                cfg_path,
+                {
+                    "data_dir": os.path.join(tmp, "data"),
+                    "workspace_root": tmp,
+                    "gateways": {
+                        "pool": [
+                            {
+                                "id": "gw-1",
+                                "label": "Primary",
+                                "model": "m-1",
+                                "base_url": "https://one.example.com",
+                                "api_key": "sk-key-one-111111",
+                            },
+                            {
+                                "id": "gw-2",
+                                "label": "Backup",
+                                "model": "m-2",
+                                "base_url": "https://two.example.com",
+                                "api_key": "sk-key-two-222222",
+                            },
+                        ]
+                    },
+                },
+            )
+            cfg = load_config(cfg_path)
+            mgr = GatewayManager(cfg)
+
+            # Add 3rd gateway dynamically & verify 0600 persistence
+            p3 = mgr.upsert_gateway(
+                gateway_id="gw-3",
+                label="Tertiary",
+                base_url="https://three.example.com",
+                api_key="sk-key-three-333333",
+                model="m-3",
+            )
+            self.assertEqual(p3.id, "gw-3")
+            self.assertEqual(len(cfg.gateway_pool), 3)
+            self.assertEqual(os.stat(cfg_path).st_mode & 0o777, 0o600)
+
+            # Cascade gw-1 -> gw-2 -> gw-3
+            s1, _, f1 = mgr.record_failure("gw-1", "502 bad gateway")
+            self.assertTrue(f1)
+            self.assertEqual(s1, "gw-2")
+            s2, _, f2 = mgr.record_failure("gw-2", "429 rate limit")
+            self.assertTrue(f2)
+            self.assertEqual(s2, "gw-3")
+
+            # Reorder priority to put gw-3 first, then delete gw-2
+            mgr.reorder_gateways(["gw-3", "gw-1", "gw-2"])
+            self.assertEqual([g.id for g in cfg.gateway_pool], ["gw-3", "gw-1", "gw-2"])
+            mgr.delete_gateway("gw-2")
+            self.assertEqual([g.id for g in cfg.gateway_pool], ["gw-3", "gw-1"])
+
+            # Edit gw-3 without passing api_key -> preserves existing secret
+            mgr.upsert_gateway(
+                gateway_id="gw-3",
+                label="Tertiary Renamed",
+                base_url="https://three-v2.example.com",
+                api_key="",
+                model="m-3-new",
+            )
+            reloaded = load_config(cfg_path)
+            self.assertEqual(reloaded.gateways["gw-3"].api_key, "sk-key-three-333333")
+            self.assertEqual(reloaded.gateways["gw-3"].label, "Tertiary Renamed")
 
 
 if __name__ == "__main__":

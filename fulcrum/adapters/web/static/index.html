@@ -24,7 +24,7 @@
       </div>
 
       <div class="nav-section">
-        <div class="nav-label">GOVERNANCE</div>
+        <div class="nav-label">GOVERNANCE & INFRA</div>
         <div class="nav-list">
           <button class="nav-item" data-view="decisions" id="nav-decisions">
             <span class="nav-icon">🟠</span>
@@ -37,19 +37,29 @@
           </button>
           <button class="nav-item" data-view="gateway" id="nav-gateway">
             <span class="nav-icon">🌐</span>
-            <span class="nav-title">LLM Gateway HA</span>
+            <span class="nav-title">LLM Gateways</span>
             <span class="pill" id="gw-pill">primary</span>
+          </button>
+          <button class="nav-item" data-view="setup" id="nav-setup">
+            <span class="nav-icon">⚙️</span>
+            <span class="nav-title">Setup & Readiness</span>
+            <span class="badge badge-err hidden" id="badge-setup">!</span>
           </button>
         </div>
       </div>
 
       <div class="sidebar-footer">
-        <button class="btn-ghost" id="btn-auth-token">🔑 Auth Token</button>
+        <button class="btn-ghost" id="btn-auth-token">🔑 Auth</button>
         <button class="btn-ghost" id="btn-toggle-telemetry">📺 Stream</button>
       </div>
     </aside>
 
     <main class="workspace">
+      <div id="setup-banner" class="setup-banner hidden">
+        <span id="setup-banner-text">⚠️ Setup incomplete — please configure your workspace or LLM gateway.</span>
+        <button class="btn-sm btn-warn" id="btn-banner-fix">Complete Setup →</button>
+      </div>
+
       <header class="topbar">
         <div class="topbar-left">
           <h1 id="view-title">Chief of Staff</h1>
@@ -103,22 +113,144 @@
         </div>
       </section>
 
-      <!-- Gateway HA View -->
+      <!-- Multi-Gateway HA View -->
       <section id="view-gateway" class="view">
         <div class="panel-pad">
           <div class="panel-header">
             <div>
-              <h2>LLM Gateway High Availability</h2>
-              <p class="muted">Automatic failover across primary & backup gateways, including synthetic HTTP 200 hourly quota detection.</p>
+              <h2>Multi-Gateway High Availability Pool</h2>
+              <p class="muted">
+                Configure any number of ordered gateways. All keys stay strictly on your local disk (<code>0600</code>) and take effect immediately without restart.
+              </p>
             </div>
             <div class="btn-row">
-              <button class="btn-sm" id="btn-gw-probe">🔍 Live Probe</button>
-              <button class="btn-sm" data-gw-mode="auto">Auto</button>
-              <button class="btn-sm" data-gw-mode="primary">Pin Primary</button>
-              <button class="btn-sm" data-gw-mode="backup">Pin Backup</button>
+              <button class="btn-sm" id="btn-gw-probe-all">🔍 Probe All</button>
+              <button class="btn-sm btn-success" id="btn-gw-auto">⚡ Auto Failover</button>
             </div>
           </div>
-          <div id="gateway-cards" class="card-stack"></div>
+
+          <div class="card form-card">
+            <div class="card-title">
+              <span id="gw-form-heading">➕ Add / Edit LLM Gateway</span>
+              <button class="btn-sm hidden" id="btn-gw-cancel-edit" type="button">Cancel Edit</button>
+            </div>
+            <form id="gw-form" class="grid-form">
+              <input type="hidden" id="gw-id" />
+              <label>
+                <span>Label *</span>
+                <input id="gw-label" type="text" placeholder="e.g. Primary Anthropic / Backup Proxy" required />
+              </label>
+              <label>
+                <span>Model *</span>
+                <input id="gw-model" type="text" placeholder="e.g. claude-sonnet-4-5" value="claude-sonnet-4-5" required />
+              </label>
+              <label class="span-2">
+                <span>API Base URL *</span>
+                <input id="gw-url" type="url" placeholder="https://api.anthropic.com" required />
+              </label>
+              <label class="span-2">
+                <span>API Key / Auth Token <small id="gw-key-hint" class="muted">(stored locally in 0600 config.json)</small></span>
+                <input id="gw-key" type="password" placeholder="sk-ant-... (leave blank when editing to keep existing key)" />
+              </label>
+              <label>
+                <span>HTTP Proxy (optional)</span>
+                <input id="gw-proxy" type="text" placeholder="http://127.0.0.1:7890" />
+              </label>
+              <label class="checkbox-row">
+                <input id="gw-enabled" type="checkbox" checked />
+                <span>Enabled in failover pool</span>
+              </label>
+              <div class="span-2 form-actions">
+                <button type="button" class="btn-sm" id="btn-gw-test">🔍 Test Connection</button>
+                <button type="submit" class="btn-primary">💾 Save Gateway (Hot Reload)</button>
+                <span id="gw-form-status" class="form-status"></span>
+              </div>
+            </form>
+          </div>
+
+          <div id="gateway-cards" class="card-stack" style="margin-top: 14px;"></div>
+        </div>
+      </section>
+
+      <!-- Setup & Readiness Wizard View -->
+      <section id="view-setup" class="view">
+        <div class="panel-pad">
+          <div class="panel-header">
+            <div>
+              <h2>Setup & Local Readiness Checklist</h2>
+              <p class="muted">Fulcrum automatically validates your local runtime so you can go from clone to working fleet in one page.</p>
+            </div>
+            <div class="btn-row">
+              <button class="btn-sm" id="btn-recheck-preflight">🔄 Re-check</button>
+              <button class="btn-primary hidden" id="btn-enter-cockpit">🚀 All Ready — Enter Cockpit</button>
+            </div>
+          </div>
+
+          <div id="preflight-checks" class="card-stack"></div>
+
+          <div class="card form-card" style="margin-top: 16px;">
+            <div class="card-title">
+              <span>🛠️ Local Runtime & Fleet Topology</span>
+              <span class="pill" id="setup-config-path">~/.fulcrum/config.json</span>
+            </div>
+            <form id="settings-form" class="grid-form">
+              <label>
+                <span>Node Name</span>
+                <input id="set-node-name" type="text" placeholder="local-workstation" />
+              </label>
+              <label>
+                <span>Agent Runtime Engine</span>
+                <select id="set-runtime-provider">
+                  <option value="claude-code">Claude Code CLI (stream-json + 5m Warm Standby)</option>
+                  <option value="codex">OpenAI Codex CLI (codex exec --json)</option>
+                </select>
+              </label>
+              <label>
+                <span>Chief of Staff Name</span>
+                <input id="set-chief-name" type="text" placeholder="Chief of Staff" />
+              </label>
+              <label>
+                <span>Warm Standby TTL (seconds)</span>
+                <input id="set-warm-sec" type="number" min="0" max="3600" value="300" />
+              </label>
+              <label class="span-2">
+                <span>Worker Seats Count (0 = Solo Chief Mode, 1–8 = Multi-Agent Fleet)</span>
+                <div class="worker-picker">
+                  <input id="set-worker-count" type="number" min="0" max="8" value="3" style="width:80px;" />
+                  <div class="btn-row" id="worker-presets">
+                    <button type="button" class="btn-sm" data-wcount="0">0 (Solo)</button>
+                    <button type="button" class="btn-sm" data-wcount="1">1</button>
+                    <button type="button" class="btn-sm" data-wcount="2">2</button>
+                    <button type="button" class="btn-sm" data-wcount="3">3 (A/B/C)</button>
+                    <button type="button" class="btn-sm" data-wcount="5">5</button>
+                    <button type="button" class="btn-sm" data-wcount="8">8</button>
+                  </div>
+                </div>
+                <small id="worker-mode-hint" class="muted"></small>
+              </label>
+              <label class="span-2">
+                <span>Workspace Root Directory (your git repositories)</span>
+                <input id="set-workspace" type="text" placeholder="~/workspace" />
+              </label>
+              <label class="checkbox-row span-2">
+                <input id="set-create-ws" type="checkbox" checked />
+                <span>Automatically create workspace directory if it does not exist</span>
+              </label>
+              <label id="row-claude-bin">
+                <span>Claude CLI Binary Path</span>
+                <input id="set-claude-bin" type="text" placeholder="claude or ~/.local/bin/claude" />
+              </label>
+              <label id="row-codex-bin">
+                <span>Codex CLI Binary Path</span>
+                <input id="set-codex-bin" type="text" placeholder="codex or /usr/local/bin/codex" />
+              </label>
+              <div class="span-2 form-actions">
+                <button type="submit" class="btn-primary">💾 Save Runtime & Fleet Settings</button>
+                <button type="button" class="btn-sm" id="btn-goto-gateways">🌐 Configure LLM Gateways →</button>
+                <span id="settings-status" class="form-status"></span>
+              </div>
+            </form>
+          </div>
         </div>
       </section>
     </main>
@@ -138,7 +270,7 @@
   <div id="auth-modal" class="modal hidden">
     <div class="modal-card">
       <h3>Fulcrum Cockpit Authentication</h3>
-      <p class="muted">Enter the <code>adapters.web.auth_token</code> from your <code>config.json</code>.</p>
+      <p class="muted">Enter the <code>adapters.web.auth_token</code> from your local <code>config.json</code>.</p>
       <input type="password" id="auth-token-input" placeholder="Paste bearer token..." />
       <div class="modal-actions">
         <button class="btn-ghost" id="auth-cancel">Cancel</button>

@@ -2,7 +2,7 @@
 
 > *"Give me a fulcrum, and I shall move the world."*
 >
-> **Pluggable Multi-Agent OS Kernel & Web Cockpit** — turn local AI coding CLIs (starting with Claude Code) into a coordinated, self-healing **1 Chief of Staff + N Full-Stack Engineers** fleet that runs across any Web UI, IM channel, or multi-node workstation setup.
+> **Pluggable Multi-Agent OS Kernel & Web Cockpit** — turn local AI coding CLIs (**Claude Code** & **OpenAI Codex CLI**) into a coordinated, self-healing **1 Chief of Staff + 0..N Full-Stack Engineers** fleet that runs across any Web UI, IM channel, or multi-node workstation setup.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.9+](https://img.shields.io/badge/python-3.9+-green.svg)](pyproject.toml)
@@ -46,14 +46,18 @@ Modern AI coding CLIs (like Claude Code) are extraordinarily capable inside a si
 ## Key Capabilities
 
 - **Zero External Dependencies**: Runs out-of-the-box on Python 3.9+ standard library (`sqlite3`, `ThreadingHTTPServer`, SSE, `subprocess`) with a built-in zero-build Web Cockpit.
-- **1 Chief + N Engineers Topology**: Delegate coding, debugging, code reviews, and docs to parallel full-stack engineers (`A`, `B`, `C`, ...) while keeping your Chief of Staff responsive.
+- **Dual Local Agent Runtimes**: Native support for both **Claude Code CLI** (`stream-json` + 5m warm standby) and **OpenAI Codex CLI** (`codex exec --json`), hot-switchable from the Web Cockpit.
+- **Flexible `1 Chief + 0..N Engineers` Topology**:
+  - **Solo Chief Mode (`0` workers)**: Run a single autonomous Chief of Staff with full L1/L2/L3 governance, multi-gateway HA, and live `xwatch` streaming — zero delegation overhead.
+  - **Multi-Agent Fleet (`1..8` workers)**: Delegate coding, debugging, code reviews, and docs to parallel full-stack engineers (`A`, `B`, `C`, ...) while keeping your Chief of Staff responsive. Scale up or down live in the Web UI.
+- **Auto-Preflight & Closed-Loop Web Setup Wizard**: Launch `python3 -m fulcrum serve` directly — if your CLI binary, workspace directory, or LLM gateway is missing, the Web Cockpit automatically opens **⚙️ Setup & Readiness** to guide you through configuration, live connection testing, and hot-reload persistence (`~/.fulcrum/config.json`, `0600`).
 - **4-State Elastic Session Lifecycle**:
   - `live_inject`: Inject follow-ups directly into an active turn's `stream-json` stdin without spawning a duplicate process (aligned via `queued_turn_count`).
   - `warm_standby`: Keep processes warm for 5 minutes (aligned with Prompt Cache TTL) for `<100ms` follow-ups; auto-retire to `0 MB` RAM when idle.
   - `sticky --resume`: Automatically resume same-channel sessions within 90 minutes while under size/turn caps (never hijacking closed background work orders).
   - Auto-healing rollover: Automatically rotates on `Prompt is too long` or volume caps with carryover summaries.
 - **On-Demand Multi-Repo Git Worktrees**: Pure Q&A creates zero directories; code edits spin up isolated `~/.fulcrum/worktrees/<task_id>/<repo>` branches from `origin/main` or `origin/master`.
-- **Dual LLM Gateway High Availability**: Seamless `primary ⇄ backup` failover on 429/5xx/timeouts *and* disguised HTTP 200 hourly quota banners, smart cooldown until the next top-of-hour `:00:15`, mid-turn checkpoint continuation, and `/v1/models` health-probed failback.
+- **Ordered N-Gateway High Availability Pool**: Configure any number of prioritized LLM gateways directly in the Web UI (add / edit / delete / reorder ↑↓ / live probe). Seamless cascading failover on 429/5xx/timeouts *and* disguised HTTP 200 hourly quota banners, smart cooldown until `:00:15` of the next hour, and `/v1/models` health-probed failback.
 - **Exception-Driven Decision Governance (L1 / L2 / L3)**:
   - **L1 Autonomous Log**: Low-risk actions finish quietly and record an auditable trace (`title + action + reason`) without spamming your inbox.
   - **L2 Pending Decisions (Inbox Zero)**: High-risk or multi-option trade-offs appear in the Web Cockpit's **Pending Decisions** panel (and `/todo`) with one-click Approve / Alternative / Custom actions.
@@ -61,43 +65,41 @@ Modern AI coding CLIs (like Claude Code) are extraordinarily capable inside a si
 
 ---
 
-## Quick Start (30 Seconds)
+## Quick Start (Zero-Friction Closed Loop)
 
-### 1. Clone & Initialize Config
+### Option A: One-Command Interactive Bootstrap (Recommended)
+
+Installs your chosen coding agent CLI (**Claude Code** and/or **OpenAI Codex CLI**), creates your workspace directory, lets you pick **`0..8` worker seats** (`0` = Solo Chief mode), configures your **1..N LLM Gateways**, and saves everything locally into `~/.fulcrum/config.json` (`chmod 0600`, strictly outside git):
 
 ```bash
 git clone https://github.com/Jaysong2012/fulcrum.git
 cd fulcrum
-python3 -m fulcrum init
+bash scripts/bootstrap.sh
+# or: python3 -m fulcrum setup
 ```
 
-This creates `~/.fulcrum/config.json` (mode `0600`) with a randomly generated Web Cockpit `auth_token`.
+> Non-interactive example (e.g., Codex CLI + Solo Chief mode `0` workers):
+> ```bash
+> bash scripts/bootstrap.sh --runtime codex --workers 0 --workspace ~/workspace --non-interactive
+> ```
 
-### 2. Configure Your Workspace & Model Gateway
-
-Edit `~/.fulcrum/config.json`:
-- Set `workspace_root` to your local git repositories directory (e.g. `~/workspace`).
-- Set `gateways.primary.api_key` (or export `ANTHROPIC_API_KEY` in your shell).
-- Optionally configure `gateways.backup` for automatic failover.
-
-Check readiness:
+### Option B: Launch Web Cockpit Directly & Configure in Browser
 
 ```bash
-python3 -m fulcrum doctor
-```
-
-### 3. Launch Fulcrum Kernel & Web Cockpit
-
-```bash
+git clone https://github.com/Jaysong2012/fulcrum.git
+cd fulcrum
 python3 -m fulcrum serve
 ```
 
-Open **`http://127.0.0.1:7788`** in your browser and paste your `auth_token` from `~/.fulcrum/config.json` (or open `http://127.0.0.1:7788/?token=<your_token>`).
+1. Open **`http://127.0.0.1:7788`** in your browser.
+2. On first run, Fulcrum automatically detects your local environment and opens **⚙️ Setup & Readiness** if any prerequisite is missing.
+3. Choose your **Runtime Engine** (`Claude Code` / `Codex`), set **Worker Count (`0` = Solo Chief, `1–8` = Fleet)**, set your **Workspace Directory**, and add/test your **LLM Gateways** right in the browser — all changes save securely to `~/.fulcrum/config.json` (`0600`) and take effect immediately without restarting.
 
 Optional editable install for the global `fulcrum` CLI command:
 
 ```bash
 pip install -e .
+fulcrum doctor
 fulcrum serve
 ```
 
