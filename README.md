@@ -41,7 +41,7 @@ The CLI checks `--config` first, followed by `FULCRUM_CONFIG`, an existing `./co
 
 ### Customize the assistant
 
-Configure each seat in the web setup or under `fleet.chief` and `fleet.workers[]`. An inline `system_prompt` takes precedence over `system_prompt_file`. Leaving both empty selects the built-in charter. Both accept `{seat_name}` and `{task_id}`. For delegated goals the kernel appends its action protocol.
+Configure each seat in Web settings or under `fleet.chief` and `fleet.workers[]`. Use `system_prompt` to add a specialty, working preferences or a reporting format. An empty inline field selects `system_prompt_file`. Leaving both empty uses the built-in prompt alone. Both sources accept `{seat_name}` and `{task_id}`. Every composed prompt retains the seat identity, effective workspace and full rules for that mode, including assistant delegation and authorization, work-order reporting or standalone engineering instructions. Kernel rules take precedence when instructions conflict.
 
 Set `workspace` on a seat to override the global `workspace_root`. Work orders naming a repository resolve it under the assigned seat’s workspace and run in the resulting worktree. Seats can use different CLIs. [Assistant kernel design and capability inventory (Chinese)](docs/ASSISTANT_KERNEL.zh-CN.md)
 

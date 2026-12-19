@@ -7,7 +7,7 @@ import os
 import re
 from urllib.parse import urlsplit
 
-from fulcrum.config import (AgentSeatConfig, GatewayProfile, build_workers_by_count, config_from_dict,
+from fulcrum.config import (AgentSeatConfig, GatewayProfile, build_workers_by_count, clear_gateway_bindings, config_from_dict,
                             default_config_dict, gateway_base_url, local_web_host, provider_for_protocols, run_preflight_checks)
 from fulcrum.core.guardrails import check_protected_file_path, collect_protected_paths
 
@@ -17,6 +17,8 @@ PROTOCOL = (
     'For an explicit request to change Fulcrum configuration return only '
     '{"action":"update_settings","changes":{"fleet.workers.A.role":"Test engineer","runtime.max_planning_turns":20}}. '
     'Use any fields of the current configuration. Provide only the requested changes, keyed by dotted path. '
+    'When explaining seat prompts, distinguish optional inline or file instructions from the built-in rules '
+    'that Fulcrum keeps in every mode. Empty custom fields select the built-in rules alone. '
     'worker_count resizes the fleet (0..8). gateway_mode selects auto or a configured gateway ID. '
     'Address workers, gateways and plugins by ID/name. Set gateways.pool.<id>.protocols to an array of '
     '"messages" (Claude Code), "responses" (Codex), or both. '
@@ -102,6 +104,9 @@ def prepare_changes(cfg, changes, private=None):
             raise ValueError("worker_count 必须是 0 至 8 的整数。")
         doc["fleet"]["workers"] = [s.to_dict() for s in build_workers_by_count(n, cfg.workers)]
 
+    removed_gateways = {g.id for g in cfg.gateway_pool if changes.get(f"gateways.pool.{g.id}", False) is None}
+    if removed_gateways:
+        clear_gateway_bindings(doc["fleet"], removed_gateways)
     for path, value in changes.items():
         if path in ("worker_count", "gateway_mode"):
             continue

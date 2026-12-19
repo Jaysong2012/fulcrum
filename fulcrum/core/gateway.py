@@ -519,12 +519,11 @@ class GatewayManager:
 
     def delete_gateway(self, gateway_id: str) -> None:
         with self._lock:
-            before = len(self.config.gateway_pool)
-            self.config.gateway_pool = [g for g in self.config.gateway_pool if g.id != gateway_id]
-            if len(self.config.gateway_pool) == before:
+            pool = [g for g in self.config.gateway_pool if g.id != gateway_id]
+            if len(pool) == len(self.config.gateway_pool):
                 raise KeyError(f"Gateway not found: {gateway_id}")
-            if not self.config.gateway_pool:
-                self.config.gateway_pool.append(
+            if not pool:
+                pool.append(
                     GatewayProfile(
                         id="primary",
                         label="Primary Gateway",
@@ -534,13 +533,29 @@ class GatewayManager:
                         enabled=True,
                     )
                 )
+
+            def unbind(seat):
+                return replace(seat, gateway_id="") if seat.gateway_id == gateway_id else seat
+
+            cfg = replace(self.config, gateway_pool=pool, chief=unbind(self.config.chief),
+                          workers=[unbind(s) for s in self.config.workers])
+            persist_config(cfg)
+            self.config.__dict__.update(cfg.__dict__)
             self._state.setdefault("cooldowns", {}).pop(gateway_id, None)
+            if self._state.get("mode") == f"pin:{gateway_id}":
+                self._state["mode"] = "auto"
             if self._state.get("active_slot") == gateway_id:
                 ready = self.configured_pool() or self.config.gateway_pool
                 self._state["active_slot"] = ready[0].id
-                if self._state.get("mode") == f"pin:{gateway_id}":
-                    self._state["mode"] = "auto"
-            persist_config(self.config)
+            by_provider = self._state.get("active_by_provider")
+            if isinstance(by_provider, dict):
+                for engine in list(by_provider.keys()):
+                    if by_provider[engine] == gateway_id:
+                        compat = self.configured_pool(engine)
+                        if compat:
+                            by_provider[engine] = compat[0].id
+                        else:
+                            by_provider.pop(engine, None)
             self._save_state_locked()
             self._emit_status()
 

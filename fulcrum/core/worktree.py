@@ -131,7 +131,9 @@ class WorktreeManager:
         with tempfile.TemporaryDirectory() as tmp:
             index = os.path.join(tmp, "index")
             original = os.fsdecode(self._git(path, "rev-parse", "--git-path", "index").rstrip(b"\n"))
-            shutil.copyfile(os.path.join(path, original), index)
+            src = os.path.join(path, original)
+            if os.path.isfile(src):
+                shutil.copyfile(src, index)
             env = dict(_git_env(), GIT_INDEX_FILE=index)
             self._git(path, "add", "-A", "--", ".", env=env)
             tree = self._git(path, "write-tree", env=env).decode().strip()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
 import json
 import logging
@@ -12,6 +13,7 @@ import tempfile
 import threading
 import time
 import uuid
+from contextlib import nullcontext
 from typing import Any, Dict, List, Optional, Tuple
 
 from fulcrum.core.config_changes import PROTOCOL, config_document, public_value
@@ -77,8 +79,8 @@ def extract_action_object(text: str) -> Dict[str, Any]:
     pos = 0
     while match := re.search(r"[\[{]", source[pos:]):
         start = pos + match.start()
-        # A bracketed prose label, e.g. [Analysis], is not a JSON array.
-        label = re.match(r"\[[A-Za-z][\w -]*\]", source[start:])
+        # A bracketed prose label, e.g. [Analysis] or [分析], is not a JSON array.
+        label = re.match(r"\[[^\s\[\]{}\"':,][^\[\]{}\"':,]{0,40}\]", source[start:])
         if label:
             pos = start + label.end()
             continue
@@ -93,6 +95,25 @@ def extract_action_object(text: str) -> Dict[str, Any]:
     if action is None:
         raise ValueError(f"Invalid assistant action: {source[:800]}")
     return action
+
+
+CHIEF_CHAT_ACTIONS = frozenset({"delegate", "note_goal", "answer_decision", "update_settings"})
+
+
+def parse_chief_chat_action(text: str) -> Optional[Dict[str, Any]]:
+    """Only an entire chat reply can request a kernel action."""
+    raw = (text or "").strip()
+    if not raw or '"action"' not in raw:
+        return None
+    fenced = re.fullmatch(r"```(?:json)?[^\S\r\n]*\r?\n(.*)\r?\n```", raw, re.DOTALL | re.IGNORECASE)
+    try:
+        obj = json.loads(fenced.group(1) if fenced else raw)
+    except (ValueError, RecursionError):
+        return None
+    action = obj.get("action") if isinstance(obj, dict) else None
+    if isinstance(action, str) and action in CHIEF_CHAT_ACTIONS:
+        return obj
+    return None
 
 
 def _write_worker_report(reports_dir: str, task_id: str, text: str) -> str:
@@ -143,6 +164,7 @@ class GoalEngine:
         self.closing = threading.Event()
         self.wake = threading.Event()
         self.thread: Optional[threading.Thread] = None
+        self._launch_pool: Optional[concurrent.futures.ThreadPoolExecutor] = None
 
     def recover_interrupted(self):
         self.store.migrate_goal_reports(self._compact_legacy_reports)
@@ -188,6 +210,10 @@ class GoalEngine:
             os.close(directory)
 
     def start(self):
+        # Leave a launch thread for each seat, including hot expansion to eight workers.
+        self._launch_pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=max(9, len(self.kernel.config.all_seats())), thread_name_prefix="fulcrum-launch"
+        )
         self.thread = threading.Thread(target=self._loop, daemon=True, name="fulcrum-goals")
         self.thread.start()
 
@@ -196,6 +222,9 @@ class GoalEngine:
         self.wake.set()
         if self.thread:
             self.thread.join()
+        if self._launch_pool:
+            self._launch_pool.shutdown(wait=True)
+            self._launch_pool = None
 
     def _save(self, goal):
         self.store.save_goal(goal)
@@ -367,8 +396,20 @@ class GoalEngine:
                         self._save(goal)
                         self._notify_result(goal)
                 if launch_plan is not None:
-                    self._execute_launch(*launch_plan)
+                    self._submit_launch(launch_plan)
             self.wake.wait(0.5)
+
+    def _submit_launch(self, launch_plan: Tuple[Any, ...]) -> None:
+        pool = self._launch_pool
+        if pool is None:
+            self._execute_launch(*launch_plan)
+            return
+        try:
+            pool.submit(self._execute_launch, *launch_plan)
+        except RuntimeError:
+            # Executor is shutting down; abort the reserved seat cleanly.
+            _gid, seat, session, _prompt, _job_snap, _finished = launch_plan
+            self.kernel.abort_reserved_goal_turn(seat.id, session, "Goal engine is stopping")
 
     def _notify_waiting(self, goal: Dict[str, Any], request: Dict[str, Any]) -> None:
         source = str(goal.get("source") or "web")
@@ -566,7 +607,9 @@ class GoalEngine:
 
         if writer:
             # The fork point was captured before launching the sibling, even if it has edited files since.
-            head, tree = writer["fork_head"], writer["fork_tree"]
+            head, tree = writer.get("fork_head", ""), writer.get("fork_tree", "")
+            if not head or not tree:
+                head, tree = wt_mgr.snapshot(writer["worktree_path"])
             _, path, branch = wt_mgr.prepare(tid, repo_path, branch_name=f"feat/{tid}", base_ref=head)
             wt_mgr.apply_tree_delta(path, head, tree)
             info = dict(repo_path=repo_path, worktree_path=path, branch=branch,
@@ -579,35 +622,41 @@ class GoalEngine:
             else:
                 _, path, branch = wt_mgr.prepare(tid, repo_path, branch_name=req_branch or f"feat/{gid}", base_ref=base_branch)
             info = dict(repo_path=repo_path, worktree_path=path, branch=branch)
-            if any(j["status"] == "queued" and j.get("repo") for j in latest["tasks"]):
+            if any(
+                j["id"] != tid and j["status"] in ("queued", "running") and j.get("repo") and not j.get("worktrees")
+                for j in latest["tasks"]
+            ):
                 info["fork_head"], info["fork_tree"] = wt_mgr.snapshot(path)
         return path, {repo_name: info}
 
     def _integrate_workers(self, gid, session):
-        with self.kernel._worktree_lock:
-            with self.lock:
-                goal = self.store.get_goal(gid)
-                primaries = {}
-                for job in goal["tasks"]:
-                    for info in job.get("worktrees", {}).values():
-                        primary = primaries.setdefault(info["repo_path"], info)
-                        if (info["worktree_path"] != primary["worktree_path"] and not job.get("branch")
-                                and info["branch"] == f"feat/{job['id']}" and not info.get("parent_worktree")):
-                            # Old kernels kept the child branch but did not record its fork snapshot.
-                            info.update(parent_worktree=primary["worktree_path"], parent_branch=primary["branch"],
-                                        fork_tree="")
-                            job.update(integration="needs_review", integration_detail="Verify legacy parallel worktree")
-                            self._save(goal)
+        with self.lock:
+            goal = self.store.get_goal(gid)
+            primaries = {}
             for job in goal["tasks"]:
-                child = next((info for info in job.get("worktrees", {}).values() if info.get("parent_worktree")), None)
-                if not child or job.get("integration") not in ("pending", "applying"):
-                    continue
-                interrupted = job["integration"] == "applying"
+                for info in job.get("worktrees", {}).values():
+                    primary = primaries.setdefault(info["repo_path"], info)
+                    if (info["worktree_path"] != primary["worktree_path"] and not job.get("branch")
+                            and info["branch"] == f"feat/{job['id']}" and not info.get("parent_worktree")):
+                        # Old kernels kept the child branch but did not record its fork snapshot.
+                        info.update(parent_worktree=primary["worktree_path"], parent_branch=primary["branch"],
+                                    fork_tree="")
+                        job.update(integration="needs_review", integration_detail="Verify legacy parallel worktree")
+                        self._save(goal)
+        for job in goal["tasks"]:
+            if job.get("integration") not in ("pending", "applying"):
+                continue
+            with self.kernel._worktree_lock:
                 with self.lock:
-                    if session.task_id not in self.kernel._goal_callbacks:
+                    if (self.kernel._active_session_by_seat.get(session.seat_id) is not session
+                            or session.task_id not in self.kernel._goal_callbacks):
                         return
                     latest = self.store.get_goal(gid)
                     current = next(j for j in latest["tasks"] if j["id"] == job["id"])
+                    child = next((info for info in current.get("worktrees", {}).values() if info.get("parent_worktree")), None)
+                    if not child or current.get("integration") not in ("pending", "applying"):
+                        continue
+                    interrupted = current["integration"] == "applying"
                     current["integration"] = "applying"
                     self._save(latest)
                 parent = child["parent_worktree"]
@@ -617,7 +666,7 @@ class GoalEngine:
                     if interrupted:
                         raise ValueError("Kernel stopped during integration. Inspect both worktrees before retrying")
                     _, tree = wt.snapshot(child["worktree_path"])
-                    if job["status"] != "done":
+                    if current["status"] != "done":
                         raise ValueError("Inspect partial work before incorporating this task")
                     if wt._current_branch(parent) != child["parent_branch"]:
                         raise ValueError(f"Primary branch changed or worktree is missing: {parent}")
@@ -666,16 +715,19 @@ class GoalEngine:
         return os.path.normpath(os.path.join(path, relative)), {name: existing}
 
     def _execute_launch(self, gid: str, seat, session, prompt: str, job_snap: Optional[Dict[str, Any]], finished) -> None:
+        if self.closing.is_set():
+            return
         tid = session.task_id
         try:
             work_dir = self.kernel.config.workspace_for(seat)
             worktrees: Dict[str, Dict[str, str]] = {}
             charter = WORKER_CHARTER
             if job_snap is not None:
-                with self.kernel._worktree_lock:
-                    if job_snap.get("repo"):
+                repo = job_snap.get("repo")
+                with self.kernel._worktree_lock if repo else nullcontext():
+                    if repo:
                         work_dir, worktrees = self._prepare_goal_worktree(
-                            gid, tid, seat, str(job_snap["repo"]), str(job_snap.get("branch") or "")
+                            gid, tid, seat, str(repo), str(job_snap.get("branch") or "")
                         )
                     with self.lock:
                         latest = self.store.get_goal(gid)
@@ -692,9 +744,9 @@ class GoalEngine:
                 self._integrate_workers(gid, session)
                 solo = not self.kernel.config.workers
                 charter = SOLO_CHARTER if solo else CHARTER
-                with self.kernel._worktree_lock:
-                    goal = self.store.get_goal(gid)
+                with self.kernel._worktree_lock if solo else nullcontext():
                     if solo:
+                        goal = self.store.get_goal(gid)
                         work_dir, worktrees = self._solo_workspace(goal, seat, tid, work_dir)
                     sys_prompt = self.kernel.build_system_prompt(seat, tid, work_dir=work_dir, charter=charter)
                     signature = hashlib.sha256(sys_prompt.encode()).hexdigest()

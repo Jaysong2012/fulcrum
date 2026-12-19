@@ -504,7 +504,7 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
         try:
             if path.startswith("/api/gateways/"):
                 gid = path.split("/")[3]
-                k.gateway.delete_gateway(gid)
+                k.delete_gateway(gid)
                 self._send_json(
                     {
                         "ok": True,

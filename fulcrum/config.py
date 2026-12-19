@@ -463,6 +463,12 @@ def _parse_gateway_pool(
     return result
 
 
+def clear_gateway_bindings(fleet: dict, removed_ids: set) -> None:
+    for seat in [fleet.get("chief"), *(fleet.get("workers") or [])]:
+        if isinstance(seat, dict) and str(expand_env_vars(seat.get("gateway_id") or "")).strip().lower() in removed_ids:
+            seat["gateway_id"] = ""
+
+
 def load_config(explicit_path: Optional[str] = None) -> FulcrumConfig:
     path = resolve_config_path(explicit_path)
     user_raw: Dict[str, Any] = {}
@@ -472,7 +478,13 @@ def load_config(explicit_path: Optional[str] = None) -> FulcrumConfig:
             if isinstance(loaded, dict):
                 user_raw = loaded
 
-    return config_from_dict(path, user_raw, prepare_dirs=True)
+    cfg = config_from_dict(path, user_raw, prepare_dirs=True)
+    # Older versions could leave deleted gateway IDs on seats. Repair on the next normal save.
+    missing = {s.gateway_id for s in cfg.all_seats() if s.gateway_id} - cfg.gateways.keys()
+    if missing:
+        clear_gateway_bindings(cfg.stored_raw["fleet"], missing)
+        cfg = config_from_dict(path, cfg.stored_raw)
+    return cfg
 
 
 def config_from_dict(path: str, user_raw: Dict[str, Any], *, prepare_dirs: bool = False) -> FulcrumConfig:

@@ -41,7 +41,7 @@ CLI 按 `--config`、`FULCRUM_CONFIG`、已有的 `./config.json`、`~/.fulcrum/
 
 ### 自定义助理
 
-在 Web 设置或配置文件的 `fleet.chief`、`fleet.workers[]` 中设置各席位。内联 `system_prompt` 优先于 `system_prompt_file`，两者均为空时使用内置职责。可通过 `{seat_name}` 和 `{task_id}` 引用当前席位和执行任务。委托模式下，内核会附加调度协议。
+在 Web 设置或配置文件的 `fleet.chief`、`fleet.workers[]` 中设置各席位。`system_prompt` 用于补充专业分工、工作习惯和交付格式。留空时读取 `system_prompt_file`，两者都留空时直接使用内置提示词。两种写法都支持 `{seat_name}` 和 `{task_id}`。每次生成提示词都会保留席位身份、实际工作目录和当前场景的完整内核规则，包括助理的委托与授权协议、工作席位的工单回报或独立对话工程规范。发生冲突时，内核规则优先。
 
 席位的 `workspace` 指定其工作目录，留空继承全局 `workspace_root`。工单指定仓库时，内核在该席位目录下解析仓库并进入相应工作树。助理和工作席位可分别选择 Claude Code 或 Codex。完整职责、能力与状态转换见[助理内核设计与能力盘点](docs/ASSISTANT_KERNEL.zh-CN.md)。
 

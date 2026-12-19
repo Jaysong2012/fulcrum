@@ -1,0 +1,421 @@
+"""Unified configuration, gateway mutation, and L2 config-approval service for FulcrumKernel."""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import re
+from typing import Any, Dict, Iterable, List, Optional, Set
+
+from fulcrum.config import (
+    AgentSeatConfig,
+    FulcrumConfig,
+    build_workers_by_count,
+    persist_config,
+    run_preflight_checks,
+    write_json_secure,
+)
+from fulcrum.core.config_changes import config_document, prepare_changes, public_value, revision, validate_ready
+from fulcrum.core.guardrails import check_protected_file_path, collect_protected_paths, normalize_permission_mode
+from fulcrum.core.runtime import effective_permission_mode, effective_runtime_provider
+from fulcrum.core.setup import configure_quick_start, prepare_gateway_runtimes, quick_gateway
+from fulcrum.core.types import OutboundMessage, new_id
+from fulcrum.core.worktree import WorktreeManager
+
+
+class ConfigService:
+    """
+    Single owner of all runtime configuration mutations (Quick Setup, Web Settings form,
+    Gateway pool CRUD, and conversational L2-approved config changes).
+    Always acquires locks in the canonical order: _setup_lock -> _dispatch_lock -> gateway._lock.
+    """
+
+    def __init__(self, kernel: Any) -> None:
+        self.kernel = kernel
+
+    def _validate_worker_removals(self, removed: Set[str]) -> None:
+        if not removed:
+            return
+        if any(not self.kernel.seat_available(wid) for wid in removed):
+            raise ValueError("将移除的工作席位仍有任务，请等任务完成后再调整。")
+        if any(
+            j.get("worker") in removed and j["status"] == "queued"
+            for g in self.kernel.store.list_goals(("working",))
+            for j in g["tasks"]
+        ):
+            raise ValueError("将移除的工作席位还有待执行工单。")
+
+    def _close_seat_sessions(self, seat_ids: Iterable[str]) -> None:
+        for sid in seat_ids:
+            active = self.kernel._active_session_by_seat.get(sid)
+            if active:
+                active.sticky_closed = True
+            self.kernel.store.mark_seat_sessions_closed(sid)
+
+    def _publish_config_events(self) -> Dict[str, Any]:
+        pf = self.preflight()
+        self.kernel.event_bus.publish("preflight.updated", pf)
+        self.kernel.event_bus.publish("fleet.updated", self.kernel.fleet_snapshot())
+        return pf
+
+    def preflight(self, seat: Optional[AgentSeatConfig] = None) -> Dict[str, Any]:
+        cfg = self.kernel.config
+        result = run_preflight_checks(cfg, seat)
+        gateway = quick_gateway(cfg)
+        result["settings"]["quick_gateway"] = {
+            "base_url": gateway.base_url if gateway else "",
+            "configured": bool(gateway and gateway.configured),
+            "model": gateway.model if gateway else "",
+            "protocols": gateway.protocols if gateway else [],
+        }
+        return result
+
+    def quick_setup(self, base_url: str, api_key: str, model: str, protocols=None) -> Dict[str, Any]:
+        return configure_quick_start(self.kernel, base_url, api_key, model, protocols)
+
+    def save_gateway(self, *, protocols=None, expected=None, **fields):
+        k = self.kernel
+        with k._setup_lock:
+            with k._dispatch_lock, k.gateway._lock:
+                if k.reload_requested.is_set():
+                    raise ValueError("正在切换配置，请稍后重试。")
+                before = revision(config_document(k.config))
+                if expected is not None and before != expected:
+                    raise ValueError("配置已变化，请刷新后重试。")
+            paths = prepare_gateway_runtimes(k.config, protocols) if protocols is not None else {}
+            with k._dispatch_lock, k.gateway._lock:
+                if revision(config_document(k.config)) != before:
+                    raise ValueError("准备 CLI 期间配置已变化，请刷新后重试。")
+                previous = k.config.gateways.get(fields.get("gateway_id", "").lower())
+                engines = {s.id: effective_runtime_provider(k.config, s) for s in k.config.all_seats()}
+                profile = k.gateway.upsert_gateway(protocols=protocols, runtime_paths=paths, **fields)
+                stale_seats = []
+                for seat in k.config.all_seats():
+                    engine = effective_runtime_provider(k.config, seat)
+                    changed_gateway = (
+                        previous and previous != profile and previous.supports(engine)
+                        and seat.gateway_id in ("", profile.id)
+                    )
+                    if engine != engines[seat.id] or changed_gateway:
+                        stale_seats.append(seat.id)
+                self._close_seat_sessions(stale_seats)
+                self._publish_config_events()
+                return profile
+
+    def delete_gateway(self, gateway_id: str) -> None:
+        k = self.kernel
+        with k._dispatch_lock, k.gateway._lock:
+            if k.reload_requested.is_set():
+                raise ValueError("正在切换配置，请稍后重试。")
+            previous = k.config.gateways.get(gateway_id)
+            k.gateway.delete_gateway(gateway_id)
+            stale_seats = []
+            for seat in k.config.all_seats():
+                engine = effective_runtime_provider(k.config, seat)
+                if seat.gateway_id in ("", gateway_id) and (not previous or previous.supports(engine)):
+                    stale_seats.append(seat.id)
+            self._close_seat_sessions(stale_seats)
+            self._publish_config_events()
+
+    def apply_config_changes(
+        self,
+        changes,
+        *,
+        source_task_id: str = "",
+        goal=None,
+        approval=None,
+        private=None,
+        runtime_paths=None,
+        reply_metadata=None,
+    ) -> str:
+        k = self.kernel
+        # Serialize against both the Web settings form and the gateway pool editor.
+        with k._dispatch_lock, k.gateway._lock:
+            if k.reload_requested.is_set():
+                raise ValueError("正在切换配置，请稍后重试。")
+            before = config_document(k.config)
+            doc, cfg, sensitive, inputs, restart = prepare_changes(k.config, changes, private)
+            summary = "\n".join(
+                f"{key} = {json.dumps(public_value(key, v), ensure_ascii=False)}" for key, v in changes.items()
+            )
+            for gateway in cfg.gateway_pool:
+                old = k.config.gateways.get(gateway.id)
+                if old and not old.matches_destination(gateway.base_url, gateway.proxy) and old.extra_env:
+                    summary += f"\n网关 {gateway.id} 的新地址或代理仅使用本次指定的网关环境变量。"
+            if sensitive and approval is None:
+                description = summary
+                if restart:
+                    description += "\n会重启服务以加载新设置。更改数据目录会切换到该目录的运行记录。"
+                link = {
+                    "kind": "config_change",
+                    "revision": revision(before),
+                    "changes": changes,
+                    "private_fields": inputs,
+                }
+                if goal is not None:
+                    goal["decisions"].append(
+                        dict(
+                            id=new_id("request"),
+                            kind="authorization",
+                            status="pending",
+                            question=description,
+                            recommend="应用上列配置",
+                            config_change=link,
+                        )
+                    )
+                    goal["status"] = "waiting"
+                    return "等待负责人授权。"
+                decision = k.decisions.ask_l2(
+                    title="授权修改内核配置",
+                    question=description,
+                    source_task_id=source_task_id,
+                    recommend="应用上列配置",
+                    links=[link],
+                )
+                if reply_metadata is not None:
+                    reply_metadata["decision_id"] = decision.decision_id
+                    return "这项配置需要你授权。\n" + description
+                return f"请在「决策与授权」审阅变更（{decision.decision_id}）。\n" + summary
+            if approval is not None and revision(before) != approval:
+                raise ValueError("配置自提案后已变化，请让助理根据当前设置重新提出修改。")
+            if inputs and private is None:
+                raise ValueError("请在 Web 授权卡中填写私密值。")
+            removed = {w.id for w in k.config.workers} - {w.id for w in cfg.workers}
+            self._validate_worker_removals(removed)
+            if restart and (
+                k._active_session_by_seat
+                or any(k._pending_by_seat.values())
+                or k.store.list_goals(("queued", "working", "running"))
+            ):
+                raise ValueError("配置需要重启服务，请在活动任务结束后签批。")
+            if runtime_paths:
+                doc["runtime"].update(runtime_paths)
+                cfg.runtime.update(runtime_paths)
+                cfg.stored_raw["runtime"].update(runtime_paths)
+            validate_ready(k.config, cfg)
+            write_json_secure(cfg.config_path, doc)
+            if restart:
+                k.reload_previous = before
+                k.reload_fields = tuple(changes)
+                k.reload_requested.set()
+            else:
+                # Warm processes keep their startup prompt, environment and gateway; refresh them on the next turn.
+                self._close_seat_sessions(s.id for s in k.config.all_seats())
+                cfg.web_adapter = k.config.web_adapter
+                k.config.__dict__.update(cfg.__dict__)
+                k.worktrees = WorktreeManager(cfg.workspace_root, cfg.worktrees_root)
+                if "gateway_mode" in changes:
+                    k.gateway.set_mode(changes["gateway_mode"])
+                elif before["gateways"]["pool"] != doc["gateways"]["pool"]:
+                    pinned = k.gateway.status_dict()["mode"]
+                    k.gateway.set_mode(
+                        pinned
+                        if pinned.startswith("pin:")
+                        and any(pinned == "pin:" + g.id and g.configured for g in cfg.gateway_pool)
+                        else "auto"
+                    )
+                for wid in removed:
+                    k.stop_seat(wid)
+                self._publish_config_events()
+            k.decisions.log_l1(title="更新内核配置", action=summary, reason="负责人在助理对话中提出修改")
+            return ("配置已保存，正在重新加载服务：" if restart else "配置已保存，新任务将使用以下设置：") + "\n" + summary
+
+    def resolve_decision(self, decision_id: str, *, private=None, **answer):
+        k = self.kernel
+        paths = {}
+        item = k.store.get_decision(decision_id)
+        change = next((v for v in item.links if v.get("kind") == "config_change"), None) if item else None
+        if change and item.status == "pending" and answer.get("status", "resolved") == "resolved":
+            selected = [
+                p
+                for key, values in change["changes"].items()
+                if re.fullmatch(r"gateways\.pool\.[^.]+\.protocols", key)
+                for p in values
+            ]
+            if selected:
+                with k._setup_lock:
+                    with k._dispatch_lock, k.gateway._lock:
+                        if revision(config_document(k.config)) != change["revision"]:
+                            raise ValueError("配置自提案后已变化，请让助理根据当前设置重新提出修改。")
+                        _, candidate, _, inputs, _ = prepare_changes(k.config, change["changes"], private)
+                        if inputs and private is None:
+                            raise ValueError("请在 Web 授权卡中填写私密值。")
+                    paths = prepare_gateway_runtimes(candidate, selected)
+        with k._dispatch_lock:
+            item = k.store.get_decision(decision_id)
+            change = next((v for v in item.links if v.get("kind") == "config_change"), None) if item else None
+            if change and item.status != "pending":
+                raise ValueError("此配置变更已经签批。")
+            origin = None
+            if change:
+                origin_id = next((v["source_task_id"] for v in item.links if v.get("source_task_id")), "")
+                origin = k.store.get_session(origin_id) if origin_id else None
+                if answer.get("status", "resolved") == "resolved":
+                    answer["resolution"] = self.apply_config_changes(
+                        change["changes"],
+                        approval=change["revision"],
+                        private=private,
+                        runtime_paths=paths,
+                    )
+                    if k.reload_requested.is_set():
+                        k.reload_origin = origin
+                answer["notify_chief"] = False
+            result = k.decisions.resolve_l2(decision_id, config_handled=bool(change), **answer)
+            if change and origin:
+                k._emit_outbound(
+                    OutboundMessage(
+                        target_adapter=origin.source_adapter,
+                        channel_id=origin.channel_id,
+                        seat_id=origin.seat_id,
+                        seat_name=origin.seat_name,
+                        task_id=origin.task_id,
+                        text=result.resolution if result.status == "resolved" else "已放弃本次配置变更。",
+                    )
+                )
+            return result
+
+    def update_settings(
+        self,
+        *,
+        node_name: Optional[str] = None,
+        workspace_root: Optional[str] = None,
+        runtime_provider: Optional[str] = None,
+        permission_mode: Optional[str] = None,
+        l3_guardrails: Optional[bool] = None,
+        claude_bin: Optional[str] = None,
+        codex_bin: Optional[str] = None,
+        idle_warm_sec: Optional[int] = None,
+        worker_count: Optional[int] = None,
+        workers: Optional[List[Dict[str, Any]]] = None,
+        chief: Optional[Dict[str, Any]] = None,
+        chief_name: Optional[str] = None,
+        create_workspace_dir: bool = False,
+    ) -> Dict[str, Any]:
+        k = self.kernel
+        with k._dispatch_lock, k.gateway._lock:
+            if k.reload_requested.is_set():
+                raise ValueError("正在切换配置，请稍后重试。")
+            cfg: FulcrumConfig = copy.copy(k.config)
+            cfg.chief = copy.copy(cfg.chief)
+            cfg.runtime = dict(cfg.runtime)
+            if node_name is not None and node_name.strip():
+                cfg.node_name = node_name.strip()[:64]
+            if isinstance(chief, dict):
+                for key in ("workspace", "system_prompt", "system_prompt_file"):
+                    if key in chief:
+                        setattr(cfg.chief, key, str(chief[key] or "").strip())
+                if chief.get("name"):
+                    cfg.chief.name = str(chief["name"]).strip()[:64]
+                if "role" in chief and chief.get("role") is not None:
+                    cfg.chief.role = str(chief["role"]).strip()[:120]
+                if "runtime_provider" in chief:
+                    rp = str(chief.get("runtime_provider") or "").strip().lower()
+                    if rp not in ("", "claude-code", "codex"):
+                        raise ValueError("Invalid chief runtime_provider")
+                    cfg.chief.runtime_provider = rp
+                if "gateway_id" in chief:
+                    cfg.chief.gateway_id = str(chief.get("gateway_id") or "").strip().lower()
+                if "permission_mode" in chief:
+                    pm = str(chief.get("permission_mode") or "").strip().lower()
+                    if pm and pm not in ("safe", "read_only", "full_auto"):
+                        raise ValueError("Invalid chief permission_mode")
+                    cfg.chief.permission_mode = pm
+            if chief_name is not None and chief_name.strip():
+                cfg.chief.name = chief_name.strip()[:64]
+            if workspace_root is not None and workspace_root.strip():
+                ws = os.path.abspath(os.path.expanduser(workspace_root.strip()))
+                if create_workspace_dir and not os.path.exists(ws):
+                    os.makedirs(ws, exist_ok=True)
+                cfg.workspace_root = ws
+
+            if runtime_provider is not None and runtime_provider.strip():
+                rp = runtime_provider.strip().lower()
+                if rp not in ("claude-code", "codex"):
+                    raise ValueError("runtime_provider must be 'claude-code' or 'codex'")
+                cfg.runtime["provider"] = rp
+            if permission_mode is not None and permission_mode.strip():
+                cfg.runtime["permission_mode"] = normalize_permission_mode(permission_mode)
+            if l3_guardrails is not None:
+                cfg.runtime["l3_guardrails"] = bool(l3_guardrails)
+            if claude_bin is not None and claude_bin.strip():
+                cfg.runtime["claude_bin"] = claude_bin.strip()
+            if codex_bin is not None and codex_bin.strip():
+                cfg.runtime["codex_bin"] = codex_bin.strip()
+            if idle_warm_sec is not None:
+                cfg.runtime["idle_warm_sec"] = max(0, int(idle_warm_sec))
+
+            # Flexible 0..8 heterogeneous worker fleet topology customization
+            old_worker_ids = {w.id for w in cfg.workers}
+            if isinstance(workers, list):
+                new_workers: List[AgentSeatConfig] = []
+                seen = {cfg.chief.id.lower()}
+                for item in workers[:8]:
+                    if not isinstance(item, dict):
+                        continue
+                    wid = str(item.get("id") or "").strip()
+                    if not wid or wid.lower() in seen:
+                        continue
+                    seen.add(wid.lower())
+                    rp = str(item.get("runtime_provider") or "").strip().lower()
+                    if rp not in ("", "claude-code", "codex"):
+                        raise ValueError(f"Invalid runtime_provider for worker {wid}")
+                    pm = str(item.get("permission_mode") or "").strip().lower()
+                    if pm and pm not in ("safe", "read_only", "full_auto"):
+                        raise ValueError(f"Invalid permission_mode for worker {wid}")
+                    previous = cfg.get_seat(wid) or AgentSeatConfig(wid, wid, "")
+                    new_workers.append(
+                        AgentSeatConfig(
+                            id=wid,
+                            name=str(item.get("name") or f"Engineer {wid}").strip(),
+                            role=str(item.get("role") or "Full-stack autonomous software engineer").strip(),
+                            is_chief=False,
+                            system_prompt_file=str(item.get("system_prompt_file", previous.system_prompt_file) or ""),
+                            system_prompt=str(item.get("system_prompt", previous.system_prompt) or ""),
+                            workspace=str(item.get("workspace", previous.workspace) or "").strip(),
+                            runtime_provider=rp,
+                            gateway_id=str(item.get("gateway_id") or "").strip().lower(),
+                            permission_mode=pm,
+                        )
+                    )
+                cfg.workers = new_workers
+            elif worker_count is not None:
+                cfg.workers = build_workers_by_count(int(worker_count), cfg.workers)
+
+            new_worker_ids = {w.id for w in cfg.workers}
+            removed = old_worker_ids - new_worker_ids
+            self._validate_worker_removals(removed)
+
+            protected = collect_protected_paths(cfg) if cfg.runtime.get("l3_guardrails", True) else []
+            for seat in cfg.all_seats():
+                if seat.system_prompt_file and protected and check_protected_file_path(seat.system_prompt_file, protected):
+                    raise ValueError("受保护的文件不能用作席位提示词。")
+                if seat.gateway_id and seat.gateway_id not in cfg.gateways:
+                    raise ValueError(f"席位 {seat.id} 的首选网关不存在：{seat.gateway_id}")
+                if seat.workspace and not os.path.isdir(cfg.workspace_for(seat)):
+                    if not create_workspace_dir:
+                        raise ValueError(f"Workspace does not exist: {seat.workspace}")
+                    os.makedirs(cfg.workspace_for(seat), exist_ok=True)
+
+            persist_config(cfg)
+            stale_seats = []
+            for seat in cfg.all_seats():
+                old = k.config.get_seat(seat.id)
+                if old and (
+                    old != seat
+                    or cfg.workspace_for(seat) != k.config.workspace_for(old)
+                    or effective_runtime_provider(cfg, seat) != effective_runtime_provider(k.config, old)
+                    or effective_permission_mode(cfg, seat) != effective_permission_mode(k.config, old)
+                ):
+                    stale_seats.append(seat.id)
+            self._close_seat_sessions(stale_seats)
+            k.config.__dict__.update(cfg.__dict__)
+            k.worktrees = WorktreeManager(cfg.workspace_root, cfg.worktrees_root)
+            for removed_id in removed:
+                k.stop_seat(removed_id)
+            k.decisions.log_l1(
+                title="更新内核配置",
+                action=f"runtime={cfg.runtime.get('provider')}, permission={cfg.runtime.get('permission_mode')}, workers={len(cfg.workers)}",
+                reason="负责人在设置页面保存配置",
+            )
+            return self._publish_config_events()

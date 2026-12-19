@@ -216,6 +216,11 @@ html, body {
 .msg-head { color: var(--muted); font-size: 12px; margin-bottom: 4px; }
 .msg .card-actions { margin-top: 8px; }
 .msg code, .card code { font-family: var(--mono); font-size: .92em; }
+.msg pre.code-block, .card pre.code-block {
+  margin: 8px 0; padding: 10px 12px; background: rgba(15, 23, 42, .85);
+  border: 1px solid var(--border); border-radius: 8px; overflow-x: auto; white-space: pre; line-height: 1.5;
+}
+.msg a, .card a { color: var(--accent); text-decoration: underline; }
 .composer-area { padding: 8px 20px max(14px, env(safe-area-inset-bottom)); }
 .chat-composer {
   display: flex; align-items: flex-end; gap: 12px; background: var(--surface); padding: 12px;

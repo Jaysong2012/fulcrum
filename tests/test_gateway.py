@@ -243,6 +243,49 @@ class TestGatewayFailover(unittest.TestCase):
             self.assertEqual(reloaded.gateways["gw-3"].api_key, "sk-key-three-333333")
             self.assertEqual(reloaded.gateways["gw-3"].label, "Tertiary Renamed")
 
+    def test_delete_gateway_resets_stale_pin_and_provider_active_slot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = os.path.join(tmp, "config.json")
+            write_json_secure(
+                cfg_path,
+                {
+                    "data_dir": os.path.join(tmp, "data"),
+                    "gateways": {
+                        "pool": [
+                            {
+                                "id": "gw-1",
+                                "label": "One",
+                                "model": "claude-sonnet-4-5",
+                                "base_url": "https://one.example.com",
+                                "api_key": "fixture-credential-one",
+                                "protocols": ["messages"],
+                            },
+                            {
+                                "id": "gw-2",
+                                "label": "Two",
+                                "model": "gpt-5-codex",
+                                "base_url": "https://two.example.com",
+                                "api_key": "fixture-credential-two",
+                                "protocols": ["responses"],
+                            },
+                        ]
+                    },
+                },
+            )
+            cfg = load_config(cfg_path)
+            mgr = GatewayManager(cfg)
+            mgr.set_mode("pin:gw-2")
+            mgr.select_active(allow_probe=False, provider="codex")
+            # Simulate active_slot moving to gw-1 while mode still points at pin:gw-2
+            mgr.select_active(allow_probe=False, provider="claude-code")
+            self.assertEqual(mgr.status_dict()["mode"], "pin:gw-2")
+            self.assertEqual(mgr.status_dict()["active_slot"], "gw-1")
+
+            mgr.delete_gateway("gw-2")
+            st = mgr.status_dict()
+            self.assertEqual(st["mode"], "auto")
+            self.assertNotIn("codex", mgr._state.get("active_by_provider") or {})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,6 +2,7 @@
 
 import json
 import os
+import queue
 import sqlite3
 import subprocess
 import sys
@@ -416,6 +417,196 @@ class TestOrchestrator(unittest.TestCase):
                 self.assertTrue(any("Shipped after: Approved from phone" in m.text for m in im.sent))
             finally:
                 kernel.stop()
+
+    def test_only_standalone_chat_actions_execute(self):
+        from fulcrum.core.goals import extract_action_object
+
+        self.assertEqual(
+            extract_action_object('[分析] 检查完毕。\n{"action":"complete","result":"ok","evidence":"tests"}')["action"],
+            "complete",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "config.json")
+            write_json_secure(path, {"data_dir": tmp, "workspace_root": tmp})
+            rt = FakeRuntime()
+            rt.submit = mock.Mock(return_value="spawn")
+            kernel = FulcrumKernel(load_config(path), runtime=rt)
+            adapter = MemoryAdapter(kernel, {})
+            kernel.register_adapter(adapter)
+            self.addCleanup(kernel.stop)
+
+            def chat(message, output):
+                request = InboundMessage(source="memory", channel_id="dm-1", text=message)
+                self.assertEqual(kernel.handle_inbound(request)["mode"], "spawn")
+                turn = rt.submit.call_args.kwargs
+                turn["session"].status = "done"
+                turn["on_complete"](turn["session"], output, False)
+
+            action = '{"action":"delegate"}'
+            fenced = f"```json\n{action}\n```"
+            settings = '{"action":"update_settings","changes":{"fleet.chief.name":"Example"}}'
+            original_name = kernel.config.chief.name
+            for output in (f"例如：\n{fenced}", f"{settings}\n这是配置示例。", action + "\n" + action,
+                           '{"action":[]}', '{"action":{}}', '{"example":' + action + '}'):
+                with self.subTest(output=output):
+                    chat("请举例说明动作格式", output)
+                    self.assertEqual(adapter.sent[-1].text, output)
+                    self.assertEqual(kernel.store.list_goals(), [])
+                    self.assertEqual(kernel.config.chief.name, original_name)
+            for output in (action, fenced):
+                chat("帮我重构日志模块", output)
+                self.assertNotIn(action, adapter.sent[-1].text)
+            self.assertEqual([g["brief"] for g in kernel.store.list_goals()], ["帮我重构日志模块"] * 2)
+
+    def test_chat_action_failure_releases_the_seat_and_drains_queued_message(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "config.json")
+            write_json_secure(path, {"data_dir": tmp, "workspace_root": tmp})
+            rt = FakeRuntime()
+            turns = queue.Queue()
+
+            def submit(**turn):
+                turns.put(turn)
+                return "spawn"
+
+            rt.submit = submit
+            kernel = FulcrumKernel(load_config(path), runtime=rt)
+            adapter = MemoryAdapter(kernel, {})
+            kernel.register_adapter(adapter)
+            self.addCleanup(kernel.stop)
+
+            def say(text):
+                return kernel.handle_inbound(InboundMessage(source="memory", channel_id="same", text=text))
+
+            self.assertEqual(say("帮我整理日志")["mode"], "spawn")
+            turn = turns.get(timeout=2)
+            self.assertEqual(say("还有进展吗？")["mode"], "queued")
+            with mock.patch.object(kernel.goals, "create", side_effect=RuntimeError("storage unavailable")):
+                turn["on_complete"](turn["session"], '{"action":"delegate"}', False)
+            self.assertEqual(kernel.store.get_session(turn["session"].task_id).status, "failed")
+            self.assertEqual(adapter.sent[-1].kind, "error")
+            following = turns.get(timeout=2)
+            self.assertIn("还有进展吗？", following["prompt"])
+            following["session"].status = "done"
+            following["on_complete"](following["session"], "可以继续。", False)
+            self.assertEqual(adapter.sent[-1].text, "可以继续。")
+
+    def test_deleting_gateway_clears_affected_seats_in_same_save(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "config.json")
+            write_json_secure(path, {
+                "data_dir": tmp, "workspace_root": tmp,
+                "gateways": {"pool": [{"id": gid, "base_url": f"https://{gid}.example", "api_key": "fixture"}
+                                      for gid in ("first", "second")]},
+                "fleet": {"chief": {"gateway_id": "first"},
+                          "workers": [{"id": "A", "gateway_id": "first"}, {"id": "B", "gateway_id": "second"}]},
+            })
+            kernel = FulcrumKernel(load_config(path), runtime=FakeRuntime())
+            self.addCleanup(kernel.stop)
+            with mock.patch("fulcrum.core.gateway.persist_config", side_effect=OSError("save failed")):
+                with self.assertRaises(OSError):
+                    kernel.delete_gateway("first")
+            self.assertIn("first", kernel.config.gateways)
+            self.assertEqual(kernel.config.chief.gateway_id, "first")
+            kernel.delete_gateway("first")
+            with open(path, encoding="utf-8") as fh:
+                fleet = json.load(fh)["fleet"]
+            self.assertEqual([s["gateway_id"] for s in [fleet["chief"], *fleet["workers"]]], ["", "", "second"])
+            for cfg in (kernel.config, load_config(path)):
+                self.assertEqual(list(cfg.gateways), ["second"])
+                self.assertEqual([s.gateway_id for s in cfg.all_seats()], ["", "", "second"])
+            kernel.update_settings(chief_name="Renamed")
+            self.assertEqual(load_config(path).chief.name, "Renamed")
+
+    def test_legacy_deleted_gateway_bindings_allow_settings_saves(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "config.json")
+            write_json_secure(path, {"data_dir": tmp, "workspace_root": tmp, "fleet": {
+                "chief": {"gateway_id": "gone"}, "workers": [{"id": "A", "gateway_id": "gone"}]}})
+            kernel = FulcrumKernel(load_config(path), runtime=FakeRuntime())
+            self.addCleanup(kernel.stop)
+            with open(path, encoding="utf-8") as fh:
+                self.assertEqual(json.load(fh)["fleet"]["chief"]["gateway_id"], "gone")
+            with self.assertRaises(ValueError):
+                kernel.update_settings(chief={"gateway_id": "unknown"})
+            kernel.apply_config_changes({"fleet.chief.name": "Renamed"})
+            with open(path, encoding="utf-8") as fh:
+                fleet = json.load(fh)["fleet"]
+            self.assertEqual((fleet["chief"]["name"], fleet["chief"]["gateway_id"], fleet["workers"][0]["gateway_id"]),
+                             ("Renamed", "", ""))
+
+    def test_update_settings_enforces_worker_removal_guard_l3_prompt_and_audit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "config.json")
+            write_json_secure(path, {"data_dir": os.path.join(tmp, "data"), "workspace_root": tmp})
+            kernel = FulcrumKernel(load_config(path), runtime=FakeRuntime())
+            self.addCleanup(kernel.stop)
+
+            # Protected config.json cannot be set as system_prompt_file via /api/settings path
+            with self.assertRaises(ValueError):
+                kernel.update_settings(chief={"system_prompt_file": path})
+
+            # Removing a worker with queued goal work orders is rejected
+            goal = kernel.goals.create("pending worker task")
+            goal.update(status="working", tasks=[dict(id="job-c", worker="C", status="queued", title="t", prompt="p")])
+            kernel.store.save_goal(goal)
+            with self.assertRaises(ValueError):
+                kernel.update_settings(worker_count=2)
+
+            # Valid update writes an L1 audit entry
+            goal["status"] = "completed"
+            kernel.store.save_goal(goal)
+            kernel.update_settings(worker_count=2)
+            self.assertEqual(len(kernel.config.workers), 2)
+            self.assertTrue(any(a.title == "更新内核配置" for a in kernel.store.list_audits()))
+
+    def test_goal_engine_launches_do_not_block_other_goals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "config.json")
+            write_json_secure(path, {"data_dir": os.path.join(tmp, "data"), "workspace_root": tmp})
+            rt = FakeRuntime()
+            kernel = FulcrumKernel(load_config(path), runtime=rt)
+            kernel.update_settings(worker_count=5)
+            preparing, release = threading.Event(), threading.Event()
+            worker_started, planner_started = threading.Event(), threading.Event()
+
+            def slow_prepare(*args):
+                preparing.set()
+                release.wait()
+                raise ValueError("simulated unavailable repository")
+
+            def submit(**turn):
+                if turn["seat"].id == "E":
+                    worker_started.set()
+                elif turn["seat"].is_chief:
+                    planner_started.set()
+                return "spawn"
+
+            def worker_goal(worker, repo):
+                with kernel._dispatch_lock:
+                    goal = kernel.goals.create("work on " + worker)
+                    goal.update(status="working", tasks=[dict(id="job-" + worker, worker=worker, title="check",
+                                                              prompt="check", status="queued", result="", repo=repo)])
+                    kernel.store.save_goal(goal)
+
+            rt.submit = submit
+            for worker in "ABCD":
+                worker_goal(worker, "repo-a")
+            with mock.patch.object(kernel.goals, "_prepare_goal_worktree", side_effect=slow_prepare):
+                kernel.start()
+                try:
+                    self.assertTrue(preparing.wait(3))
+                    deadline = time.monotonic() + 3
+                    while any(kernel.seat_available(w) for w in "ABCD"):
+                        self.assertLess(time.monotonic(), deadline, "repository jobs were not reserved")
+                        time.sleep(.01)
+                    worker_goal("E", "")
+                    kernel.goals.create("ordinary planning")
+                    self.assertTrue(worker_started.wait(3), "repository-free worker waited for Git")
+                    self.assertTrue(planner_started.wait(3), "planner waited for unrelated Git")
+                finally:
+                    release.set()
+                    kernel.stop()
 
 
 if __name__ == "__main__":

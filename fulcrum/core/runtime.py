@@ -436,7 +436,6 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
         failover_reason = ""
         interrupted_mid_turn = False
         needs_overflow_heal = False
-        delivered_current = False
         guard_enabled = bool(self.config.runtime.get("l3_guardrails", True))
         protected_paths = collect_protected_paths(self.config) if guard_enabled else []
 
@@ -524,7 +523,6 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
                             h.failover_retried = False
                             batch_results = []
                             batch_texts = []
-                            delivered_current = True
 
                             max_mb = float(self.config.runtime.get("max_session_mb", 4.0))
                             max_turns = int(self.config.runtime.get("max_turns", 35))
@@ -570,7 +568,10 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
         if h.aborted:
             return
 
-        if not delivered_current and not needs_failover and not needs_overflow_heal and not h.failover_retried:
+        with h.lock:
+            has_undelivered_turn = h.inflight_turns > 0
+
+        if has_undelivered_turn and not needs_failover and not needs_overflow_heal and not h.failover_retried:
             rc = h.proc.returncode if h.proc else -1
             if rc not in (0, None):
                 err_tail = ""
@@ -615,7 +616,7 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
             self._restart_handle(h, healed_prompt, use_resume=False, failover_retried=h.failover_retried)
             return
 
-        if not delivered_current and h.on_complete:
+        if has_undelivered_turn and h.on_complete:
             rc = h.proc.returncode if h.proc else -1
             err_tail = ""
             if os.path.exists(stderr_path):
@@ -676,6 +677,7 @@ class CodexRuntime(BaseAgentRuntime):
         self._threads: Dict[str, threading.Thread] = {}
         self._aborted: Dict[str, bool] = {}
         self._queues: Dict[str, Deque[Tuple[Any, ...]]] = collections.defaultdict(collections.deque)
+        self._last_charter: Dict[str, Tuple[str, str]] = {}
         self._lock = threading.RLock()
 
     def is_seat_busy(self, seat_id: str) -> bool:
@@ -788,7 +790,11 @@ class CodexRuntime(BaseAgentRuntime):
             "-c", 'model_providers.fulcrum.wire_api="responses"',
             "-c", 'model_providers.fulcrum.env_key="CODEX_API_KEY"',
         ]
-        full_prompt = f"[System Charter]\n{system_prompt}\n\n[User Instruction]\n{prompt}" if not use_resume else prompt
+        # A resumed thread may predate this daemon or an edit to the seat's prompt file.
+        previous = self._last_charter.pop(seat.id, None)
+        full_prompt = prompt
+        if not use_resume or previous != (session.session_id, system_prompt):
+            full_prompt = f"[System Charter]\n{system_prompt}\n\n[User Instruction]\n{prompt}"
         if use_resume:
             cmd.extend(["resume", session.session_id])
         else:
@@ -978,6 +984,7 @@ class CodexRuntime(BaseAgentRuntime):
 
         session.turn_count += 1
         session.status = "done"
+        self._last_charter[seat.id] = (session.session_id, system_prompt)
         final_text = "\n\n".join(agent_messages) if agent_messages else "(completed with no text output)"
         if seat.is_chief and agent_messages:
             final_text = agent_messages[-1]

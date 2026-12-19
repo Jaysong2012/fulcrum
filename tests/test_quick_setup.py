@@ -189,6 +189,20 @@ class QuickSetupTests(unittest.TestCase):
         self.assertNotIn(value, self.runtime.calls[-1])
         self.assertEqual(self.kernel.store.pending_continuations(), [])
 
+    def test_approved_gateway_removal_releases_seat_preference(self):
+        (self.root / "workspace").mkdir()
+        for gid in ("primary", "backup"):
+            self.kernel.gateway.upsert_gateway(gateway_id=gid, label=gid,
+                base_url=f"https://{gid}.example", api_key="fixture", model="custom")
+        self.kernel.update_settings(chief={"gateway_id": "primary"})
+        self.ask("删除主网关", {"gateways.pool.primary": None})
+        item, = self.kernel.store.list_decisions("pending")
+        self.assertEqual(self.kernel.config.chief.gateway_id, "primary")
+        self.api(f"/api/decisions/{item.decision_id}/resolve", {"resolution": "确认"})
+        saved = json.loads(self.file.read_text())
+        self.assertEqual(saved["fleet"]["chief"]["gateway_id"], "")
+        self.assertEqual([g["id"] for g in saved["gateways"]["pool"]], ["backup"])
+
     def test_chat_gateway_move_requests_a_private_key_in_the_original_conversation(self):
         (self.root / "workspace").mkdir()
         self.kernel.gateway.upsert_gateway(gateway_id="primary", label="Main", base_url="https://one.example",

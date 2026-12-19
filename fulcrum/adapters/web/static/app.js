@@ -36,10 +36,31 @@
       .replace(/"/g, "&quot;");
   }
 
-  function renderRichText(str) {
-    return escapeHtml(str)
-      .replace(/`([^`]+)`/g, "<code>$1</code>")
+  function renderInline(str) {
+    const tokens = [];
+    let html = escapeHtml(str).replace(/`([^`\n]+)`/g, (_, code) => {
+      const idx = tokens.push(`<code>${code}</code>`) - 1;
+      return `\u0000CODE${idx}\u0000`;
+    });
+    html = html
+      .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>')
       .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+    return html.replace(/\u0000CODE(\d+)\u0000/g, (_, i) => tokens[Number(i)]);
+  }
+
+  function renderRichText(str) {
+    const text = String(str || "");
+    const parts = [];
+    const fence = /```[^\n]*\r?\n([\s\S]*?)```/g;
+    let last = 0;
+    let match;
+    while ((match = fence.exec(text)) !== null) {
+      if (match.index > last) parts.push(renderInline(text.slice(last, match.index)));
+      parts.push(`<pre class="code-block"><code>${escapeHtml(match[1].replace(/\r?\n$/, ""))}</code></pre>`);
+      last = fence.lastIndex;
+    }
+    if (last < text.length) parts.push(renderInline(text.slice(last)));
+    return parts.join("");
   }
 
   function fmtTime(ts) {
@@ -565,7 +586,7 @@ Cooldown: <code>${g.cooldown_remaining_sec || 0}s</code> · Probe: <span id="pro
           <select class="w-gw">${gwOpts(cur.gateway_id || "")}</select>
           <label class="worker-field"><span>工作目录</span><input class="w-workspace" value="${escapeHtml(cur.workspace)}" placeholder="继承全局工作目录" /></label>
           <label class="worker-field"><span>提示词文件</span><input class="w-file" value="${escapeHtml(cur.system_prompt_file)}" placeholder="~/prompts/worker.md" /></label>
-          <label class="worker-prompt"><span>系统提示词</span><textarea class="w-prompt" rows="2">${escapeHtml(cur.system_prompt)}</textarea></label>
+          <label class="worker-prompt"><span>席位补充提示词</span><textarea class="w-prompt" rows="2" placeholder="例如：优先检查兼容性，报告中附上复现步骤。">${escapeHtml(cur.system_prompt)}</textarea></label>
         </div>`);
     }
     box.innerHTML = `<div class="muted" style="margin-bottom:4px;">Per-Seat Heterogeneous Specialization (Name · Role · Engine · Sandbox · Gateway):</div>` + rows.join("");
@@ -698,7 +719,7 @@ Cooldown: <code>${g.cooldown_remaining_sec || 0}s</code> · Probe: <span id="pro
       <div><strong>${escapeHtml(seat.name)}</strong> · ${escapeHtml(seat.role)}
       <br>运行时 ${escapeHtml(seat.runtime_provider)} · 权限 ${escapeHtml(seat.permission_mode)} · 网关 ${escapeHtml(seat.gateway_id || "自动选择")}
       <br>工作目录 <code>${escapeHtml(seat.workspace)}</code>
-      <br>提示词来源 <code>${escapeHtml(seat.prompt_source)}</code></div>`).join("");
+      <br>提示词：内核规则${seat.prompt_source === "built-in" ? "" : " + " + escapeHtml(seat.prompt_source === "inline" ? "内联补充" : seat.prompt_source)}</div>`).join("");
     $("setup-config-path").textContent = s.config_path || "~/.fulcrum/config.json";
     if (!state.settingsDirty) renderSettingsFields(s);
     renderWorktrees();

@@ -623,6 +623,88 @@ class TestEndToEndScenarios(unittest.TestCase):
                 self.assertTrue(res_del["ok"])
                 self.assertEqual(len(res_del["worktrees"]), 0)
             self.assertFalse(os.path.exists(wt_path))
+
+            # 5. WorktreeManager.snapshot() handles a repository whose .git/index does not exist yet
+            idx_path = os.path.join(repo_dir, ".git", "index")
+            os.unlink(idx_path)
+            with open(os.path.join(repo_dir, "fresh.txt"), "w", encoding="utf-8") as fh:
+                fh.write("untracked-without-index\n")
+            head, tree = wt.snapshot(repo_dir)
+            self.assertTrue(head and tree)
+            self.assertFalse(os.path.exists(idx_path))
+        finally:
+            kernel.stop()
+
+    def test_claude_warm_standby_second_turn_crash_reports_failure_and_releases_seat(self):
+        """Regression test: crashing on a warm_wakeup turn must invoke on_complete(is_error=True), never hang the seat."""
+        from fulcrum.adapters.base import ChannelAdapter
+
+        class _Collector(ChannelAdapter):
+            name = "collect"
+
+            def __init__(self, kernel, settings):
+                super().__init__(kernel, settings)
+                self.sent = []
+
+            def start(self, on_message):
+                pass
+
+            def stop(self):
+                pass
+
+            def send_message(self, msg):
+                self.sent.append(msg)
+
+        crash_script = _write_exec(
+            os.path.join(self._tmp.name, "fake_claude_warm_crash.py"),
+            """#!/usr/bin/env python3
+import json, sys
+
+turn = 0
+for raw in sys.stdin:
+    if not raw.strip():
+        continue
+    turn += 1
+    if turn == 1:
+        print(json.dumps({"type": "result", "is_error": False, "result": "first turn ok"}), flush=True)
+    else:
+        sys.stderr.write("unexpected crash on second turn\\n")
+        sys.stderr.flush()
+        sys.exit(1)
+""",
+        )
+
+        kernel = self._make_kernel(
+            extra_cfg={
+                "runtime": {
+                    "provider": "claude-code",
+                    "permission_mode": "safe",
+                    "l3_guardrails": True,
+                    "claude_bin": crash_script,
+                    "codex_bin": self.mock_codex,
+                    "idle_warm_sec": 60,
+                }
+            }
+        )
+        im = _Collector(kernel, {})
+        kernel.register_adapter(im)
+        kernel.start()
+        try:
+            r1 = kernel.handle_inbound(
+                InboundMessage(source="collect", channel_id="ch-warm", target_seat="A", text="turn 1")
+            )
+            self.assertTrue(r1["ok"])
+            self.assertTrue(_wait_until(lambda: any("first turn ok" in m.text for m in im.sent), timeout=5))
+            self.assertTrue(_wait_until(lambda: kernel.runtime.is_seat_warm("A"), timeout=5))
+
+            r2 = kernel.handle_inbound(
+                InboundMessage(source="collect", channel_id="ch-warm", target_seat="A", text="turn 2 crash")
+            )
+            self.assertEqual(r2["mode"], "warm_wakeup")
+            self.assertTrue(_wait_until(lambda: any(m.kind == "error" for m in im.sent), timeout=5))
+            self.assertTrue(_wait_until(lambda: kernel.seat_available("A"), timeout=5))
+            err_msg = next(m for m in im.sent if m.kind == "error")
+            self.assertIn("unexpected crash on second turn", err_msg.text)
         finally:
             kernel.stop()
 

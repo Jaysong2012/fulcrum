@@ -1,6 +1,7 @@
 """Exercise the public Web workflow using real subprocesses with deterministic local CLI fixtures."""
 
 import concurrent.futures
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -16,7 +17,7 @@ import urllib.request
 
 from fulcrum.adapters.web import WebCockpitAdapter
 from fulcrum.config import load_config, write_json_secure
-from fulcrum.core.goals import extract_action_object
+from fulcrum.core.goals import CHARTER, SOLO_CHARTER, WORKER_CHARTER, extract_action_object
 from fulcrum.core.orchestrator import FulcrumKernel
 
 
@@ -187,15 +188,22 @@ else:
     assert sys.argv[-1] == '-'
     raw = sys.stdin.read()
     saved = Path(os.environ['FULCRUM_CONFIG']).parent / (os.environ['FULCRUM_TASK_ID'] + '.charter')
-    if 'resume' in sys.argv:
-        system, prompt = saved.read_text(), raw
-    else:
+    if raw.startswith('[System Charter]\n'):
         system, prompt = raw.split('[User Instruction]\n', 1)
         saved.write_text(system)
+    else:
+        assert 'resume' in sys.argv
+        system, prompt = saved.read_text(), raw
     emit({'type':'thread.started','thread_id':'fixture-session'})
     print('fixture runtime key=' + os.getenv('OPENAI_API_KEY',''), file=sys.stderr)
     emit({'type':'item.completed','item':{'type':'agent_message','text':'Checking workspace'}})
-    emit({'type':'item.completed','item':{'type':'agent_message','text':turn(prompt,system.replace('[System Charter]\n','',1))}})
+    if prompt == 'inspect current charter':
+        mode = 'resume' if 'resume' in sys.argv else 'spawn'
+        sent = 'refreshed' if raw.startswith('[System Charter]\n') else 'reused'
+        result = f'{mode} {sent}\n{system}'
+    else:
+        result = turn(prompt,system.replace('[System Charter]\n','',1))
+    emit({'type':'item.completed','item':{'type':'agent_message','text':result}})
     emit({'type':'turn.completed'})
 '''
 
@@ -296,6 +304,50 @@ class TestGoalWorkflow(unittest.TestCase):
         for log in (self.root/'data'/'tasks').rglob('*.log'):
             self.assertNotIn(self.key, log.read_text())
         self.assertEqual(len(self.api('audits')['audits']), 1)
+
+    def test_seat_instructions_preserve_the_entire_builtin_prompt(self):
+        file = self.root / 'seat.md'
+        file.write_text('File instructions for {seat_name} on {task_id}')
+        chief, worker = self.kernel.config.chief, self.kernel.config.workers[0]
+        for seat, charter in ((chief, ''), (chief, CHARTER), (chief, SOLO_CHARTER), (worker, ''), (worker, WORKER_CHARTER)):
+            default = replace(seat, system_prompt='', system_prompt_file='')
+            def render(profile):
+                return self.kernel.build_system_prompt(profile, 'review', work_dir=str(self.server_dir), charter=charter)
+            builtin = render(default)
+            for inline, source in (('', 'File'), ('Inline instructions for {seat_name} on {task_id}', 'Inline')):
+                with self.subTest(seat=seat.id, mode=charter.splitlines()[:1], source=source):
+                    prompt = render(replace(default, system_prompt=inline, system_prompt_file=str(file)))
+                    self.assertIn(builtin, prompt)
+                    self.assertIn(f'{source} instructions for {seat.name} on review', prompt)
+                    if inline:
+                        self.assertNotIn('File instructions', prompt)
+
+    def test_resumed_codex_chat_receives_changed_file_and_keeps_its_kernel_rules(self):
+        file = self.root / 'seat.md'
+        file.write_text('Review documentation.')
+        self.api('settings', {'workers': [{'id':'A', 'system_prompt':'', 'system_prompt_file':str(file)}]})
+        for turn, (status, instruction) in enumerate([
+            ('spawn refreshed', 'Review documentation.'), ('resume reused', 'Review documentation.'),
+            ('resume refreshed', 'Review tests.'), ('resume refreshed', 'Review tests.')
+        ], 1):
+            if turn == 3:
+                file.write_text(instruction)
+            if turn == 4:
+                self.kernel.stop()
+                self.start()
+            self.api('chat', {'seat_id':'A', 'text':'inspect current charter'})
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                replies = [m for m in self.api('messages?seat_id=A')['messages'] if m['direction'] == 'out']
+                if len(replies) == turn:
+                    break
+                time.sleep(.02)
+            else:
+                self.fail('Missing reply from Codex')
+            reply = replies[-1]['text']
+            self.assertIn(status, reply.splitlines())
+            self.assertIn(instruction, reply)
+            self.assertIn('Engineering Rules:', reply)
 
     def test_read_only_chat_handoff_and_resumed_live_digest(self):
         self.api('settings', {'worker_count':0, 'chief':{'permission_mode':'read_only'}})
