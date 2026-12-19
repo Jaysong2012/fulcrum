@@ -202,22 +202,21 @@ class GoalEngine:
         self.kernel.event_bus.publish("goal.updated", {"id": goal["id"], "status": goal["status"]})
         self.wake.set()
 
-    def _notify_channel_if_external(self, goal: Dict[str, Any]) -> None:
+    def _notify_result(self, goal: Dict[str, Any]) -> None:
         source = str(goal.get("source") or "web")
-        if source in ("", "web", "kernel", "internal"):
+        if source in ("kernel", "internal") or (source == "web" and goal.get("channel_id") == "web:goals"):
             return
         status = goal.get("status")
+        result = goal.get("result", "")
         if status == "completed":
-            body = f"✅ **委托已完成** (`{goal['id']}`)\n\n{goal.get('result', '')}"
+            body = result if source == "web" else f"✅ **委托已完成** (`{goal['id']}`)\n\n{result}"
             if goal.get("evidence"):
-                body += f"\n\n**验收依据**：{goal['evidence']}"
+                body += f"\n\n验收依据 · {goal['evidence']}"
             kind = "reply"
-        elif status == "interrupted":
-            body = f"委托已暂停 (`{goal['id']}`)\n\n{goal.get('result', '')}"
-            kind = "status"
-        elif status == "failed":
-            body = f"❌ **委托执行失败** (`{goal['id']}`)\n\n{goal.get('result', '')}"
-            kind = "error"
+        elif status in ("interrupted", "failed"):
+            label = "工作已暂停" if status == "interrupted" else "执行遇到了问题"
+            body = f"{label}。\n{result}" if source == "web" else f"{label} (`{goal['id']}`)\n\n{result}"
+            kind = "status" if status == "interrupted" else "error"
         else:
             return
         self.kernel._emit_outbound(
@@ -366,27 +365,26 @@ class GoalEngine:
                         logging.exception("Could not advance goal %s", goal["id"])
                         goal.update(status="failed", result=str(exc))
                         self._save(goal)
-                        self._notify_channel_if_external(goal)
+                        self._notify_result(goal)
                 if launch_plan is not None:
                     self._execute_launch(*launch_plan)
             self.wake.wait(0.5)
 
-    def _notify_waiting_if_external(self, goal: Dict[str, Any], request: Dict[str, Any]) -> None:
+    def _notify_waiting(self, goal: Dict[str, Any], request: Dict[str, Any]) -> None:
         source = str(goal.get("source") or "web")
-        if source in ("", "web", "kernel", "internal"):
+        if source in ("kernel", "internal") or (source == "web" and goal.get("channel_id") == "web:goals"):
             return
-        label = "需要授权" if request.get("kind") == "authorization" else "需要决策"
-        lines = [
-            f"🟠 **{label}** (`{request['id']}` · `{goal['id']}`)",
-            f"- **问题**：{request['question']}",
-            f"- **建议**：{request['recommend']}",
-        ]
+        if source == "web":
+            lines = [request["question"], "建议 · " + request["recommend"]]
+        else:
+            label = "需要授权" if request.get("kind") == "authorization" else "需要决策"
+            lines = [f"🟠 **{label}** (`{request['id']}` · `{goal['id']}`)",
+                     f"- **问题**：{request['question']}", f"- **建议**：{request['recommend']}"]
         if request.get("alternatives"):
-            lines.append(f"- **备选**：{request['alternatives']}")
-        lines.append(
-            f"\n回复 `/approve {request['id']}` 采用建议，"
-            f"`/approve {request['id']} <说明>` 自定义答复，或 `/reject {request['id']} <原因>` 拒绝。"
-        )
+            lines.append("备选 · " + request["alternatives"])
+        if source != "web":
+            lines.append(f"\n回复 `/approve {request['id']}` 采用建议，"
+                         f"`/approve {request['id']} <说明>` 自定义答复，或 `/reject {request['id']} <原因>` 拒绝。")
         self.kernel._emit_outbound(
             OutboundMessage(
                 target_adapter=source,
@@ -396,6 +394,7 @@ class GoalEngine:
                 text="\n".join(lines),
                 task_id=goal["id"],
                 kind="decision",
+                metadata={"decision_id": request["id"]},
             )
         )
 
@@ -414,7 +413,7 @@ class GoalEngine:
                     links=[{"goal_id": goal["id"], "kind": request["kind"]}]
                           + ([request["config_change"]] if "config_change" in request else []),
                 )
-                self._notify_waiting_if_external(goal, request)
+                self._notify_waiting(goal, request)
             elif item.status != "pending":
                 request.update(status=item.status, resolution=item.resolution)
                 if item.status == "rejected":
@@ -470,7 +469,7 @@ class GoalEngine:
             if turns >= limit:
                 goal.update(status="interrupted", result=f"已达到 {limit} 轮规划上限，可核查工件后继续。")
                 self._save(goal)
-                self._notify_channel_if_external(goal)
+                self._notify_result(goal)
                 return None
             goal.update(status="running", active_run=tid, planning_turns=turns + 1)
             title = goal["brief"][:80]
@@ -523,7 +522,7 @@ class GoalEngine:
                     return
                 self._save(latest)
                 if terminal_notify:
-                    self._notify_channel_if_external(latest)
+                    self._notify_result(latest)
 
         session = self.kernel.reserve_goal_turn(seat, tid, gid, title, finished, planner=job is None)
         job_snap = dict(job) if job is not None else None

@@ -361,7 +361,7 @@ class StateStore:
             self._conn.commit()
 
     def list_messages(self, seat_id: Optional[str] = None, channel_id: Optional[str] = None, limit: int = 100,
-                      include_internal: bool = True) -> List[Dict[str, Any]]:
+                      include_internal: bool = True, *, source: str = "", before: str = "") -> List[Dict[str, Any]]:
         with self._lock:
             clauses = []
             params: List[Any] = []
@@ -373,10 +373,16 @@ class StateStore:
             if channel_id:
                 clauses.append("channel_id = ?")
                 params.append(channel_id)
+            if source:
+                clauses.append("source = ?")
+                params.append(source)
+            if before:
+                clauses.append("(created_at, message_id) < (SELECT created_at, message_id FROM messages WHERE message_id = ?)")
+                params.append(before)
             where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
             params.append(limit)
             rows = self._conn.execute(
-                f"SELECT * FROM messages {where} ORDER BY created_at DESC LIMIT ?",
+                f"SELECT * FROM messages {where} ORDER BY created_at DESC, message_id DESC LIMIT ?",
                 params,
             ).fetchall()
             items = [

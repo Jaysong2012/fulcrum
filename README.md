@@ -27,11 +27,11 @@ For a remote server, run the same commands there, then run `ssh -N -L 7788:127.0
 
 1. Open **http://127.0.0.1:7788**, enter the gateway **Base URL**, **API Key** and **model ID** under **设置** (Settings). Check every protocol the gateway supports, then select **保存并准备环境**.
 2. A fresh installation starts with one assistant, three workers (A, B and C), safe permissions and `~/workspace`. Setup creates the workspace and uses the supplied model ID. Messages prepares Claude Code. Responses prepares Codex. Checking both prepares both CLIs and preserves existing seat assignments. New seats inherit the fleet default (initially Claude Code). Setup reuses installed clients and installs missing ones under the Fulcrum data directory using npm. Provide the CLIs or install Node.js 18+ and npm.
-3. Under **我的委托** (Goals), enter your objective and the authority granted. A short first goal verifies inference with your gateway.
+3. Once setup is ready, the assistant conversation opens. Send your request there. Decisions and results return to the same conversation. Open **执行记录** in the sidebar to inspect the work. A short first goal verifies inference with your gateway.
 
 ### Configure the kernel in natural language
 
-Ask the assistant in chat or submit a goal, for example “Keep two workers and put A in charge of tests”, “Change the primary model to my-model”, or “Set the planning budget to 20 turns”. The kernel validates, persists and reports the change. You can also ask about the current configuration.
+Ask the assistant in chat, for example “Keep two workers and put A in charge of tests”, “Change the primary model to my-model”, or “Set the planning budget to 20 turns”. The kernel validates, persists and reports the change. You can also ask about the current configuration.
 
 This covers seat prompts and workspaces, runtime limits, gateway profiles, Web, plugins and storage paths. To rotate a key, ask in chat and enter its value in the private field on the authorization card. Sensitive changes show the proposed fields for approval. The service reloads approved startup changes and restores the preceding configuration on startup failure. Changing the data directory switches the active state database. The advanced forms remain available.
 

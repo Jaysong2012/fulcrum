@@ -320,6 +320,22 @@ class TestGoalWorkflow(unittest.TestCase):
         else:
             self.fail('Resumed chief did not receive the current pending decision')
 
+        history = "messages?seat_id=chief&source=web&channel_id=web:chief"
+        cards = [m for m in self.api(history)["messages"] if m["metadata"].get("decision_id") == did]
+        self.assertEqual(len(cards), 1)
+        self.assertIn(waiting["decisions"][0]["question"], cards[0]["text"])
+        self.api(f"decisions/{did}/resolve", {"resolution": "Release build 7"})
+        self.until(goal["id"], "completed")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            delivery = [m for m in self.api(history)["messages"] if m["task_id"] == goal["id"] and m["kind"] == "reply"]
+            if delivery:
+                break
+            time.sleep(.03)
+        self.assertEqual(len(delivery), 1)
+        self.assertIn("Delivered build 7", delivery[0]["text"])
+        self.assertIn("component test reports", delivery[0]["text"])
+
     def test_solo_git_workspace_and_repo_selection(self):
         repo = self.worker_dir/'client'
         for workspace, expected_rounds in [(repo, 1), (self.worker_dir, 2)]:

@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Fulcrum — Multi-Agent OS Cockpit</title>
+  <title>Fulcrum · 个人助理</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -19,103 +19,64 @@
         <span class="conn-dot" id="sse-dot" title="Realtime SSE status"></span>
       </div>
 
-      <button class="nav-item active" data-view="goals" id="nav-goals">
-        <span class="nav-icon">🎯</span>
-        <span class="nav-title">我的委托</span>
-        <span class="badge badge-warn hidden" id="badge-goals">0</span>
-      </button>
-      <div class="nav-section">
-        <div class="nav-label">席位对话 (DIRECT SEATS)</div>
-        <div id="seat-list" class="nav-list"></div>
-      </div>
-
-      <div class="nav-section">
-        <div class="nav-label">治理与基建 (GOVERNANCE)</div>
-        <div class="nav-list">
-          <button class="nav-item" data-view="decisions" id="nav-decisions">
-            <span class="nav-icon">🟠</span>
-            <span class="nav-title">决策与授权</span>
-            <span class="badge badge-warn hidden" id="badge-decisions">0</span>
-          </button>
-          <button class="nav-item" data-view="audits" id="nav-audits">
-            <span class="nav-icon">🟢</span>
-            <span class="nav-title">L1 自治审计</span>
-          </button>
-          <button class="nav-item" data-view="gateway" id="nav-gateway">
-            <span class="nav-icon">🌐</span>
-            <span class="nav-title">模型网关池</span>
-            <span class="pill" id="gw-pill">primary</span>
-          </button>
-          <button class="nav-item" data-view="setup" id="nav-setup">
-            <span class="nav-icon">⚙️</span>
-            <span class="nav-title">设置</span>
-            <span class="badge badge-err hidden" id="badge-setup">!</span>
-          </button>
-        </div>
-      </div>
-
-      <div class="sidebar-footer">
-        <button class="btn-ghost" id="btn-auth-token">🔑 Auth</button>
-        <button class="btn-ghost" id="btn-toggle-telemetry">📺 Stream</button>
-      </div>
+      <nav class="nav-list" aria-label="主导航">
+        <button class="nav-item active" data-view="chat">助理对话</button>
+        <button class="nav-item" data-view="goals">执行记录 <span class="badge badge-warn hidden" id="badge-goals"></span></button>
+        <button class="nav-item" data-view="decisions">决策与授权 <span class="badge badge-warn hidden" id="badge-decisions"></span></button>
+        <button class="nav-item" data-view="setup">设置 <span class="badge badge-err hidden" id="badge-setup">!</span></button>
+      </nav>
+      <div class="sidebar-footer"><button class="btn-ghost" id="btn-auth-token">连接凭据</button></div>
     </aside>
 
     <main class="workspace">
       <div id="setup-banner" class="setup-banner hidden">
-        <span id="setup-banner-text">连接模型网关后即可开始委托。</span>
+        <span id="setup-banner-text">连接模型网关后即可与助理对话。</span>
         <button class="btn-sm btn-warn" id="btn-banner-fix">前往设置</button>
       </div>
 
       <header class="topbar">
-        <button class="btn-sm" id="mobile-menu" aria-controls="navigation" aria-expanded="false">菜单</button>
+        <button class="btn-sm" id="mobile-menu" aria-controls="navigation" aria-expanded="false" aria-label="打开导航">☰</button>
         <div class="topbar-left">
-          <h1 id="view-title">我的委托</h1>
+          <h1 id="view-title">助理对话</h1>
           <span id="view-subtitle" class="subtitle"></span>
         </div>
-        <div class="topbar-actions hidden" id="seat-actions">
-          <button class="btn-sm" id="btn-cmd-goals">/goals</button>
-          <button class="btn-sm" id="btn-cmd-todo">/todo</button>
-          <button class="btn-sm" id="btn-cmd-status">/status</button>
-          <button class="btn-sm" id="btn-seat-reset">🧹 /new</button>
-          <button class="btn-sm btn-danger" id="btn-seat-stop">⏹ /stop</button>
-        </div>
+        <button class="btn-sm" id="chat-history">执行记录</button>
       </header>
 
-      <section id="view-goals" class="view active">
+      <section id="view-goals" class="view">
         <div class="panel-pad goal-panel">
-          <form id="goal-form" class="card grid-form">
-            <label class="span-2"><span>委托目标</span>
-              <textarea id="goal-brief" rows="3" required placeholder="希望助理完成什么？怎样算完成？"></textarea>
-            </label>
-            <label class="span-2"><span>授权范围（选填）</span>
-              <textarea id="goal-boundary" rows="2" placeholder="例如：可以修改代码、运行测试，发布前需要我授权。"></textarea>
-            </label>
-            <div class="span-2 form-actions"><button class="btn-primary" type="submit">交给助理</button>
-              <span id="goal-feedback" role="status"></span>
-            </div>
-          </form>
-          <h2>委托记录</h2>
+          <span id="goal-feedback" role="status"></span>
           <div id="goal-list" class="card-stack"></div>
           <dialog id="goal-report" aria-labelledby="goal-report-title">
             <h2 id="goal-report-title">工单报告</h2>
             <pre id="goal-report-text" class="goal-text"></pre>
             <form method="dialog"><button class="btn-sm">关闭</button></form>
           </dialog>
+          <details class="card inventory">
+            <summary>实时执行日志</summary>
+            <label>席位 <select id="telemetry-filter"><option value="">全部席位</option></select></label>
+            <div id="telemetry-feed" class="telemetry-feed"></div>
+          </details>
+          <button type="button" class="btn-sm" data-view="audits">查看自治审计</button>
           <button id="goals-prev" type="button" class="btn-sm hidden">上一页</button>
           <button id="goals-next" type="button" class="btn-sm hidden">下一页</button>
         </div>
       </section>
       <!-- Chat View -->
-      <section id="view-chat" class="view">
-        <div id="chat-messages" class="chat-messages"></div>
-        <form id="chat-form" class="chat-composer">
-          <textarea
-            id="chat-input"
-            rows="2"
-            placeholder="直接与该席位对话，或输入 /goals /goal /todo /approve /status /gateway ... (Cmd/Ctrl+Enter 发送)"
-          ></textarea>
-          <button type="submit" class="btn-primary">Send</button>
-        </form>
+      <section id="view-chat" class="view active">
+        <div id="chat-pages" class="hidden">
+          <button class="btn-sm hidden" id="chat-older">更早的消息</button>
+          <button class="btn-sm hidden" id="chat-latest">回到最新</button>
+        </div>
+        <div id="chat-messages" class="chat-messages" role="log" aria-label="与助理的对话"></div>
+        <div class="composer-area">
+          <form id="chat-form" class="chat-composer">
+            <textarea id="chat-input" rows="2" aria-label="给助理发消息" placeholder="给助理发消息…" disabled></textarea>
+            <button type="submit" id="chat-send" class="btn-primary" disabled>发送</button>
+          </form>
+          <div id="chat-status" class="muted" role="status"></div>
+          <button class="btn-sm hidden" id="cancel-reply">取消针对这条请求的回复</button>
+        </div>
       </section>
 
       <!-- Decisions View -->
@@ -126,7 +87,7 @@
               <h2>决策与授权</h2>
               <p class="muted">查看助理提交的问题、建议和已记录的答复。</p>
             </div>
-            <button class="btn-sm" id="btn-new-decision">+ New Decision</button>
+
           </div>
           <div id="decisions-list" class="card-stack"></div>
         </div>
@@ -218,7 +179,7 @@
               <p class="muted" id="quick-fleet"></p>
             </div>
             <div class="btn-row">
-              <button class="btn-sm hidden" id="btn-enter-cockpit">进入我的委托</button>
+              <button class="btn-sm hidden" id="btn-enter-cockpit">返回助理对话</button>
             </div>
           </div>
 
@@ -354,15 +315,7 @@
       </section>
     </main>
 
-    <aside class="telemetry" id="telemetry-pane">
-      <div class="telemetry-header">
-        <span>📺 Live Stream (xwatch)</span>
-        <select id="telemetry-filter">
-          <option value="">All Seats</option>
-        </select>
-      </div>
-      <div id="telemetry-feed" class="telemetry-feed"></div>
-    </aside>
+
   </div>
 
   <!-- Auth Token Modal -->

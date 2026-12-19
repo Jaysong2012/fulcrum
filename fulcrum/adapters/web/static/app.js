@@ -1,7 +1,7 @@
 (() => {
   const state = {
     token: new URLSearchParams(location.search).get("token") || localStorage.getItem("fulcrum_token") || "",
-    view: "goals",
+    view: "chat",
     goals: [],
     goalsOffset: 0,
     moreGoals: false,
@@ -16,6 +16,7 @@
     stream: [],
     sse: null,
     firstLoadDone: false,
+    olderPage: false,
   };
 
   if (new URLSearchParams(location.search).get("token")) {
@@ -98,36 +99,10 @@
       gBadge.classList.toggle("hidden", activeGoals === 0);
     }
 
-    const gwSlot = (state.fleet.gateway && state.fleet.gateway.active_slot) || "none";
-    $("gw-pill").textContent = gwSlot;
-
-    const listEl = $("seat-list");
-    listEl.innerHTML = "";
     const filterEl = $("telemetry-filter");
     const prevFilter = filterEl.value;
-    filterEl.innerHTML = `<option value="">All Seats</option>`;
-
+    filterEl.innerHTML = '<option value="">全部席位</option>';
     (state.fleet.seats || []).forEach((seat) => {
-      const btn = document.createElement("button");
-      btn.className = "nav-item" + (state.view === "chat" && state.activeSeatId === seat.id ? " active" : "");
-      const warmIcon = seat.state === "warm_standby" ? " 🔥" : seat.needs_attention ? " ⚠️" : "";
-      const qBadge = seat.queued_count > 0 ? `<span class="badge badge-warn">+${seat.queued_count}</span>` : "";
-      const wtInfo =
-        seat.active_worktrees && seat.active_worktrees.length
-          ? `🌿 ${seat.active_worktrees[0].branch}`
-          : "";
-      const step = wtInfo || (seat.latest_task && seat.latest_task.last_step) || `${seat.runtime_provider || "claude"} · ${seat.permission_mode || "safe"}`;
-      btn.innerHTML = `
-        <span class="state-dot ${escapeHtml(seat.state)}"></span>
-        <div class="seat-meta">
-          <span class="nav-title">${escapeHtml(seat.name)}${warmIcon}</span>
-          <span class="seat-step">${escapeHtml(step)}</span>
-        </div>
-        ${qBadge}
-      `;
-      btn.onclick = () => selectSeat(seat.id);
-      listEl.appendChild(btn);
-
       const opt = document.createElement("option");
       opt.value = seat.id;
       opt.textContent = seat.name;
@@ -142,17 +117,15 @@
   }
 
   function renderTopbar() {
-    $("seat-actions").classList.toggle("hidden", state.view !== "chat");
+    $("chat-history").classList.toggle("hidden", state.view !== "chat" || !state.preflight.ready);
 
     if (state.view === "chat") {
       const seat = (state.fleet.seats || []).find((s) => s.id === state.activeSeatId);
-      $("view-title").textContent = seat ? seat.name : state.activeSeatId;
-      $("view-subtitle").textContent = seat
-        ? `${seat.role} · ${seat.runtime_provider || "claude-code"} · ${seat.permission_mode || "safe"} · ${seat.state}`
-        : "Agent workspace";
+      $("view-title").textContent = seat && seat.name !== "Personal Assistant" ? seat.name : "个人助理";
+      $("view-subtitle").textContent = seat?.state === "running" ? "处理中…" : "";
     } else if (state.view === "goals") {
-      $("view-title").textContent = "我的委托";
-      $("view-subtitle").textContent = (state.preflight.settings.chief || {}).name || "个人助理";
+      $("view-title").textContent = "执行记录";
+      $("view-subtitle").textContent = "";
     } else if (state.view === "decisions") {
       $("view-title").textContent = "决策与授权";
       $("view-subtitle").textContent = "";
@@ -171,29 +144,40 @@
     $(`view-${state.view}`).classList.add("active");
   }
 
+  function decisionForMessage(message) {
+    if (!message?.metadata?.decision_id) return null;
+    return state.decisions.find(d => d.decision_id === message.metadata.decision_id) || message.decision;
+  }
+
   function renderMessages() {
     const el = $("chat-messages");
     const msgs = state.messagesBySeat[state.activeSeatId] || [];
+    const nearEnd = el.scrollHeight - el.scrollTop - el.clientHeight < 70;
     if (!msgs.length) {
-      el.innerHTML = `<div class="muted" style="margin:auto;text-align:center;">
-        No messages yet for <strong>${escapeHtml(state.activeSeatId)}</strong>.<br/>
-        Send a task or try <code>/status</code>, <code>/todo</code>, <code>/gateway</code>.
-      </div>`;
+      if (!el.querySelector(".chat-empty")) el.innerHTML = '<p class="chat-empty">有什么需要我处理？</p>';
       return;
     }
-    el.innerHTML = msgs
-      .map(
-        (m) => `
-      <div class="msg ${m.direction === "in" ? "in" : "out"}">
-        <div class="msg-head">
-          <strong>${escapeHtml(m.sender_name || (m.direction === "in" ? "Owner" : m.seat_id))}</strong>
-          <span>${fmtTime(m.created_at)}${m.task_id ? ` · ${escapeHtml(m.task_id)}` : ""}</span>
-        </div>
-        <div>${renderRichText(m.text)}</div>
-      </div>`
-      )
-      .join("");
-    el.scrollTop = el.scrollHeight;
+    el.querySelector(".chat-empty")?.remove();
+    const old = new Map(Array.from(el.children, node => [node.dataset.id, node]));
+    const ids = new Set(msgs.map(m => m.message_id));
+    for (const [id, node] of old) if (!ids.has(id)) node.remove();
+    msgs.forEach((m, i) => {
+      const decision = decisionForMessage(m);
+      const node = old.get(m.message_id) || document.createElement("article");
+      const status = decision?.status || "";
+      if (!node.dataset.id || node.dataset.status !== status) {
+        node.dataset.id = m.message_id;
+        node.dataset.status = status;
+        node.className = "msg " + (m.direction === "in" ? "in" : "out");
+        node.innerHTML = '<div>' + renderRichText(m.text) + '</div>';
+        if (decision) {
+          if (decision.status === "pending") node.insertAdjacentHTML("beforeend", decisionActions(decision));
+          else node.insertAdjacentHTML("beforeend", '<div class="muted">你的答复 · ' + escapeHtml(decision.resolution) + '</div>');
+        }
+      }
+      if (el.children[i] !== node) el.insertBefore(node, el.children[i] || null);
+    });
+    if (nearEnd) el.scrollTop = el.scrollHeight;
   }
 
   const goalStates = {
@@ -239,7 +223,7 @@
           ${["failed", "interrupted"].includes(goal.status) ? '<button class="btn-sm" data-goal-action="resume">核查后继续</button>' : ""}
           ${["queued", "working", "running"].includes(goal.status) ? '<button class="btn-sm" data-goal-action="pause">暂停</button>' : ""}
         </footer></article>`;
-    }).join("") || '<p class="muted">还没有委托。</p>';
+    }).join("") || '<p class="muted">助理开始处理任务后，执行记录会显示在这里。</p>';
   }
 
   $("goals-prev").onclick = () => { state.goalsOffset = Math.max(0, state.goalsOffset - 30); refreshGoals().catch(console.error); };
@@ -291,29 +275,17 @@
     }
   };
 
-  let goalRequestId = "";
-  $("goal-form").oninput = () => { goalRequestId = ""; };
-  $("goal-form").onsubmit = async (event) => {
-    event.preventDefault();
-    const form = event.currentTarget;
-    const button = form.querySelector("button");
-    if (button.disabled) return;
-    button.disabled = true;
-    goalRequestId ||= Array.from(crypto.getRandomValues(new Uint32Array(4)), (n) => n.toString(16)).join("-");
-    try {
-      await api("/api/goals", { method: "POST", body: JSON.stringify({
-        brief: $("goal-brief").value.trim(), boundary: $("goal-boundary").value.trim(), request_id: goalRequestId,
-      }) });
-      goalRequestId = "";
-      form.reset();
-      $("goal-feedback").textContent = "委托已保存";
-      await refreshGoals();
-    } catch (err) {
-      $("goal-feedback").textContent = err.message;
-    } finally {
-      button.disabled = false;
-    }
-  };
+  function decisionActions(d) {
+    const link = (d.links || []).find(v => v.kind === "config_change") || (d.links || []).find(v => v.kind === "authorization");
+    const authorization = Boolean(link);
+    return `${(link?.private_fields || []).map(path => `<label>${escapeHtml(path)} <input type="password" autocomplete="new-password" data-private-field="${escapeHtml(path)}"></label>`).join("")}
+                 <div class="card-actions">
+                  <button class="btn-sm btn-success" data-resolve-id="${escapeHtml(d.decision_id)}" data-resolve-choice="recommend">${authorization ? "同意本次授权" : "采用建议"}</button>
+                  ${d.alternatives ? `<button class="btn-sm" data-resolve-id="${escapeHtml(d.decision_id)}" data-resolve-choice="alt">采用备选方案</button>` : ""}
+                  ${authorization ? "" : `<button class="btn-sm" data-resolve-id="${escapeHtml(d.decision_id)}" data-resolve-choice="custom">自行答复</button>`}
+                  <button class="btn-sm btn-danger" data-resolve-id="${escapeHtml(d.decision_id)}" data-resolve-choice="reject">拒绝</button>
+                </div>`;
+  }
 
   function renderDecisions() {
     const el = $("decisions-list");
@@ -335,52 +307,52 @@
           </div>
           <div class="card-body">${d.question !== d.title ? renderRichText(d.question) : ""}${d.context ? `\n<strong>背景</strong>　${renderRichText(d.context)}` : ""}
 <strong>助理建议</strong>　${renderRichText(d.recommend)}${d.alternatives ? `\n<strong>备选方案</strong>　${renderRichText(d.alternatives)}` : ""}${d.resolution ? `\n<strong>你的答复</strong>　${renderRichText(d.resolution)}` : ""}</div>
-          ${
-            isPending
-              ? `${(link?.private_fields || []).map(path => `<label>${escapeHtml(path)} <input type="password" autocomplete="new-password" data-private-field="${escapeHtml(path)}"></label>`).join("")}
-                 <div class="card-actions">
-                  <button class="btn-sm btn-success" data-resolve-id="${escapeHtml(d.decision_id)}" data-resolve-choice="recommend">${authorization ? "同意本次授权" : "采用建议"}</button>
-                  ${d.alternatives ? `<button class="btn-sm" data-resolve-id="${escapeHtml(d.decision_id)}" data-resolve-choice="alt">采用备选方案</button>` : ""}
-                  ${authorization ? "" : `<button class="btn-sm" data-resolve-id="${escapeHtml(d.decision_id)}" data-resolve-choice="custom">自行答复</button>`}
-                  <button class="btn-sm btn-danger" data-resolve-id="${escapeHtml(d.decision_id)}" data-resolve-choice="reject">拒绝</button>
-                </div>`
-              : ""
-          }
+          ${isPending ? decisionActions(d) : ""}
         </div>`;
       })
       .join("");
-
-    el.querySelectorAll("[data-resolve-id]").forEach((btn) => {
-      btn.onclick = async () => {
-        const id = btn.dataset.resolveId;
-        const choice = btn.dataset.resolveChoice;
-        const item = state.decisions.find((x) => x.decision_id === id);
-        if (!item) return;
-        let resolution = item.recommend;
-        if (choice === "reject") resolution = "用户拒绝了此请求。";
-        if (choice === "alt") resolution = item.alternatives;
-        if (choice === "custom") {
-          const custom = prompt(`你对“${item.title}”的决定是？`, item.recommend);
-          if (!custom) return;
-          resolution = custom;
-        }
-        btn.disabled = true;
-        try {
-          const fields = btn.closest(".card").querySelectorAll("[data-private-field]");
-          const privateValues = Object.fromEntries(Array.from(fields, input => [input.dataset.privateField, input.value]));
-          await api(`/api/decisions/${encodeURIComponent(id)}/resolve`, {
-            method: "POST",
-            body: JSON.stringify({ resolution, status: choice === "reject" ? "rejected" : "resolved", notify_chief: true,
-              private: choice === "reject" ? undefined : privateValues }),
-          });
-          await loadOverview();
-        } catch (err) {
-          btn.disabled = false;
-          window.alert(err.message);
-        }
-      };
-    });
   }
+
+  async function answerDecision(event) {
+    const btn = event.target.closest("[data-resolve-id]");
+    if (!btn || btn.disabled) return;
+    const id = btn.dataset.resolveId;
+    const choice = btn.dataset.resolveChoice;
+    const message = (state.messagesBySeat[state.activeSeatId] || []).find(m => m.metadata?.decision_id === id);
+    const item = state.decisions.find(d => d.decision_id === id) || message?.decision;
+    if (!item) return;
+    let resolution = item.recommend;
+    if (choice === "reject") resolution = "用户拒绝了此请求。";
+    if (choice === "alt") resolution = item.alternatives;
+    if (choice === "custom") {
+      if (btn.closest(".msg")) {
+        replyDecision = id;
+        $("chat-status").textContent = "回复 · " + item.question;
+        $("cancel-reply").classList.remove("hidden");
+        $("chat-input").focus();
+        return;
+      }
+      const custom = prompt(`你对“${item.title}”的决定是？`, item.recommend);
+      if (!custom) return;
+      resolution = custom;
+    }
+    btn.disabled = true;
+    try {
+      const fields = btn.closest(".card, .msg").querySelectorAll("[data-private-field]");
+      const privateValues = Object.fromEntries(Array.from(fields, input => [input.dataset.privateField, input.value]));
+      await api(`/api/decisions/${encodeURIComponent(id)}/resolve`, {
+        method: "POST",
+        body: JSON.stringify({ resolution, status: choice === "reject" ? "rejected" : "resolved", notify_chief: true,
+          private: choice === "reject" ? undefined : privateValues }),
+      });
+      await loadOverview();
+    } catch (err) {
+      btn.disabled = false;
+      window.alert(err.message);
+    }
+  }
+  $("chat-messages").onclick = answerDecision;
+  $("decisions-list").onclick = answerDecision;
 
   function renderAudits() {
     const el = $("audits-list");
@@ -407,7 +379,7 @@
 
     el.querySelectorAll("[data-correct-title]").forEach((btn) => {
       btn.onclick = () => {
-        selectSeat("chief");
+        selectView("chat");
         $("chat-input").value = `[Correction on L1 "${btn.dataset.correctTitle}"]: `;
         $("chat-input").focus();
       };
@@ -768,22 +740,35 @@ Cooldown: <code>${g.cooldown_remaining_sec || 0}s</code> · Probe: <span id="pro
     el.scrollTop = el.scrollHeight;
   }
 
-  async function selectSeat(seatId) {
-    setMobileMenu(false);
-    state.view = "chat";
-    state.activeSeatId = seatId;
-    renderSidebar();
-    renderTopbar();
-    const res = await api(`/api/messages?seat_id=${encodeURIComponent(seatId)}&limit=100`);
-    state.messagesBySeat[seatId] = res.messages || [];
-    renderMessages();
+  let chatRequest = 0;
+  async function refreshChat(before = "") {
+    const request = ++chatRequest;
+    const seat = state.activeSeatId;
+    const qs = new URLSearchParams({seat_id: seat, source: "web", channel_id: "web:" + seat, limit: 100});
+    if (before) qs.set("before", before);
+    const res = await api("/api/messages?" + qs);
+    if (request !== chatRequest || seat !== state.activeSeatId) return;
+    const cached = before || state.olderPage ? [] : state.messagesBySeat[seat] || [];
+    const merged = new Map(cached.map(m => [m.message_id, m]));
+    for (const m of res.messages) merged.set(m.message_id, m);
+    state.messagesBySeat[seat] = [...merged.values()].sort((a,b) => a.created_at - b.created_at).slice(-100);
+    state.olderPage = Boolean(before);
+    $("chat-pages").classList.toggle("hidden", !res.has_more && !before);
+    $("chat-older").classList.toggle("hidden", !res.has_more);
+    $("chat-latest").classList.toggle("hidden", !before);
+    if (state.view === "chat") renderMessages();
   }
+  $("chat-older").onclick = () => refreshChat(state.messagesBySeat[state.activeSeatId][0].message_id).catch(showChatError);
+  $("chat-latest").onclick = () => refreshChat().catch(showChatError);
+  function showChatError(err) { $("chat-status").textContent = err.message; }
 
   async function selectView(viewName) {
     setMobileMenu(false);
+    if (viewName === "chat" && !state.preflight.ready) viewName = "setup";
     state.view = viewName;
     renderSidebar();
     renderTopbar();
+    if (viewName === "chat") await refreshChat();
     if (viewName === "goals") await refreshGoals();
     if (viewName === "decisions") renderDecisions();
     if (viewName === "audits") renderAudits();
@@ -801,6 +786,9 @@ Cooldown: <code>${g.cooldown_remaining_sec || 0}s</code> · Probe: <span id="pro
     const data = await api("/api/overview");
     state.preflight = data.preflight || state.preflight;
     state.fleet = data.fleet;
+    state.activeSeatId = state.preflight.settings.chief.id;
+    $("chat-input").disabled = !state.preflight.ready;
+    $("chat-send").disabled = !state.preflight.ready || sending;
     state.activeGoals = data.fleet.active_goals_count + data.fleet.waiting_goals_count;
     state.decisions = data.decisions || [];
     if (!state.goalsOffset) {
@@ -813,6 +801,7 @@ Cooldown: <code>${g.cooldown_remaining_sec || 0}s</code> · Probe: <span id="pro
     renderSidebar();
     renderTopbar();
     renderTelemetry();
+    if (state.view === "chat") renderMessages();
     if (state.view === "decisions") renderDecisions();
     if (state.view === "audits") renderAudits();
     if (state.view === "gateway") renderGateway(state.fleet.gateway);
@@ -824,7 +813,13 @@ Cooldown: <code>${g.cooldown_remaining_sec || 0}s</code> · Probe: <span id="pro
     const url = state.token ? `/api/events?token=${encodeURIComponent(state.token)}` : "/api/events";
     const es = new EventSource(url);
     state.sse = es;
-    es.onopen = () => { $("sse-dot").className = "conn-dot ok"; loadOverview().catch(console.error); };
+    es.onopen = async () => {
+      $("sse-dot").className = "conn-dot ok";
+      try {
+        await loadOverview();
+        if (state.view === "chat" && !state.olderPage) await refreshChat();
+      } catch (err) { $("chat-status").textContent = err.message; }
+    };
     es.onerror = () => { $("sse-dot").className = "conn-dot err"; };
     es.onmessage = (evt) => {
       let msg;
@@ -839,10 +834,17 @@ Cooldown: <code>${g.cooldown_remaining_sec || 0}s</code> · Probe: <span id="pro
         renderTelemetry();
       } else if (topic === "message.inbound" || topic === "message.outbound") {
         const sid = data.seat_id;
+        if (sid !== state.activeSeatId || data.channel_id !== "web:" + sid || (data.target_adapter || data.source) !== "web") return;
+        if (state.olderPage) return;
         if (!state.messagesBySeat[sid]) state.messagesBySeat[sid] = [];
         const normalized = Object.assign({ direction: topic === "message.inbound" ? "in" : "out" }, data);
         if (!state.messagesBySeat[sid].some((m) => m.message_id === normalized.message_id)) {
           state.messagesBySeat[sid].push(normalized);
+          if (state.messagesBySeat[sid].length > 100) {
+            state.messagesBySeat[sid].shift();
+            $("chat-pages").classList.remove("hidden");
+            $("chat-older").classList.remove("hidden");
+          }
         }
         if (state.view === "chat" && state.activeSeatId === sid) renderMessages();
       } else if (topic === "seat.updated" && data) {
@@ -863,45 +865,66 @@ Cooldown: <code>${g.cooldown_remaining_sec || 0}s</code> · Probe: <span id="pro
     };
   }
 
-  async function sendChatText(text) {
-    if (!text.trim()) return;
-    try {
-      await api("/api/chat", {
-        method: "POST",
-        body: JSON.stringify({ seat_id: state.activeSeatId, text }),
-      });
-    } catch (err) {
-      console.error(err);
-    }
-  }
-
   function setMobileMenu(open) {
     $("app").classList.toggle("menu-open", open);
     $("mobile-menu").setAttribute("aria-expanded", String(open));
+    if (open) $("navigation").querySelector("[data-view]").focus();
+    else if ($("navigation").contains(document.activeElement)) $("mobile-menu").focus();
   }
   $("mobile-menu").onclick = () => setMobileMenu(!$("app").classList.contains("menu-open"));
   $("menu-backdrop").onclick = () => setMobileMenu(false);
   document.addEventListener("keydown", (event) => { if (event.key === "Escape") setMobileMenu(false); });
 
   // Event Bindings
-  $("chat-form").onsubmit = async (e) => {
-    e.preventDefault();
-    const input = $("chat-input");
-    const val = input.value.trim();
-    if (!val) return;
-    input.value = "";
-    await sendChatText(val);
+  let sending = false;
+  let replyDecision = "";
+  $("cancel-reply").onclick = () => {
+    replyDecision = "";
+    $("chat-status").textContent = "";
+    $("cancel-reply").classList.add("hidden");
   };
-
-  $("chat-input").addEventListener("keydown", (e) => {
-    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") $("chat-form").requestSubmit();
-  });
-
-  if ($("btn-cmd-goals")) $("btn-cmd-goals").onclick = () => sendChatText("/goals");
-  $("btn-cmd-todo").onclick = () => sendChatText("/todo");
-  $("btn-cmd-status").onclick = () => sendChatText("/status");
-  $("btn-seat-reset").onclick = () => sendChatText("/new");
-  $("btn-seat-stop").onclick = () => sendChatText("/stop");
+  $("chat-form").onsubmit = async (event) => {
+    event.preventDefault();
+    const input = $("chat-input");
+    const draft = input.value;
+    if (sending || !state.preflight.ready || !draft.trim()) return;
+    sending = true;
+    $("chat-send").disabled = true;
+    $("chat-status").textContent = "发送中…";
+    try {
+      const text = draft.trim();
+      const messages = state.messagesBySeat[state.activeSeatId] || [];
+      const pending = decisionForMessage(messages.at(-1));
+      const solePending = messages.filter(m => decisionForMessage(m)?.status === "pending").length === 1;
+      const explicit = !state.olderPage && pending?.status === "pending" && solePending && /^(同意|批准|采用建议|拒绝)[。！!]?$/.test(text);
+      if (replyDecision || explicit) {
+        const id = replyDecision || pending.decision_id;
+        const rejected = /^拒绝[。！!]?$/.test(text);
+        await api("/api/decisions/" + encodeURIComponent(id) + "/resolve", {method: "POST",
+          body: JSON.stringify({resolution: text, status: rejected ? "rejected" : "resolved"})});
+        $("cancel-reply").click();
+        await loadOverview();
+      } else {
+        const res = await api("/api/chat", { method: "POST", body: JSON.stringify({seat_id: state.activeSeatId, text}) });
+        if (!res.ok) throw new Error(res.error || "发送失败");
+      }
+      if (input.value === draft) input.value = "";
+      $("chat-status").textContent = "";
+      await refreshChat();
+    } catch (err) {
+      $("chat-status").textContent = err.message;
+    } finally {
+      sending = false;
+      $("chat-send").disabled = !state.preflight.ready;
+    }
+  };
+  $("chat-input").onkeydown = (event) => {
+    if (event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
+      event.preventDefault();
+      if (!event.repeat) $("chat-form").requestSubmit();
+    }
+  };
+  $("chat-history").onclick = () => selectView("goals");
   $("btn-banner-fix").onclick = () => selectView("setup");
   function updateQuickKey() {
     const gw = state.preflight.settings.quick_gateway || {};
@@ -915,7 +938,7 @@ Cooldown: <code>${g.cooldown_remaining_sec || 0}s</code> · Probe: <span id="pro
     $("quick-url").dataset.edited = "true";
     updateQuickKey();
   };
-  $("btn-settings-chat").onclick = () => selectSeat(state.preflight.settings.chief.id);
+  $("btn-settings-chat").onclick = () => selectView("chat");
   $("quick-setup-form").onsubmit = async (event) => {
     event.preventDefault();
     const status = $("quick-status");
@@ -935,9 +958,11 @@ Cooldown: <code>${g.cooldown_remaining_sec || 0}s</code> · Probe: <span id="pro
       state.fleet = res.fleet;
       renderSetup();
       renderSidebar();
-      if (res.preflight.ready) await selectView("goals");
-      else $("advanced-settings").open = true;
-      status.textContent = res.preflight.ready ? "配置已保存，可以开始委托。" : "配置已保存，请查看尚未就绪的项目。";
+      if (res.preflight.ready) {
+        await loadOverview();
+        await selectView("chat");
+      } else $("advanced-settings").open = true;
+      status.textContent = res.preflight.ready ? "配置已保存，可以与助理对话。" : "配置已保存，请查看尚未就绪的项目。";
     } catch (err) {
       status.textContent = err.message;
       status.className = "form-status err";
@@ -946,7 +971,7 @@ Cooldown: <code>${g.cooldown_remaining_sec || 0}s</code> · Probe: <span id="pro
     }
   };
   $("btn-goto-gateways").onclick = () => selectView("gateway");
-  $("btn-enter-cockpit").onclick = () => selectView("goals");
+  $("btn-enter-cockpit").onclick = () => selectView("chat");
   $("btn-recheck-preflight").onclick = async () => {
     state.preflight = await api("/api/preflight");
     renderSetup();
@@ -1083,7 +1108,6 @@ Cooldown: <code>${g.cooldown_remaining_sec || 0}s</code> · Probe: <span id="pro
   });
 
   $("telemetry-filter").onchange = renderTelemetry;
-  $("btn-toggle-telemetry").onclick = () => $("app").classList.toggle("no-telemetry");
   $("btn-auth-token").onclick = openAuthModal;
   $("auth-cancel").onclick = closeAuthModal;
   $("auth-save").onclick = async () => {
@@ -1091,21 +1115,6 @@ Cooldown: <code>${g.cooldown_remaining_sec || 0}s</code> · Probe: <span id="pro
     localStorage.setItem("fulcrum_token", state.token);
     closeAuthModal();
     await bootstrap();
-  };
-
-  $("btn-new-decision").onclick = async () => {
-    const title = prompt("Decision title:");
-    if (!title) return;
-    const question = prompt("Core question to decide:");
-    if (!question) return;
-    const recommend = prompt("Recommended option:");
-    if (!recommend) return;
-    const alternatives = prompt("Alternative option (optional):") || "";
-    await api("/api/decisions", {
-      method: "POST",
-      body: JSON.stringify({ title, question, recommend, alternatives }),
-    });
-    await loadOverview();
   };
 
   async function bootstrap() {
@@ -1116,11 +1125,12 @@ Cooldown: <code>${g.cooldown_remaining_sec || 0}s</code> · Probe: <span id="pro
         if (state.preflight && !state.preflight.ready) {
           await selectView("setup");
         } else {
-          await selectView("goals");
+          await selectView("chat");
         }
       }
       connectSSE();
     } catch (err) {
+      $("chat-status").textContent = "连接失败，请检查服务或 SSH 隧道后刷新。";
       console.error("Bootstrap error:", err);
     }
   }

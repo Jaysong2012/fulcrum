@@ -96,6 +96,19 @@ class TestWebCockpitAPI(unittest.TestCase):
         _, ov2 = self._req("GET", "/api/overview")
         self.assertEqual(ov2["fleet"]["pending_decisions_count"], 0)
 
+    def test_conversation_pages_are_stable_and_scoped_to_the_web_channel(self):
+        for mid, source, channel in [("a", "web", "web:chief"), ("b", "web", "web:chief"),
+                                     ("c", "web", "web:chief"), ("d", "web", "elsewhere"), ("e", "im", "web:chief")]:
+            self.kernel.store.append_message(message_id=mid, source=source, channel_id=channel,
+                direction="out", seat_id="chief", text=mid, sender_name="assistant", created_at=10)
+        url = "/api/messages?seat_id=chief&channel_id=web:chief&source=web&limit=2"
+        _, page = self._req("GET", url)
+        self.assertEqual([m["message_id"] for m in page["messages"]], ["b", "c"])
+        self.assertTrue(page["has_more"])
+        _, older = self._req("GET", url + "&before=b")
+        self.assertEqual([m["message_id"] for m in older["messages"]], ["a"])
+        self.assertFalse(older["has_more"])
+
     def test_remote_listener_requires_token(self):
         adapter = WebCockpitAdapter(self.kernel, {"host": "0.0.0.0", "port": 0, "auth_token": ""})
         self.addCleanup(adapter.stop)

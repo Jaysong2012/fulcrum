@@ -240,6 +240,54 @@ class TestOrchestrator(unittest.TestCase):
             self.assertEqual(errors, ["missing repository"])
             self.assertEqual([c["prompt"] for c in rt.calls], ["chat"])
 
+    def test_rotated_assistant_only_carries_recent_messages_from_the_same_conversation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "config.json")
+            write_json_secure(path, {"data_dir": tmp, "workspace_root": tmp, "runtime": {"max_turns": 1}})
+            rt = FakeRuntime()
+            kernel = FulcrumKernel(load_config(path), runtime=rt)
+            self.addCleanup(kernel.stop)
+            for source, text in [("web", "first request"), ("other", "separate conversation"), ("web", "follow up")]:
+                kernel.handle_inbound(InboundMessage(source=source, channel_id="same-name", text=text))
+            prompt = rt.calls[-1]["prompt"]
+            self.assertIn("first request", prompt)
+            self.assertNotIn("separate conversation", prompt)
+            self.assertEqual(prompt.count("follow up"), 1)
+
+    def test_chat_followups_use_the_owners_words_and_cannot_sign_an_authorization(self):
+        class FollowupRuntime(FakeRuntime):
+            action = {}
+            def submit(self, **turn):
+                session = turn["session"]
+                session.status = "done"
+                turn["on_complete"](session, json.dumps(self.action), False)
+                return "spawn"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "config.json")
+            write_json_secure(path, {"data_dir": tmp, "workspace_root": tmp})
+            rt = FollowupRuntime()
+            kernel = FulcrumKernel(load_config(path), runtime=rt)
+            self.addCleanup(kernel.stop)
+            goal = kernel.goals.create("准备发布", source="web", channel_id="web:chief")
+            def say(text, channel="web:chief"):
+                kernel.handle_inbound(InboundMessage(source="web", channel_id=channel, text=text))
+
+            rt.action = {"action": "note_goal", "goal_id": goal["id"]}
+            say("另一个会话", "web:elsewhere")
+            say("先测试移动端")
+            self.assertEqual([n["text"] for n in kernel.store.get_goal(goal["id"])["notes"]], ["先测试移动端"])
+            for kind in ("authorization", "decision"):
+                item = kernel.decisions.ask_l2(title=kind, question="选择平台", recommend="桌面端",
+                    links=[{"kind": kind, "goal_id": goal["id"]}])
+                rt.action = {"action": "answer_decision", "id": item.decision_id}
+                say("先做手机端")
+                saved = kernel.store.get_decision(item.decision_id)
+                if kind == "authorization":
+                    self.assertEqual(saved.status, "pending")
+                else:
+                    self.assertEqual((saved.status, saved.resolution), ("resolved", "先做手机端"))
+
     def test_non_owner_chat_output_cannot_create_goal(self):
         class DelegateRuntime(FakeRuntime):
             def submit(self, **turn):

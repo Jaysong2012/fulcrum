@@ -226,7 +226,16 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/messages":
             seat_id = (qs.get("seat_id") or [""])[0] or None
             limit = min(200, max(1, int((qs.get("limit") or ["80"])[0])))
-            self._send_json({"messages": k.store.list_messages(seat_id=seat_id, limit=limit, include_internal=False)})
+            messages = k.store.list_messages(seat_id=seat_id, channel_id=qs.get("channel_id", [""])[0],
+                source=qs.get("source", [""])[0], before=qs.get("before", [""])[0], limit=limit + 1, include_internal=False)
+            page = messages[-limit:]
+            for message in page:
+                decision_id = message["metadata"].get("decision_id")
+                if decision_id and message["direction"] == "out":
+                    decision = k.store.get_decision(decision_id)
+                    if decision:
+                        message["decision"] = decision.to_dict()
+            self._send_json({"messages": page, "has_more": len(messages) > limit})
             return
         if path == "/api/decisions":
             st = (qs.get("status") or [""])[0] or None
