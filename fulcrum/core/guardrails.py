@@ -241,7 +241,7 @@ def collect_protected_paths(config: Any) -> List[str]:
     data_dir = getattr(config, "data_dir", "") or ""
     if data_dir:
         for name in ("gateway_state.json", "config.json", "fulcrum.db", "fulcrum.db-wal",
-                     "fulcrum.db-shm", "fulcrum.db-journal", "reports"):
+                     "fulcrum.db-shm", "fulcrum.db-journal", "reports", "channels"):
             paths.append(os.path.abspath(os.path.join(os.path.expanduser(data_dir), name)))
     if getattr(config, "native_providers", []):
         extra = config.runtime.get("extra_env") or {}

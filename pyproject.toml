@@ -23,6 +23,10 @@ classifiers = [
 ]
 dependencies = []
 
+[project.optional-dependencies]
+wechat = ["qrcode>=7.4,<9"]
+feishu = ["lark-oapi>=1.4,<2"]
+
 [project.scripts]
 fulcrum = "fulcrum.cli:main"
 

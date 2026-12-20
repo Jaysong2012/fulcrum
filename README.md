@@ -8,7 +8,7 @@ Fulcrum lets you delegate work on your computer to a personal assistant. You pro
 
 For example, “Compare these three supplier quotes. I need delivery by Monday. Give me a recommendation and ask me before placing an order.” If only one supplier meets the deadline, the assistant recommends it directly. If meeting the deadline would exceed your budget, it explains the price and delivery trade-off and asks you to choose. The assistant must stop any action you have forbidden.
 
-The built-in Web interface provides local setup, assistant chat and execution history, and the kernel natively handles channel-agnostic delegation and sign-off commands (`/goal`, `/goals`, `/approve`, `/reject`). Any attached IM `ChannelAdapter` (such as future WeChat or Feishu plugins) automatically inherits deduplicated decision cards, in-chat sign-off, and completion delivery backed by the workstation kernel.
+Pair a private WeChat or Feishu conversation to delegate work, answer decisions and receive the result in the same chat. The assistant runs on your workstation. The local Web interface provides setup, direct chat and execution history.
 
 [![MIT license](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-blue.svg)](pyproject.toml)
@@ -25,7 +25,7 @@ cd fulcrum
 python3 -m fulcrum serve
 ```
 
-Web listens exclusively on loopback, by default `127.0.0.1:7788`. Use the local browser for setup or direct assistant chat. An optional `adapters.web.auth_token` adds authentication for local clients. To test a remote instance, run `ssh -N -L 127.0.0.1:7788:127.0.0.1:7788 user@server` on your computer and open the local address below. When upgrading an installation that used an external listener, set `adapters.web.host` to `127.0.0.1` or `::1` and restart. WeChat QR pairing and Feishu account binding are planned mobile control channels.
+Web listens exclusively on loopback, by default `127.0.0.1:7788`. Use the local browser for setup or direct assistant chat. An optional `adapters.web.auth_token` adds authentication for local clients. To test a remote instance, run `ssh -N -L 127.0.0.1:7788:127.0.0.1:7788 user@server` on your computer and open the local address below. When upgrading an installation that used an external listener, set `adapters.web.host` to `127.0.0.1` or `::1` and restart.
 
 1. Open **http://127.0.0.1:7788**. On a fresh installation Fulcrum sends one short model request per installed CLI from an empty temporary directory, with a 30-second timeout per client. These requests may count toward your account usage. A successful reply opens chat using the CLI’s existing login, endpoint and default model. Codex runs the fleet when it is the only working client. When both work, Claude Code is the default and individual seats can use Codex.
 2. If the check fails, sign in to the CLI under the account running Fulcrum and select **重新检测本机 CLI** in Settings. To use a managed gateway, enter its **Base URL**, **API Key** and **model ID**, select Messages (Claude Code) or Responses (Codex), then select **保存并准备环境**. Setup reuses installed clients and installs missing ones via npm. The default fleet has one assistant, three workers, `full_auto` permissions and `~/workspace`.
@@ -34,6 +34,24 @@ Web listens exclusively on loopback, by default `127.0.0.1:7788`. Use the local 
 Try asking “Read the fulcrum README and tell me what this project does and how to start it.” The checkout above is inside the default workspace. For another Git checkout, give the assistant its absolute path so the kernel can prepare an isolated worktree.
 
 For a remote trial, keep the server running, for example in tmux. If local port 7788 is busy, forward local port 7789 and open `http://127.0.0.1:7789`. For Responses alone, enter the API prefix to which the client appends `/responses`, usually ending in `/v1`. Use separate gateway entries for protocols with different prefixes or model IDs.
+
+### Connect your phone
+
+Install the channel extras from the repository root and start the service with the same Python environment. You can also install just `.[wechat]` or `.[feishu]`.
+
+```sh
+python3 -m venv .venv
+source .venv/bin/activate
+python3 -m pip install -e '.[wechat,feishu]'
+python3 -m fulcrum serve
+```
+
+Open **设置 → 手机渠道** in the local Web interface.
+
+- **WeChat** — Request a QR code, scan it with your personal account and confirm on your phone. If WeChat displays a pairing code, enter it on the local page. Once paired, send `/status` in the assistant chat to establish the reply context.
+- **Feishu** — Create an enterprise self-built app, enable its bot and grant `im:message.p2p_msg:readonly` and `im:message:send_as_bot`. Enter the App ID and App Secret on the local page and start the connection. In Feishu, select long connection mode, subscribe to `im.message.receive_v1` and publish a version available to your account. Within ten minutes, send the entire displayed `/bind …` command to the bot in a private chat. Send `/status` to verify delivery.
+
+Each channel accepts private text from its paired owner. Delegate in plain language and reply with `/approve <id> [choice]` or `/reject <id> [reason]`. Keep the workstation and service online to receive notifications. Bindings persist in the workstation data directory under `channels/`. Unlink the account from the same settings page. Each new pairing has its own delivery destination.
 
 ### Server account
 
@@ -118,7 +136,7 @@ The kernel handles these commands directly for messages marked as coming from th
 
 ### Connect another channel
 
-The Web Cockpit is the bundled channel. To connect an IM service, implement `ChannelAdapter` to translate incoming messages and deliver replies. The example has hooks for polling and sending. Supply the calls to your service's API. [Example adapter](examples/custom_adapter_example.py)
+Web, WeChat and Feishu are bundled. To connect another service, implement `ChannelAdapter` to translate incoming messages and deliver replies. The example has hooks for polling and sending. Supply the calls to your service's API. [Example adapter](examples/custom_adapter_example.py)
 
 To load the example when starting from the repository root, include this fragment in your configuration and restart Fulcrum.
 
@@ -149,7 +167,7 @@ python3 -m unittest discover -s tests -v
 
 The suite exercises dispatch, channel queues, failure callbacks, gateway selection, the Web API and worktree cleanup. The subprocess scenarios launch local scripts that emit representative Claude and Codex events. When Claude Code is installed, the suite also runs its native permission engine against a loopback Messages endpoint. These tests run without paid model calls. [Native CLI test](tests/test_claude_permissions.py) · [End-to-end scenarios](tests/test_end_to_end_scenarios.py)
 
-The current kernel runs on one workstation. Web is available. WeChat and Feishu are pending integrations. Multi-node federation, additional runtimes, scheduled jobs and webhook triggers are roadmap items. [Architecture notes](docs/ARCHITECTURE.md)
+The current kernel runs on one workstation. Web, WeChat and Feishu use the same kernel. Multi-node federation, additional runtimes, scheduled jobs and webhook triggers are roadmap items. [Architecture notes](docs/ARCHITECTURE.md)
 
 ## License
 

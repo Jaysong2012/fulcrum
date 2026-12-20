@@ -201,6 +201,31 @@
             </form>
             <p class="muted">勾选两项会同时准备两个 CLI。首次使用会创建工作目录，并通过 npm 安装缺少的 CLI。</p>
           </div>
+          <details class="card inventory" id="mobile-channels">
+            <summary>手机渠道</summary>
+            <section>
+              <h3>微信</h3>
+              <p class="muted">用自己的微信扫码确认。绑定后在助理私聊发送 <code>/status</code>，即可验证收发。</p>
+              <button type="button" class="btn-sm" id="wechat-bind">获取绑定二维码</button>
+              <img id="wechat-qr" width="220" height="220" class="hidden" alt="使用微信扫码绑定" style="background:white" />
+              <form id="wechat-verify" class="hidden"><label>微信显示的配对码 <input id="wechat-code" autocomplete="one-time-code" required /></label>
+                <button type="submit" class="btn-sm">确认配对码</button></form>
+              <button type="button" class="btn-sm hidden" id="wechat-unlink">取消或解除绑定</button>
+              <p id="wechat-state" role="status"></p>
+            </section>
+            <section>
+              <h3>飞书</h3>
+              <form id="feishu-bind" class="grid-form">
+                <label>App ID<input id="feishu-app" required /></label>
+                <label>App Secret<input id="feishu-secret" type="password" autocomplete="new-password" required /></label>
+                <button type="submit" class="btn-sm">连接并获取绑定码</button>
+              </form>
+              <p class="muted">自建应用需启用机器人和单聊收发权限。连接后，在飞书开放平台选择长连接，订阅 <code>im.message.receive_v1</code> 并发布应用。十分钟内将下方完整绑定指令私聊发给机器人。</p>
+              <code id="feishu-pair"></code>
+              <button type="button" class="btn-sm hidden" id="feishu-unlink">取消或解除绑定</button>
+              <p id="feishu-state" role="status"></p>
+            </section>
+          </details>
           <p id="settings-chat-hint" class="hidden">
             <button type="button" class="btn-sm" id="btn-settings-chat">请助理调整配置</button>
             <span class="muted">例如：把工作席位调到两个，让 A 负责测试。</span>
@@ -212,7 +237,6 @@
           <details class="card inventory">
             <summary>当前席位的执行配置</summary>
             <div id="seat-inventory"></div>
-            <p class="muted">本机 Web 可用于配置和对话 · 微信扫码、飞书绑定待接入</p>
           </details>
 
           <div class="card form-card" style="margin-top: 16px;">

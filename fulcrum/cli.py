@@ -19,6 +19,8 @@ from typing import Any, Dict, List, Optional
 from fulcrum import __version__
 from fulcrum.service_account import enter_service_account
 from fulcrum.adapters.web import WebCockpitAdapter
+from fulcrum.adapters.feishu import FeishuAdapter
+from fulcrum.adapters.wechat import WeChatAdapter
 from fulcrum.config import FulcrumConfig, init_config_file, load_config, local_web_host, resolve_config_path, run_preflight_checks, write_json_secure
 from fulcrum.core.decision import DecisionCenter
 from fulcrum.core.event_bus import EventBus
@@ -100,6 +102,9 @@ def cmd_serve(args: argparse.Namespace) -> int:
                 kernel.register_adapter(web_adapter)
             for plugin in instantiate_plugins(kernel, cfg.plugins):
                 kernel.register_adapter(plugin)
+            for channel in (WeChatAdapter, FeishuAdapter):
+                if channel.name not in kernel._adapters:
+                    kernel.register_adapter(channel(kernel))
             kernel.start()
         except Exception as exc:
             if kernel:

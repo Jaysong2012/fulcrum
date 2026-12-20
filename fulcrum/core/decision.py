@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from fulcrum.core.event_bus import EventBus
 from fulcrum.core.store import StateStore
@@ -23,9 +23,11 @@ class DecisionCenter:
     - L2 (`ask_l2` / `resolve_l2`): Pending owner decisions tracked to Inbox Zero across Web & IM.
     """
 
-    def __init__(self, store: StateStore, event_bus: EventBus) -> None:
+    def __init__(self, store: StateStore, event_bus: EventBus,
+                 publish_outbound: Optional[Callable[[OutboundMessage], None]] = None) -> None:
         self.store = store
         self.event_bus = event_bus
+        self.publish_outbound = publish_outbound
 
     def log_l1(
         self,
@@ -81,6 +83,16 @@ class DecisionCenter:
                 raise ValueError("Standalone decision requires a channel session")
             source_seat = origin.seat_id
             links.append({"source_task_id": origin.task_id})
+            if (message is None and origin.source_adapter != "internal"
+                    and not any(link.get("kind") == "config_change" for link in links)):
+                text = question + "\n建议 · " + recommend
+                if origin.source_adapter != "web":
+                    if alternatives:
+                        text += "\n备选 · " + alternatives
+                    text += f"\n/approve {did} [说明] 或 /reject {did} [原因]"
+                message = OutboundMessage(target_adapter=origin.source_adapter, channel_id=origin.channel_id,
+                    seat_id=origin.seat_id, seat_name=origin.seat_name, kind="decision",
+                    text=text, metadata={"decision_id": did})
         item = DecisionItem(
             decision_id=did,
             title=title.strip(),
@@ -101,6 +113,8 @@ class DecisionCenter:
                 return existing
             raise ValueError("Decision ID already belongs to another request")
         self.event_bus.publish("decision.created", item.to_dict())
+        if message and self.publish_outbound:
+            self.publish_outbound(message)
         return item
 
     def resolve_l2(

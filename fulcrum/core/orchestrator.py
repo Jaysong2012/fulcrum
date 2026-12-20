@@ -80,7 +80,7 @@ class FulcrumKernel:
         self._owner_lock = None
         self.gateway = GatewayManager(config, event_bus=self.event_bus)
         self.worktrees = WorktreeManager(config.workspace_root, config.worktrees_root)
-        self.decisions = DecisionCenter(self.store, self.event_bus)
+        self.decisions = DecisionCenter(self.store, self.event_bus, self._publish_outbound)
         self._custom_runtime = runtime is not None
         self.runtime: BaseAgentRuntime = runtime or create_runtime(config, self.gateway)
 
@@ -1230,13 +1230,6 @@ class FulcrumKernel:
         item = self.store.get_decision(str(data.get("decision_id") or ""))
         if not item:
             return
-        if kind == "decision.created" and not any(v.get("kind") == "config_change" for v in item.links):
-            origin_id = next((v["source_task_id"] for v in item.links if v.get("source_task_id")), "")
-            origin = self.store.get_session(origin_id) if origin_id else None
-            if origin and origin.source_adapter == "web":
-                self._emit_outbound(OutboundMessage(target_adapter="web", channel_id=origin.channel_id,
-                    seat_id=origin.seat_id, seat_name=origin.seat_name, kind="decision",
-                    text=item.question + "\n建议 · " + item.recommend, metadata={"decision_id": item.decision_id}))
         for adapter in self._adapters.values():
             self._deliveries[adapter.name].submit(adapter.on_decision_event, kind, item)
 

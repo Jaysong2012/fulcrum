@@ -292,8 +292,11 @@ class TestOrchestrator(unittest.TestCase):
             kernel.register_adapter(adapter)
             kernel.start()
             deadline = time.monotonic() + 5
-            while time.monotonic() < deadline and not adapter.sent:
+            while time.monotonic() < deadline and not any("Owner answer (rejected)" in m.text for m in adapter.sent):
                 time.sleep(.01)
+            cards = [m for m in adapter.sent if m.kind == "decision"]
+            self.assertEqual([(m.channel_id, m.metadata["decision_id"]) for m in cards], [("original", did)])
+            self.assertIn("/approve " + did, cards[0].text)
             self.assertEqual(len(rt.calls), 1)
             self.assertEqual(rt.calls[0]["task_id"], origin["task_id"])
             for field in ("Ship version 2?", "Release version 2", "staging only", "rejected", "Defer until Monday"):

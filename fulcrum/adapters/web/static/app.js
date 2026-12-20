@@ -816,6 +816,7 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
     if (viewName === "gateway") renderGateway(await api("/api/gateway?probe=0"));
     if (viewName === "setup") {
       renderSetup();
+      if ($("mobile-channels").open) refreshChannels();
       state.preflight = await api("/api/preflight");
       if (state.view !== "setup") return;
       renderSetup();
@@ -1005,6 +1006,73 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
     updateQuickKey();
   };
   $("btn-settings-chat").onclick = () => selectView("chat");
+  let channelRefresh = 0;
+  let channelTimer = 0;
+  function renderChannel(name, data) {
+    const pairing = Boolean(data.qr_image || data.pair_command);
+    $(name + "-bind").classList.toggle("hidden", Boolean(data.bound || pairing || data.disabled));
+    $(name + "-unlink").classList.toggle("hidden", !data.bound && !pairing);
+    $(name + "-state").textContent = data.notice || (data.bound ? "已绑定" : pairing ? "等待绑定" : "尚未绑定");
+    if (name === "wechat") {
+      $("wechat-qr").classList.toggle("hidden", !data.qr_image);
+      if (data.qr_image) $("wechat-qr").src = data.qr_image;
+      else $("wechat-qr").removeAttribute("src");
+      $("wechat-verify").classList.toggle("hidden", !data.needs_code);
+    } else {
+      $("feishu-pair").textContent = data.pair_command || "";
+    }
+  }
+  async function refreshChannels() {
+    const turn = ++channelRefresh;
+    clearTimeout(channelTimer);
+    if (!$("mobile-channels").open || state.view !== "setup") return;
+    try {
+      const channels = await api("/api/channels");
+      if (turn !== channelRefresh) return;
+      for (const name of ["wechat", "feishu"]) {
+        renderChannel(name, channels[name] || { disabled: true, notice: "此服务未启用该渠道" });
+      }
+      if (Object.values(channels).some((v) => v.qr_image || v.pair_command)) {
+        channelTimer = setTimeout(refreshChannels, 2000);
+      }
+    } catch (err) {
+      if (turn === channelRefresh) {
+        for (const name of ["wechat", "feishu"]) $(name + "-state").textContent = err.message;
+        channelTimer = setTimeout(refreshChannels, 5000);
+      }
+    }
+  }
+  async function changeChannel(name, action, body = {}) {
+    const control = $(name + "-" + action);
+    const button = control.matches("button") ? control : control.querySelector("button");
+    button.disabled = true;
+    try {
+      const data = await api(`/api/channels/${name}/${action}`, {method: "POST", body: JSON.stringify(body)});
+      renderChannel(name, data);
+      await refreshChannels();
+    } catch (err) {
+      $(name + "-state").textContent = err.message;
+    } finally {
+      button.disabled = false;
+    }
+  }
+  $("mobile-channels").ontoggle = refreshChannels;
+  $("wechat-bind").onclick = () => changeChannel("wechat", "bind");
+  $("wechat-verify").onsubmit = (event) => {
+    event.preventDefault();
+    const code = $("wechat-code").value;
+    $("wechat-code").value = "";
+    return changeChannel("wechat", "verify", {code});
+  };
+  $("feishu-bind").onsubmit = (event) => {
+    event.preventDefault();
+    const body = {app_id: $("feishu-app").value, app_secret: $("feishu-secret").value};
+    $("feishu-secret").value = "";
+    return changeChannel("feishu", "bind", body);
+  };
+  for (const name of ["wechat", "feishu"]) {
+    $(name + "-unlink").onclick = () => changeChannel(name, "unlink");
+  }
   $("detect-native").onclick = async () => {
     const button = $("detect-native");
     const status = $("quick-status");

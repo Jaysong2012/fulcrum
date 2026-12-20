@@ -17,6 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Dict, Optional
 
 from fulcrum.adapters.base import ChannelAdapter
+from fulcrum.adapters.mobile import MobileChannel
 from fulcrum.config import gateway_base_url, local_web_host
 from fulcrum.core.gateway import gateway_credentials, probe_endpoint
 from fulcrum.core.types import AuditLogEntry, DecisionItem, InboundMessage, OutboundMessage, StreamEvent
@@ -202,6 +203,10 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
             return
 
         k = self.adapter.kernel
+        if path == "/api/channels":
+            self._send_json({name: channel.status() for name, channel in k._adapters.items()
+                             if isinstance(channel, MobileChannel)})
+            return
         if path == "/api/events":
             self._handle_sse()
             return
@@ -302,6 +307,19 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
 
         k = self.adapter.kernel
         try:
+            if resource == "channels":
+                channel = k._adapters.get(item_id)
+                if not isinstance(channel, MobileChannel):
+                    self._send_json({"error": "channel_not_found"}, HTTPStatus.NOT_FOUND)
+                elif action == "bind":
+                    self._send_json(channel.begin(body))
+                elif action == "unlink":
+                    self._send_json(channel.unlink())
+                elif action == "verify" and item_id == "wechat":
+                    self._send_json(channel.verify(body.get("code")))
+                else:
+                    self._send_json({"error": "unknown_channel_action"}, HTTPStatus.NOT_FOUND)
+                return
             if path == "/api/goals":
                 goal = k.goals.create(body.get("brief"), str(body.get("boundary") or ""),
                                       request_id=str(body.get("request_id") or ""), required_checks=body.get("required_checks"))

@@ -586,8 +586,6 @@ class GoalEngine:
                     links=[{"goal_id": goal["id"], "kind": request["kind"]}]
                           + ([request["config_change"]] if "config_change" in request else []),
                 )
-                if message:
-                    self.kernel._publish_outbound(message)
             elif item.status != "pending":
                 request.update(status=item.status, resolution=item.resolution)
                 if item.status == "rejected":
