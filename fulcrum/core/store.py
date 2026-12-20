@@ -314,18 +314,19 @@ class StateStore:
             ).fetchone()
             return self._row_to_session(row) if row else None
 
-    def list_sessions(self, seat_id: Optional[str] = None, limit: int = 50) -> List[SessionRecord]:
+    def list_sessions(self, seat_id: Optional[str] = None, limit: int = 50, *, include_planners: bool = True) -> List[SessionRecord]:
+        filters, args = [], []
+        if seat_id:
+            filters.append("seat_id = ?")
+            args.append(seat_id)
+        if not include_planners:
+            # Planner turns have their own execution slot even when they share the chief seat.
+            filters.append("NOT (source_adapter = 'kernel' AND task_id = 'assistant-' || channel_id)")
+        where = " WHERE " + " AND ".join(filters) if filters else ""
         with self._lock:
-            if seat_id:
-                rows = self._conn.execute(
-                    "SELECT * FROM sessions WHERE seat_id = ? ORDER BY updated_at DESC LIMIT ?",
-                    (seat_id, limit),
-                ).fetchall()
-            else:
-                rows = self._conn.execute(
-                    "SELECT * FROM sessions ORDER BY updated_at DESC LIMIT ?",
-                    (limit,),
-                ).fetchall()
+            rows = self._conn.execute(
+                "SELECT * FROM sessions" + where + " ORDER BY updated_at DESC LIMIT ?", (*args, limit)
+            ).fetchall()
             return [self._row_to_session(r) for r in rows]
 
     def active_sessions(self) -> List[SessionRecord]:

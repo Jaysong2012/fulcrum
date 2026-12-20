@@ -253,6 +253,13 @@ class MobileFlow(unittest.TestCase):
             with self.assertRaises(auth.AuthorizationEnded):
                 auth.challenge("registration", {"verification_uri_complete": url, "device_code": "x"})
 
+    def test_rejected_identity_token_ends_device_authorization(self):
+        state = dict(phase="identity", access_token="expired", app_id="cli_1", app_secret="fixture")
+        with patch("urllib.request.OpenerDirector.open", side_effect=urllib.error.HTTPError(
+                auth.API + "/authen/v1/user_info", 401, "Unauthorized", {}, None)):
+            with self.assertRaises(auth.AuthorizationEnded):
+                auth.advance(state)
+
     def test_wechat_bound_private_chat(self):
         # The QR renderer is optional. Exercise the full polling and binding path in a core-only install too.
         try:
@@ -316,6 +323,25 @@ class MobileFlow(unittest.TestCase):
         kernel._deliveries["feishu"].queue.join()
         self.assertEqual(kernel.store.next_delivery("feishu").message_id, msg.message_id)
         kernel.start()
+        self.wait(lambda: self.sent["feishu"] == [msg.text])
+
+    def test_unreadable_binding_preserves_pending_delivery(self):
+        code = self.web("/feishu/bind", {"app_id": "cli_1", "app_secret": "secret"})["pair_command"]
+        self.message("feishu", "1", code)
+        self.wait(lambda: self.fs.status()["bound"])
+        original = self.fs.account.copy()
+        binding = Path(self.fs.path)
+        self.kernel.stop()
+        binding.write_text("{")
+        self.start()
+        self.assertIn("绑定记录", self.web()["feishu"]["notice"])
+        msg = OutboundMessage("feishu", original["route"], "chief", "助理", "采购结果")
+        self.kernel._emit_outbound(msg)
+        self.kernel._deliveries["feishu"].queue.join()
+        self.assertIsNotNone(self.kernel.store.next_delivery("feishu"))
+        write_json_secure(str(binding), original)
+        self.kernel.stop()
+        self.start()
         self.wait(lambda: self.sent["feishu"] == [msg.text])
 
 

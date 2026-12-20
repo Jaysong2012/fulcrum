@@ -19,6 +19,16 @@ from fulcrum.core.gateway import NoRedirect
 from fulcrum.core.types import InboundMessage
 
 
+class ChannelError(ValueError):
+    """A status message safe to show to the local owner."""
+
+
+class ChannelHTTPError(ChannelError):
+    def __init__(self, status):
+        super().__init__(f"渠道接口返回 HTTP {status}")
+        self.status = status
+
+
 def require_module(name, extra):
     if importlib.util.find_spec(name) is None:
         raise ValueError(f"请在运行 Fulcrum 的 Python 环境安装渠道依赖：python3 -m pip install '.[{extra}]'")
@@ -40,7 +50,8 @@ def request_json(url, body=None, *, headers=None, timeout=15):
         with urllib.request.build_opener(NoRedirect()).open(req, timeout=timeout) as res:
             return json.load(res)
     except urllib.error.HTTPError as exc:
-        raise ValueError(f"渠道接口返回 HTTP {exc.code}") from None
+        exc.close()
+        raise ChannelHTTPError(exc.code) from None
     except (ValueError, OSError):
         raise ValueError("渠道接口连接失败，请检查网络后重试。") from None
 
@@ -51,6 +62,7 @@ class MobileChannel(ChannelAdapter):
         self.path = os.path.join(kernel.config.data_dir, "channels", self.name + ".json")
         self.changed = threading.Condition()
         self.account = None
+        self.binding_unreadable = False
         self.pending = {}
         self.notice = ""
         self.closed = False
@@ -60,15 +72,23 @@ class MobileChannel(ChannelAdapter):
     def start(self, on_message):
         with self.changed:
             self.on_message = on_message
-            try:
-                with open(self.path, encoding="utf-8") as f:
-                    self.account = json.load(f)
-            except FileNotFoundError:
-                pass
-            except (OSError, ValueError):
-                self.notice = "本地绑定记录无法读取，请重新绑定。"
+            self._load_binding()
             self.thread = threading.Thread(target=self._listen, daemon=True, name="fulcrum-" + self.name)
             self.thread.start()
+
+    def _load_binding(self):
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                binding = json.load(f)
+            if not isinstance(binding, dict) or not all(binding.get(k) for k in ("owner", "app_id", "route")):
+                raise ValueError("Incomplete binding")
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError):
+            self.binding_unreadable = True
+            self.notice = "本地绑定记录无法读取，待发消息已保留。请恢复文件或重新绑定。"
+        else:
+            self.account, self.binding_unreadable, self.notice = binding, False, ""
 
     def stop(self):
         with self.changed:
@@ -90,6 +110,7 @@ class MobileChannel(ChannelAdapter):
                 pass
             self._cancel_timer()
             self.account = None
+            self.binding_unreadable = False
             self.pending = {}
             self.notice = ""
             self.interrupt()
@@ -136,7 +157,10 @@ class MobileChannel(ChannelAdapter):
     def _listen(self):
         while True:
             with self.changed:
-                self.changed.wait_for(lambda: self.account is not None or self.closed)
+                while self.account is None and not self.closed:
+                    self.changed.wait(timeout=5 if self.binding_unreadable else None)
+                    if self.binding_unreadable and self.account is None and not self.closed:
+                        self._load_binding()
                 if self.closed:
                     return
                 account = self.account
@@ -158,6 +182,7 @@ class MobileChannel(ChannelAdapter):
         write_json_secure(self.path, state)
         self._cancel_timer()
         self.account = state
+        self.binding_unreadable = False
         self.pending = {}
         self.notice = ""
         self.changed.notify_all()
@@ -179,6 +204,8 @@ class MobileChannel(ChannelAdapter):
             account = self.account
             if self.closed or self.thread is None:
                 raise RuntimeError("channel not running")
+            if self.binding_unreadable:
+                raise ChannelError("等待恢复本地绑定记录。")
             if not account or not account.get("owner") or msg.channel_id != account["route"]:
                 # Unlinking revokes this route, including its pending deliveries.
                 return
@@ -188,7 +215,3 @@ class MobileChannel(ChannelAdapter):
                     return
             part_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{msg.message_id}/{i}"))
             self.send_text(account, msg.text[i:i + 1800], part_id)
-
-
-class ChannelError(ValueError):
-    """A status message safe to show to the local owner."""

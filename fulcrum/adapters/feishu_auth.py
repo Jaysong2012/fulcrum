@@ -9,7 +9,7 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlencode, urlsplit
 
-from fulcrum.adapters.mobile import ChannelError, request_json
+from fulcrum.adapters.mobile import ChannelError, ChannelHTTPError, request_json
 from fulcrum.core.gateway import NoRedirect
 
 REGISTRATION = "https://accounts.feishu.cn/oauth/v1/app/registration"
@@ -91,7 +91,12 @@ def advance(state):
     if phase == "begin_identity":
         return begin_device(state["credentials"])
     if phase == "identity":
-        result = request_json(API + "/authen/v1/user_info", headers={"Authorization": "Bearer " + state["access_token"]})
+        try:
+            result = request_json(API + "/authen/v1/user_info", headers={"Authorization": "Bearer " + state["access_token"]})
+        except ChannelHTTPError as exc:
+            if exc.status in (400, 401, 403):
+                raise AuthorizationEnded("飞书未确认用户身份，请重新授权。") from None
+            raise
         if result.get("code") != 0:
             raise AuthorizationEnded("飞书未确认用户身份，请重新授权。")
         person = result.get("data")

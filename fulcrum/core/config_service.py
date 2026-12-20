@@ -50,10 +50,11 @@ class ConfigService:
             raise ValueError("将移除的工作席位还有待执行工单。")
 
     def _close_seat_sessions(self, seat_ids: Iterable[str]) -> None:
-        for sid in seat_ids:
-            active = self.kernel._active_session_by_seat.get(sid)
-            if active:
+        affected = set(seat_ids)
+        for active in self.kernel._active_session_by_seat.values():
+            if active.seat_id in affected:
                 active.sticky_closed = True
+        for sid in affected:
             self.kernel.store.mark_seat_sessions_closed(sid)
 
     def _publish_config_events(self) -> Dict[str, Any]:

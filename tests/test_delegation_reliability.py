@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+import sqlite3
 import threading
 import time
 import unittest
@@ -111,6 +112,52 @@ class TestReliableDelegation(unittest.TestCase):
         thread.join(2)
         self.kernel.retire_removed_workers()
         self.assertIsNone(self.kernel.config.get_seat("C"))
+
+    def test_planner_keeps_attached_tree_and_observes_new_seat_permissions(self):
+        repo = self.root / "repo"
+        repo.mkdir()
+        self.git(repo, "init", "-q")
+        self.git(repo, "commit", "--allow-empty", "-qm", "initial")
+        k = self.kernel
+        chief = k.config.chief
+        planner = k.reserve_goal_turn(chief, "assistant-g", "g", "plan", lambda *_: None, planner=True)
+        tree = k.attach_worktree(planner.task_id, str(repo), "feat/plan")
+        k.update_settings(chief={"permission_mode": "read_only"})
+        planner.status = "done"
+        k.store.upsert_session(planner)  # The active turn completes after the owner changes the settings.
+        saved = k.store.get_session(planner.task_id)
+        self.assertEqual(saved.worktrees.get("repo", {}).get("worktree_path"), tree["worktree_path"])
+        self.assertTrue(saved.sticky_closed)
+        later = k.reserve_goal_turn(chief, planner.task_id, "g", "verify", lambda *_: None, planner=True)
+        self.assertNotEqual(later.session_id, planner.session_id)
+
+    def test_outbox_retries_a_transient_database_ack_error(self):
+        k = self.kernel
+        adapter = MemoryAdapter(k, {})
+        k.register_adapter(adapter)
+        acknowledge = k.store.acknowledge_delivery
+        calls = []
+        def busy_once(message_id):
+            calls.append(message_id)
+            if len(calls) == 1:
+                raise sqlite3.OperationalError("database is locked")
+            acknowledge(message_id)
+        msg = OutboundMessage(adapter.name, "dm", "chief", "Chief", "result")
+        with patch.object(k.store, "acknowledge_delivery", busy_once):
+            k._emit_outbound(msg)
+            self.wait(lambda: len(calls) >= 2 and k.store.next_delivery(adapter.name) is None)
+        self.assertEqual([m.message_id for m in adapter.sent], [msg.message_id, msg.message_id])
+
+    def test_stop_chief_chat_after_three_newer_planner_turns(self):
+        k = self.kernel
+        seat = k.config.chief
+        with patch.object(self.runtime, "submit", return_value="spawn"):
+            chat = k.handle_inbound(InboundMessage("web", "web:chief", "review"))
+        for gid in ("one", "two", "three"):
+            plan = k.reserve_goal_turn(seat, "assistant-" + gid, gid, "plan", lambda *_: None, planner=True)
+            k.abort_reserved_goal_turn(seat.id, plan, "fixture")
+        self.assertTrue(k.stop_seat(seat.id))
+        self.assertEqual(k.store.get_session(chat["task_id"]).status, "stopped")
 
     def test_short_business_reports_are_not_gateway_failures(self):
         for report in ("HTTP 429 means too many requests", "已通过触发限流单测", "rate limit exceeded is expected"):

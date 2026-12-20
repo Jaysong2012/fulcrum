@@ -1015,8 +1015,8 @@ class FulcrumKernel:
         with self._launch_locks[seat_id]:
             with self._dispatch_lock:
                 self._active_session_by_seat.pop(seat_id, None)
-                for rec in self.store.list_sessions(seat_id=seat_id, limit=3):
-                    if rec.execution_slot == seat_id and rec.status in ("starting", "running", "warm_standby"):
+                for rec in self.store.list_sessions(seat_id=seat_id, limit=3, include_planners=False):
+                    if rec.status in ("starting", "running", "warm_standby"):
                         rec.status = "stopped"
                         rec.last_step = "Stopped by owner"
                         rec.updated_at = time.time()
@@ -1050,7 +1050,7 @@ class FulcrumKernel:
             with self._dispatch_lock:
                 rec = self.store.get_session(task_id)
                 if rec:
-                    active = self._active_session_by_seat.get(rec.seat_id)
+                    active = self._active_session_by_seat.get(rec.execution_slot)
                     if active and active.task_id == task_id:
                         rec = active
                     rec.worktrees[rname] = {"repo_path": rpath, "worktree_path": wt_path, "branch": br}

@@ -75,15 +75,20 @@ class ChannelDelivery:
 
     def _drain_outbox(self):
         while True:
-            with self.lock:
-                if self.closed:
-                    return
-                msg = self.store.next_delivery(self.name)
-                if not msg:
-                    self.draining = False
-                    return
             try:
+                with self.lock:
+                    if self.closed:
+                        return
+                    msg = self.store.next_delivery(self.name)
+                    if not msg:
+                        self.draining = False
+                        return
                 self.send(msg)
+                with self.lock:
+                    if self.closed:
+                        return
+                    self.store.acknowledge_delivery(msg.message_id)
+                    self.retry_delay = 1
             except Exception as exc:
                 logging.warning("Delivery to %s failed (%s), retrying", self.name, type(exc).__name__)
                 with self.lock:
@@ -93,11 +98,6 @@ class ChannelDelivery:
                         self.retry.start()
                         self.retry_delay = min(60, self.retry_delay * 2)
                 return
-            with self.lock:
-                if self.closed:
-                    return
-                self.store.acknowledge_delivery(msg.message_id)
-                self.retry_delay = 1
 
     def _retry_delivery(self):
         with self.lock:
