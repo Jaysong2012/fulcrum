@@ -235,6 +235,7 @@
               <label>
                 <span>Default Execution Permission Mode</span>
                 <select id="set-permission-mode">
+                  <option value="managed">受管委托（沿用 CLI 原生权限）</option>
                   <option value="safe">🛡️ Safe (Workspace-Write Sandbox / AcceptEdits)</option>
                   <option value="read_only">👀 Read-Only (Plan / Read-Only Sandbox)</option>
                   <option value="full_auto" selected>Full Auto（默认，跳过 CLI 权限询问）</option>
@@ -254,7 +255,7 @@
               </select></label>
               <label><span>助理权限模式</span><select id="set-chief-permission">
                 <option value="">继承默认权限</option><option value="read_only">Read only</option>
-                <option value="safe">Safe</option><option value="full_auto">Full auto</option>
+                <option value="managed">受管委托（CLI 原生权限）</option><option value="safe">Safe</option><option value="full_auto">Full auto</option>
               </select></label>
               <label><span>助理首选网关</span><select id="set-chief-gateway"></select></label>
               <label><span>助理工作目录</span><input id="set-chief-workspace" placeholder="继承全局工作目录" /></label>
@@ -281,7 +282,7 @@
               </label>
               <div class="span-2" id="hetero-workers-box"></div>
               <label class="span-2">
-                <span>Workspace Root Directory (your git repositories)</span>
+                <span>Workspace Root Directory</span>
                 <input id="set-workspace" type="text" placeholder="~/workspace" />
               </label>
               <label class="checkbox-row span-2">

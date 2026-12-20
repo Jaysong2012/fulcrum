@@ -50,7 +50,7 @@ _SENSITIVE_FILE_SUFFIXES = (
     "/.ssh/id_dsa",
 )
 
-VALID_PERMISSION_MODES = ("safe", "read_only", "full_auto")
+VALID_PERMISSION_MODES = ("safe", "read_only", "full_auto", "managed")
 
 
 def normalize_permission_mode(mode: Optional[str], default: str = "safe") -> str:

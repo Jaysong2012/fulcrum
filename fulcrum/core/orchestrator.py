@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import threading
 import time
 import uuid
@@ -41,6 +42,7 @@ from fulcrum.core.runtime import (
 from fulcrum.core.store import StateStore
 from fulcrum.core.tool_permissions import ToolPermissions
 from fulcrum.core.types import (
+    new_id,
     InboundMessage,
     OutboundMessage,
     SessionRecord,
@@ -92,6 +94,7 @@ class FulcrumKernel:
         self.reload_fields = ()
         self._launch_locks = collections.defaultdict(threading.RLock)
         self._worktree_lock = threading.RLock()
+        self._retired_workers = set()
         self._removing_worktrees = set()
         self._active_session_by_seat: Dict[str, SessionRecord] = {}
         self._pending_by_seat: Dict[str, Deque[Dict[str, Any]]] = collections.defaultdict(collections.deque)
@@ -115,7 +118,7 @@ class FulcrumKernel:
     def register_adapter(self, adapter: ChannelAdapter) -> None:
         self._adapters[adapter.name] = adapter
         if adapter.name not in self._deliveries:
-            self._deliveries[adapter.name] = ChannelDelivery(adapter.name)
+            self._deliveries[adapter.name] = ChannelDelivery(adapter.name, self.store, adapter.send_message)
 
     def start(self) -> None:
         if self._started:
@@ -132,8 +135,18 @@ class FulcrumKernel:
             self.tool_permissions.recover_interrupted()
             self.store.recover_interrupted_sessions()
             self.goals.recover_interrupted()
+            with self._dispatch_lock:
+                queued_ids = {c["pending_id"] for q in self._pending_by_seat.values() for c in q}
+                for chat in self.store.pending_chats():
+                    if chat["pending_id"] not in queued_ids:
+                        self._pending_by_seat[chat["seat_id"]].append(chat)
             for adapter in self._adapters.values():
                 adapter.start(self.handle_inbound)
+                if adapter.name != "web":
+                    self._deliveries[adapter.name].wake_outbox()
+            with self._dispatch_lock:
+                for seat_id in list(self._pending_by_seat):
+                    self._start_next_queued(seat_id)
             self.goals.start()
         except Exception:
             self.stop()
@@ -201,6 +214,15 @@ class FulcrumKernel:
         workspace = work_dir or self.config.workspace_for(seat)
         custom = seat.system_prompt or self._load_prompt_file(seat.system_prompt_file)
         builtin = self._builtin_prompt(seat, task_id, workspace, charter)
+        builtin += (
+            "\nWithin the owner's scope, decide and proceed quietly when the facts and the owner's criteria "
+            "settle the choice. Resolve routine uncertainties with the available evidence. "
+            "Pause the affected action when meaningful options still compete, a material fact is uncertain, "
+            "or the choice involves a risk the owner has not accepted. Explain the trade-off and your recommendation. "
+            "Bring reserved decisions and additional permissions to the owner through the assistant. "
+            "Never perform, delegate, or seek an override for a prohibited action. Continue with a permitted "
+            "alternative when it meets the goal, or report the blocker."
+        )
         if not custom:
             return builtin
         custom = custom.replace("{seat_name}", seat.name).replace("{task_id}", task_id)
@@ -227,14 +249,14 @@ class FulcrumKernel:
         return (
             f"You are [{seat.name}] (slot: {seat.id}, task_id: {task_id}) — {seat.role} "
             f"in the Fulcrum Multi-Agent OS (workspace: {workspace}).\n\n"
-            "Engineering Rules:\n"
-            "1. For read-only investigation, Q&A, log analysis, or docs, operate directly without creating git worktrees.\n"
+            "Work within the owner's requested scope using the tools available on this computer.\n"
+            "1. Work directly in the configured workspace for research, writing or other non-repository tasks.\n"
             "2. Before editing any git repository, create an isolated worktree via:\n"
             f"   `python3 -m fulcrum --config \"{self.config.config_path}\" worktree --task-id {task_id} --repo <repo_name> --branch feat/<name>`\n"
             "   Run edits and verification in the returned worktree_path. The current CLI process keeps its original cwd.\n"
             "   Never mutate the main workspace checkout or push directly to main/master.\n"
             "3. Never block waiting on interactive terminal prompts. If blocked on an ambiguous L2 trade-off, state verified facts and options clearly.\n"
-            "4. Never leak secrets or credentials. Report exact file paths, line numbers, test counts, and commit SHAs."
+            "4. Keep credentials private. Return the requested deliverable and cite sources, files or checks when relevant."
         )
 
     # ── Inbound Message Routing & 0-Token Commands ────────────────────────────
@@ -247,7 +269,12 @@ class FulcrumKernel:
         if not text:
             return {"ok": False, "error": "empty_message"}
 
+        chat = dict(seat_id=seat.id, prompt=text, source_adapter=msg.source, channel_id=msg.channel_id,
+                    reply_to=msg.message_id, owner_request=text if seat.is_chief and msg.is_owner else "",
+                    conversational=True, callback_chief=False, pending_id=msg.message_id)
+        command = msg.is_owner and text.startswith("/")
         inserted = self.store.append_message(
+            pending_chat=None if command else chat,
             message_id=msg.message_id,
             direction="in",
             source=msg.source,
@@ -305,18 +332,10 @@ class FulcrumKernel:
                         kind="error",
                     )
                 )
+                self.store.discard_chats([msg.message_id])
                 return {"ok": False, "error": "preflight_not_ready", "missing": pf["missing"]}
 
-        return self.submit_to_seat(
-            seat_id=seat.id,
-            prompt=text,
-            source_adapter=msg.source,
-            channel_id=msg.channel_id,
-            reply_to=msg.message_id,
-            owner_request=text if seat.is_chief and msg.is_owner else "",
-            conversational=True,
-            callback_chief=False,
-        )
+        return self.submit_to_seat(**chat)
 
     def _try_handle_slash_command(
         self, msg: InboundMessage, seat: AgentSeatConfig, text: str
@@ -324,6 +343,17 @@ class FulcrumKernel:
         return _commands.try_handle_slash_command(self, msg, seat, text)
 
     # ── Core Dispatch & 4-State Sticky Session Engine ─────────────────────────
+
+    def retire_removed_workers(self):
+        with self._dispatch_lock:
+            removed = self._retired_workers.copy()
+        for sid in removed:
+            with self._launch_locks[sid]:
+                with self._dispatch_lock:
+                    self._retired_workers.discard(sid)
+                    if self.config.get_seat(sid):
+                        continue
+                self.runtime.stop_seat(sid)
 
     def dispatch_decision_continuations(self) -> None:
         for item in self.store.pending_continuations():
@@ -350,6 +380,10 @@ class FulcrumKernel:
             if seat_id in self._active_session_by_seat or self._pending_by_seat.get(seat_id):
                 return False
         return not self.runtime.is_seat_busy(seat_id)
+
+    def _worktree_being_removed(self, path):
+        real = os.path.realpath(path)
+        return any(os.path.commonpath((root, real)) == root for root in self._removing_worktrees)
 
     def worktrees_for(self, seat: AgentSeatConfig) -> WorktreeManager:
         return WorktreeManager(self.config.workspace_for(seat), self.config.worktrees_root)
@@ -463,6 +497,7 @@ class FulcrumKernel:
         task_id: str = "",
         continuation_id: str = "",
         owner_request: str = "",
+        pending_id: str = "",
         _queued: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         seat = self.config.get_seat(seat_id)
@@ -477,6 +512,8 @@ class FulcrumKernel:
             if _queued is not None:
                 if not pending or pending[0] is not _queued:
                     return {"ok": False, "error": "queue_cancelled"}
+                if seat.id in self._active_session_by_seat:
+                    return {"ok": True, "mode": "pending"}
                 pending.popleft()
             if self.reload_requested.is_set():
                 return {"ok": False, "error": "reloading_configuration"}
@@ -492,19 +529,20 @@ class FulcrumKernel:
                 and effective_runtime_provider(self.config, seat) != "codex" and self.runtime.is_seat_busy(seat.id)
             )
             if (active_rec and not can_inject) or (pending and _queued is None):
-                pending.append(
-                    {
-                        "seat_id": seat.id,
-                        "prompt": prompt,
-                        "source_adapter": source_adapter,
-                        "channel_id": ch,
-                        "reply_to": reply_to,
-                        "conversational": conversational,
-                        "callback_chief": callback_chief,
-                        "task_id": task_id,
-                        "owner_request": owner_request,
-                    }
-                )
+                entry = {
+                    "seat_id": seat.id,
+                    "prompt": prompt,
+                    "source_adapter": source_adapter,
+                    "channel_id": ch,
+                    "reply_to": reply_to,
+                    "conversational": conversational,
+                    "callback_chief": callback_chief,
+                    "task_id": task_id,
+                    "owner_request": owner_request,
+                    "pending_id": pending_id or new_id("queued"),
+                }
+                self.store.save_pending_chat(entry)
+                pending.append(entry)
                 qlen = len(pending)
                 self.event_bus.publish("seat.updated", self.seat_snapshot(seat.id))
                 self._emit_outbound(
@@ -545,7 +583,7 @@ class FulcrumKernel:
                     before_message_id=reply_to,
                 )
             paths = [w["worktree_path"] for w in session.worktrees.values()] or [self.config.workspace_for(seat)]
-            if self._removing_worktrees.intersection(paths):
+            if any(self._worktree_being_removed(path) for path in paths):
                 return {"ok": False, "error": "worktree_cleanup_in_progress"}
             session.status = "running"
             session.source_adapter = source_adapter
@@ -553,7 +591,7 @@ class FulcrumKernel:
             session.callback_chief = callback_chief or session.callback_chief
             session.last_step = f"Processing: {prompt[:60]}"
             session.updated_at = time.time()
-            self.store.upsert_session(session, continuation_id=continuation_id)
+            self.store.upsert_session(session, continuation_id=continuation_id, pending_chat=pending_id)
             self._active_session_by_seat[seat.id] = session
 
         final_prompt = f"{carryover}{prompt}" if carryover else prompt
@@ -642,14 +680,14 @@ class FulcrumKernel:
             worktrees={},
         )
         previous = self.store.get_session(task_id) if planner else None
-        if previous and previous.channel_id == goal_id and previous.status in ("done", "warm_standby"):
+        if previous and not previous.sticky_closed and previous.channel_id == goal_id and previous.status in ("done", "warm_standby"):
             session.session_id = previous.session_id
             session.initialized = previous.initialized
             session.turn_count = previous.turn_count
             session.created_at = previous.created_at
             session.last_result_preview = previous.last_result_preview
         self.store.upsert_session(session)
-        self._active_session_by_seat[seat.id] = session
+        self._active_session_by_seat[session.execution_slot] = session
         self._goal_callbacks[task_id] = finished
         return session
 
@@ -658,10 +696,10 @@ class FulcrumKernel:
 
     def abort_reserved_goal_turn(self, seat_id: str, session: SessionRecord, error_text: str) -> None:
         with self._dispatch_lock:
-            cur_active = self._active_session_by_seat.get(seat_id)
+            cur_active = self._active_session_by_seat.get(session.execution_slot)
             if cur_active is not session or session.status == "interrupted":
                 return
-            self._active_session_by_seat.pop(seat_id, None)
+            self._active_session_by_seat.pop(session.execution_slot, None)
             session.status = "failed"
             session.last_step = f"Failed: {error_text[:70]}"
             session.updated_at = time.time()
@@ -675,7 +713,7 @@ class FulcrumKernel:
     def _start_next_queued(self, seat_id: str) -> None:
         # Keep the head reserved until its thread holds the dispatch lock. Stop can still cancel it.
         pending = self._pending_by_seat[seat_id]
-        if pending and not self._closing:
+        if pending and not self._closing and seat_id not in self._active_session_by_seat:
             head = pending[0]
             threading.Thread(target=self._dispatch_queued, kwargs={"head": head},
                              daemon=True, name=f"fulcrum-drain-{seat_id}").start()
@@ -689,6 +727,10 @@ class FulcrumKernel:
             return
         # A failure before reservation has no completion callback to release the following message.
         if "task_id" not in result:
+            self._emit_outbound(OutboundMessage(target_adapter=head["source_adapter"], channel_id=head["channel_id"],
+                seat_id=head["seat_id"], seat_name=head["seat_id"], reply_to=head.get("reply_to", ""),
+                kind="error", text="排队请求未能执行：" + str(result.get("error", ""))))
+            self.store.discard_chats([head["pending_id"]])
             with self._dispatch_lock:
                 if not self._closing and head["seat_id"] not in self._active_session_by_seat:
                     self._start_next_queued(head["seat_id"])
@@ -711,15 +753,31 @@ class FulcrumKernel:
         charter: str = "",
         owner_request: str = "",
     ) -> Dict[str, Any]:
+        last_checkpoint = 0.0
+
         def _on_event(ev: StreamEvent) -> None:
-            with self._dispatch_lock:
-                if (self._closing or self._active_session_by_seat.get(seat.id) is not session
-                        or session.status == "interrupted"):
-                    return
-                session.last_step = ev.summary[:100]
-                session.updated_at = time.time()
-                self.store.upsert_session(session)
-            self.store.append_stream_event(ev)
+            nonlocal last_checkpoint
+            if self._closing or self._active_session_by_seat.get(session.execution_slot) is not session:
+                return
+            now = time.monotonic()
+            checkpoint = now - last_checkpoint >= 1
+            if checkpoint:
+                with self._dispatch_lock:
+                    if (self._active_session_by_seat.get(session.execution_slot) is not session
+                            or session.status == "interrupted"):
+                        return
+                    session.last_step = ev.summary[:100]
+                    session.updated_at = ev.timestamp
+                    last_checkpoint = now
+            if ev.kind == "tool_result" and session.source_adapter == "kernel":
+                ev.detail["workspace"] = work_dir
+                if session.worktrees and ev.detail.get("command"):
+                    try:
+                        ev.detail["commit"] = self.worktrees.observed_revision(work_dir)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+            self.store.append_stream_event(ev, checkpoint=checkpoint,
+                                          goal_id=session.channel_id if session.source_adapter == "kernel" else "")
             self.event_bus.publish("stream.event", ev.to_dict())
             if ev.kind == "l3_match":
                 self.decisions.log_l1(title=ev.summary, action="Claude PreToolUse policy matched proposed tool",
@@ -734,29 +792,19 @@ class FulcrumKernel:
                     seat_id=seat.id,
                     level="L3",
                 )
-                if session.source_adapter != "kernel":
-                    self.decisions.ask_l2(
-                        title=f"🛑 L3 Guardrail Blocked: {rule_id}",
-                        question=f"{seat.name} attempted a blocked command during `{session.task_id}`:\n`{snippet}`\nHow should we proceed?",
-                        recommend="Abort the dangerous command and instruct the agent to take a safe alternative path.",
-                        alternatives="Run the command manually after verifying impact.",
-                        context=f"Seat: {seat.name} ({seat.id}) · Task: {session.task_id}",
-                        source_task_id=session.task_id,
-                        source_seat=seat.id,
-                    )
             for adapter in self._adapters.values():
                 self._deliveries[adapter.name].submit(adapter.on_stream_event, ev, telemetry=True)
 
         def _on_complete(done_session: SessionRecord, final_text: str, is_error: bool) -> None:
             with self._dispatch_lock:
-                if (self._closing or self._active_session_by_seat.get(seat.id) is not done_session
+                if (self._closing or self._active_session_by_seat.get(session.execution_slot) is not done_session
                         or (done_session.source_adapter == "kernel" and done_session.task_id not in self._goal_callbacks)):
                     return
                 try:
                     callback, goal_callback, safe_text = _finish_turn(done_session, final_text, is_error)
                 finally:
-                    if self._active_session_by_seat.get(seat.id) is done_session:
-                        self._active_session_by_seat.pop(seat.id)
+                    if self._active_session_by_seat.get(session.execution_slot) is done_session:
+                        self._active_session_by_seat.pop(session.execution_slot)
                         self._start_next_queued(seat.id)
                     self.event_bus.publish("seat.updated", self.seat_snapshot(seat.id))
             if goal_callback:
@@ -771,7 +819,16 @@ class FulcrumKernel:
                     return "创建委托需要来自用户的请求。"
                 request_id = hashlib.sha256(json.dumps([done_session.source_adapter,
                     done_session.channel_id, reply_to]).encode()).hexdigest() if reply_to else ""
-                goal = self.goals.create(owner_request, source=done_session.source_adapter,
+                history = self.store.list_messages(seat.id, done_session.channel_id, 24,
+                    source=done_session.source_adapter, before=reply_to)
+                context = []
+                for message in history:
+                    if message["direction"] == "in" and message["text"].strip() in ("/new", "/clear", "/reset"):
+                        context.clear()
+                    elif message["kind"] == "reply":
+                        quoted = redact_secrets(message["text"][:2000], collect_runtime_secrets(self.config))
+                        context.append({"direction": message["direction"], "text": quoted})
+                goal = self.goals.create(owner_request, conversation=context, source=done_session.source_adapter,
                                          channel_id=done_session.channel_id, request_id=request_id)
                 return ("我来处理，完成后在这里告诉你。" if done_session.source_adapter == "web" else
                         f"已创建委托 `{goal['id']}`，助理将按你的原始要求执行。")
@@ -814,7 +871,7 @@ class FulcrumKernel:
                 try:
                     safe_text = _chief_chat_reply(done_session, safe_text, reply_metadata)
                 except (KeyError, ValueError, OSError) as exc:
-                    safe_text, is_error = redact_secrets(str(exc), collect_runtime_secrets(self.config)), True
+                    safe_text = "这项请求未执行。" + redact_secrets(str(exc), collect_runtime_secrets(self.config))
                 except Exception as exc:
                     safe_text, is_error = f"处理助理回复时遇到异常（{type(exc).__name__}）。请核对执行记录。", True
             if is_error:
@@ -864,7 +921,7 @@ class FulcrumKernel:
                         f"❌ [Worker Failed Callback] {seat.name} FAILED on task `{done_session.task_id}` "
                         f"(`{done_session.title}`, status: `failed`).\n"
                         "CRITICAL: Do NOT treat this work order as completed or advance dependent steps. "
-                        "Inspect the error below, either retry/reassign to another engineer or escalate to the owner as an L2 decision:\n\n"
+                        "Inspect the error below, either retry/reassign to another worker or escalate to the owner as an L2 decision:\n\n"
                         f"{safe_text[:2500]}"
                     )
                 else:
@@ -896,9 +953,9 @@ class FulcrumKernel:
                         public_value("", config_document(self.config)), ensure_ascii=False)
             with self._launch_locks[seat.id]:
                 with self._dispatch_lock:
-                    if work_dir in self._removing_worktrees:
+                    if self._worktree_being_removed(work_dir):
                         raise ValueError("Worktree cleanup in progress")
-                    if (self._closing or self._active_session_by_seat.get(seat.id) is not session
+                    if (self._closing or self._active_session_by_seat.get(session.execution_slot) is not session
                             or (session.source_adapter == "kernel" and session.task_id not in self._goal_callbacks)):
                         return {"ok": False, "error": "session_cancelled", "task_id": session.task_id}
                 mode = self.runtime.submit(
@@ -929,21 +986,29 @@ class FulcrumKernel:
         seat_id = session.seat_id
         with self._launch_locks[seat_id]:
             with self._dispatch_lock:
-                if self._active_session_by_seat.get(seat_id) is not session:
+                if self._active_session_by_seat.get(session.execution_slot) is not session:
                     return
-                self._active_session_by_seat.pop(seat_id)
+                self._active_session_by_seat.pop(session.execution_slot)
                 # A reader may have completed while pause waited for submit to register.
                 session.status = "interrupted"
                 self.store.upsert_session(session)
                 self._start_next_queued(seat_id)
-            self.runtime.stop_seat(seat_id)
+            self.runtime.stop_seat(session.execution_slot)
         self.event_bus.publish("seat.updated", self.seat_snapshot(seat_id))
 
     def stop_seat(self, seat_id: str) -> bool:
         with self._dispatch_lock:
             active = self._active_session_by_seat.get(seat_id)
+            planners = [s for s in self._active_session_by_seat.values()
+                        if s.seat_id == seat_id and s.execution_slot != seat_id]
             queued = bool(self._pending_by_seat[seat_id])
+            self.store.discard_chats(entry["pending_id"] for entry in self._pending_by_seat[seat_id])
             self._pending_by_seat[seat_id].clear()
+        for planner in planners:
+            try:
+                self.goals.pause(planner.channel_id)
+            except ValueError:
+                pass  # Finished concurrently.
         if active and active.source_adapter == "kernel":
             self.goals.pause(active.channel_id)
             return True
@@ -951,14 +1016,14 @@ class FulcrumKernel:
             with self._dispatch_lock:
                 self._active_session_by_seat.pop(seat_id, None)
                 for rec in self.store.list_sessions(seat_id=seat_id, limit=3):
-                    if rec.status in ("starting", "running", "warm_standby"):
+                    if rec.execution_slot == seat_id and rec.status in ("starting", "running", "warm_standby"):
                         rec.status = "stopped"
                         rec.last_step = "Stopped by owner"
                         rec.updated_at = time.time()
                         self.store.upsert_session(rec)
             stopped = self.runtime.stop_seat(seat_id)
         self.event_bus.publish("seat.updated", self.seat_snapshot(seat_id))
-        return stopped or active is not None or queued
+        return stopped or active is not None or queued or bool(planners)
 
     def reset_seat_session(self, seat_id: str, channel_id: str = "", *, source: str = "") -> None:
         if not source:
@@ -1020,7 +1085,7 @@ class FulcrumKernel:
             wt_map = rec.worktrees if rec else {}
             if not wt_map:
                 wt_map = {item["repo"]: item for item in self.worktrees.list_worktrees() if item["task_id"] == task_id}
-            paths = {info["worktree_path"] for info in wt_map.values()}
+            paths = {os.path.realpath(info["worktree_path"]) for info in wt_map.values()}
             with self._dispatch_lock:
                 # CLI-attached worktrees can be newer in SQLite than in the live runtime's session.
                 active = self.store.active_sessions() + list(self._active_session_by_seat.values())
@@ -1029,7 +1094,7 @@ class FulcrumKernel:
                     in_use = {w["worktree_path"] for w in session.worktrees.values()}
                     if seat:
                         in_use.add(self.config.workspace_for(seat))
-                    if task_id == session.task_id or paths.intersection(in_use):
+                    if task_id == session.task_id or any(os.path.commonpath((p, os.path.realpath(u))) == p for p in paths for u in in_use):
                         raise RuntimeError("任务正在使用工作树，请先暂停任务或等它执行完毕。")
                 self._removing_worktrees.update(paths)
             try:
@@ -1064,6 +1129,8 @@ class FulcrumKernel:
         recent = self.store.list_sessions(seat_id=seat.id, limit=1)
         latest = recent[0] if recent else None
         needs_attention = bool(not busy and latest and latest.status in ("failed", "interrupted"))
+        with self._dispatch_lock:
+            busy = busy or any(rec.seat_id == seat_id for rec in self._active_session_by_seat.values())
         state = "running" if busy else ("failed" if needs_attention else ("warm_standby" if warm else "idle"))
         with self._dispatch_lock:
             qlen = len(self._pending_by_seat.get(seat.id) or ())
@@ -1100,7 +1167,16 @@ class FulcrumKernel:
         )
 
     def resolve_decision(self, decision_id, *, private=None, **answer):
-        return self.config_service.resolve_decision(decision_id, private=private, **answer)
+        item = self.store.get_decision(decision_id)
+        if not item:
+            raise KeyError(decision_id)
+        for link in item.links:
+            if link.get("kind") == "config_change":
+                return self.config_service.resolve_config_decision(item, link, private=private, **answer)
+            if link.get("kind") == "tool_permission":
+                with self._dispatch_lock:
+                    return self.tool_permissions.resolve(item, answer)
+        return self.decisions.resolve_l2(decision_id, **answer)
 
     def update_settings(self, **kwargs) -> Dict[str, Any]:
         return self.config_service.update_settings(**kwargs)
@@ -1134,7 +1210,7 @@ class FulcrumKernel:
     # ── Outbound Broadcast Helpers ────────────────────────────────────────────
 
     def _emit_outbound(self, msg: OutboundMessage, internal: bool = False) -> None:
-        if self.store.append_outbound(msg) and not internal:
+        if self.store.append_outbound(msg, deliver=not internal) and not internal:
             self._publish_outbound(msg)
 
     def _publish_outbound(self, msg: OutboundMessage) -> None:
@@ -1143,7 +1219,10 @@ class FulcrumKernel:
         self.event_bus.publish("message.outbound", msg.to_dict())
         adapter = self._adapters.get(msg.target_adapter)
         if adapter:
-            self._deliveries[adapter.name].submit(adapter.send_message, msg)
+            if adapter.name == "web":
+                self._deliveries[adapter.name].submit(adapter.send_message, msg)
+            else:
+                self._deliveries[adapter.name].wake_outbox()
 
     def _broadcast_decision(self, envelope: Dict[str, Any]) -> None:
         kind = envelope.get("topic", "decision.created")

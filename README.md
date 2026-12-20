@@ -4,9 +4,9 @@ English · [简体中文](README.zh-CN.md)
 
 > “Give me a fulcrum, and I shall move the world.”
 
-Fulcrum is a **Personal Chief-of-Staff Agent Kernel** built on top of local Coding CLIs (Claude Code and Codex). Individual coding agents are already capable; the real bottleneck has shifted to **human attention**—juggling terminal tabs, copying context across steps, and babysitting prompts. Fulcrum replaces terminal micromanagement with **Exception-Driven Delegation**: you state the objective and authority boundary; your assistant decomposes work, assigns specialized seats, carries code changes forward across sequential worktree batches, handles recoverable setbacks, and verifies deliverables quietly (L1). It contacts you proactively only for genuine owner decisions or additional authorization (L2), and applies L3 safety checks to recognized risky commands and sensitive paths.
+Fulcrum lets you delegate work on your computer to a personal assistant. You provide a goal, the material it can use and the decisions you want to keep. The assistant coordinates the work using the tools available to your local Claude Code or Codex, follows up across turns and returns the result to the original conversation. A deliverable can be a written answer, a file or an action completed on your behalf.
 
-For example, you might ask, “Check that the client and server can ship together. Fix any compatibility issues and ask me before releasing.” The assistant can assign the investigations, coordinate interface changes on a shared goal feature branch, and arrange an integration test. You retain the release decision and can ask for progress at any time via Web, CLI, or chat.
+For example, “Compare these three supplier quotes. I need delivery by Monday. Give me a recommendation and ask me before placing an order.” If only one supplier meets the deadline, the assistant recommends it directly. If meeting the deadline would exceed your budget, it explains the price and delivery trade-off and asks you to choose. The assistant must stop any action you have forbidden.
 
 The built-in Web interface provides local setup, assistant chat and execution history, and the kernel natively handles channel-agnostic delegation and sign-off commands (`/goal`, `/goals`, `/approve`, `/reject`). Any attached IM `ChannelAdapter` (such as future WeChat or Feishu plugins) automatically inherits deduplicated decision cards, in-chat sign-off, and completion delivery backed by the workstation kernel.
 
@@ -55,7 +55,7 @@ The CLI checks `--config` first, followed by `FULCRUM_CONFIG`, an existing `./co
 
 ### Customize the assistant
 
-Configure each seat in Web settings or under `fleet.chief` and `fleet.workers[]`. Use `system_prompt` to add a specialty, working preferences or a reporting format. An empty inline field selects `system_prompt_file`. Leaving both empty uses the built-in prompt alone. Both sources accept `{seat_name}` and `{task_id}`. Every composed prompt retains the seat identity, effective workspace and full rules for that mode, including assistant delegation and authorization, work-order reporting or standalone engineering instructions. Kernel rules take precedence when instructions conflict.
+Configure each seat in Web settings or under `fleet.chief` and `fleet.workers[]`. Use `system_prompt` to add a specialty, working preferences or a reporting format. An empty inline field selects `system_prompt_file`. Leaving both empty uses the built-in prompt alone. Both sources accept `{seat_name}` and `{task_id}`. Every composed prompt retains the seat identity, effective workspace and full rules for that mode, including assistant delegation and authorization, work-order reporting or instructions for direct conversations with a worker. Kernel rules take precedence when instructions conflict.
 
 Set `workspace` on a seat to override the global `workspace_root`. Work orders accept a repository name under the seat or global workspace, or an absolute Git checkout path. The service account needs permission to create branches and worktrees in that repository. Seats can use different CLIs. [Assistant kernel design and capability inventory (Chinese)](docs/ASSISTANT_KERNEL.zh-CN.md)
 
@@ -66,8 +66,8 @@ With the server running (`python3 -m fulcrum serve`), you can delegate a durable
 ```sh
 # Recommended: delegate a durable goal managed end-to-end by your personal assistant
 python3 -m fulcrum goal create \
-  --brief "Audit test coverage in my-repo and add tests for critical gaps" \
-  --boundary "Edit tests and run the suite on an isolated branch; ask before merging"
+  --brief "Compare the supplier quotes in my workspace and write a recommendation" \
+  --boundary "Read the quotes and prepare a draft. Ask me before contacting a supplier."
 
 python3 -m fulcrum goal list
 
@@ -83,7 +83,7 @@ Within a delegated goal, sequential tasks targeting the same repository automati
 
 | Component | Current behavior |
 | --- | --- |
-| Seats and channels | Each worker can have its own role, runtime, permission mode and preferred gateway. Conversations are matched by seat and channel ID. A message for a different channel queues in memory when its seat is busy. Use distinct channel IDs across adapters. |
+| Seats and channels | Each worker can have its own role, runtime, permission mode and preferred gateway. Conversations are matched by seat and channel ID. A message for a different channel queues in SQLite when its seat is busy. Use distinct channel IDs across adapters. |
 | Claude Code | On worker seats the runtime can inject a same-session follow-up into a running process, keep it warm after a conversational turn (five minutes by default), and resume a saved session. The default reuse window is 90 minutes, with rotation at 35 turns or 4 MB of Claude session history. |
 | Codex CLI | Each turn sends its prompt on stdin to `codex exec --json`. Chats and goal planners resume their own threads. The kernel supplies current goal state on each planning turn and refreshes the status snapshot on each assistant chat turn. |
 | Gateways | The cockpit can add, edit, reorder, pin and probe gateways. In automatic mode, recognized errors can put a gateway on cooldown and trigger one failover retry for the turn. The Claude driver also checks for known quota messages in otherwise successful responses. |
@@ -95,6 +95,8 @@ The assistant can turn an owner's chat message into a durable goal without shell
 Each gateway stores its native protocols in `protocols`, for example `["messages", "responses"]`. With both selected, enter the shared API root (optionally ending in `/v1`) and a model available through both protocols. The clients use `/v1/messages` and `/v1/responses` under that root. If the gateway uses separate prefixes or model IDs, add two single-protocol entries. For Responses alone, enter the API prefix to which Codex appends `/responses`. To use Codex on one seat, ask the assistant “Switch worker B to Codex”. Chat Completions is deferred until a native CLI supports it. Legacy gateway `provider` values remain readable. Automatic failover uses compatible endpoints. Older configurations infer the protocol from seat pins, recognizable model names, then the default runtime. HTTP 404 or 405 on the model listing establishes reachability. A completed model turn verifies inference.
 
 The default `full_auto` mode passes `--dangerously-skip-permissions` to Claude Code and `--dangerously-bypass-approvals-and-sandbox` to Codex. Choose `safe` or `read_only` globally or per seat in advanced settings. Claude Code 2.1.353 rejects its skip-permissions flag under root. The dedicated service account can use full-auto mode.
+
+Choose `managed` in advanced settings to use the local CLI’s native permissions. Claude Code can send a tool permission request to the original conversation. Codex runs through non-interactive `codex exec`. The tool permission card is currently available for Claude. For decisions you reserved in the goal, Fulcrum records your answer and returns it to the assistant to continue the work.
 
 Claude's `safe` mode preapproves specific common verification commands, including `git status`, `pytest -q`, `python3 -m unittest discover -s tests` and `npm test`. Running tests executes the workspace's code. When Claude requests permission for a tool, the original conversation shows its input. Your answer applies once to the waiting CLI call. Cancellation or restart expires the request. Read-only seats keep Bash disabled.
 
@@ -136,7 +138,7 @@ To load the example when starting from the repository root, include this fragmen
 ## Operational limits
 
 - Each session retains two raw CLI event segments of up to 4 MiB each. Conversations, goals, decisions, audits and complete reports are retained. To archive an installation, stop the kernel and back up its data directory, repositories and any external worktrees. A new data directory can hold the next period of activity.
-- **Restart recovery.** Goals and pending requests persist in SQLite. A step interrupted during execution requires inspection before resuming. The temporary queue for direct seat chat is in memory.
+- **Restart recovery.** Goals and pending requests persist in SQLite. A step interrupted during execution requires inspection before resuming. Queued seat chats resume from SQLite after restart.
 - **Permissions and logs.** An authorization answer preserves the configured CLI sandbox. Claude’s PreToolUse hook denies matching calls before execution and returns feedback to the model. Codex monitoring reacts to CLI events and an operation may already have started. These checks cover recognized patterns. Filesystem and process isolation depend on the CLI sandbox and OS permissions. With guardrails enabled Fulcrum filters recognized secrets from its transcripts and stderr logs. Model clients and repositories manage their own files.
 
 ## Tests and roadmap

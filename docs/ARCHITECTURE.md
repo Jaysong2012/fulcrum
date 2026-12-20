@@ -2,9 +2,9 @@
 
 ## 1. Design Philosophy: Personal Chief-of-Staff Kernel
 
-As local coding CLIs become capable autonomous executors, the primary bottleneck shifts from single-agent competence to **human attention**. Fulcrum is an Agent Kernel built around three architectural bets:
+Claude Code and Codex execute work using the tools and accounts available on the workstation. Fulcrum coordinates the goal across turns and conversations.
 
-1. **Exception-Driven Delegation over Terminal Babysitting.** The owner delegates an objective and authority boundary to a personal assistant (`fleet.chief`). Within that scope, the assistant decomposes work, assigns specialized seats, carries repository changes forward across sequential batches (`feat/<goal_id>`), handles recoverable failures, and verifies deliverables quietly (L1). It interrupts the owner only for reserved decisions or additional authorization (L2 Inbox Zero), with L3 checks for recognized high-risk actions.
+1. **Exception-Driven Delegation.** The owner gives the assistant (`fleet.chief`) an objective and the scope of its authority. The assistant assigns work, handles recoverable failures and delivers the requested result. When a choice belongs to the owner, the kernel records the answer and resumes the same goal. A text deliverable can go directly to the original conversation. The owner can also request a file or specify a command that must succeed.
 2. **BYO-CLI + BYO-Gateway.** Rather than re-implementing agent tool loops, Fulcrum schedules native Claude Code and OpenAI Codex CLI processes directly—inheriting their sandboxes, prompt caching, and native tools—while adding an ordered N-gateway failover pool that absorbs rate limits, hourly quota walls, and disguised HTTP 200 quota banners.
 3. **One Durable Kernel, Pluggable Channels.** SQLite in WAL mode stores goal state, worktree references, decisions, and undelivered decision continuations. Worker reports live under `~/.fulcrum/reports/<job_id>/report.md`. Web is the loopback-only interface for setup, assistant chat and execution history; any `ChannelAdapter` (such as future WeChat or Feishu mobile integrations) automatically gains `/goal`, `/goals`, `/approve`, `/reject`, deduplicated L2 prompts, and final delivery notifications without duplicating orchestration logic. [Goal state machine and capability inventory (Chinese)](ASSISTANT_KERNEL.zh-CN.md)
 
@@ -44,7 +44,7 @@ As local coding CLIs become capable autonomous executors, the primary bottleneck
 The diagram uses the default time and size limits.
 
 - **Work orders.** A dispatched task has `conversational=False`. A chat arriving while that task is busy queues on the seat. Follow-ups to a running session with attached worktrees also queue so an active CLI can finish in its original directory. The next turn uses the bound worktree.
-- Outbound adapter calls run in order on a dedicated thread per channel. A goal’s decision card and its chat message commit in one SQLite transaction. A terminal goal and its delivery message also commit together. Web can recover both from history after a restart. External adapter delivery uses an in-memory queue. A slow transport can delay its own deliveries. Live telemetry can be dropped under backlog.
+- Outbound adapter calls run in order on a dedicated thread per channel. A goal’s decision card and its chat message commit in one SQLite transaction. A terminal goal and its delivery message also commit together. Web can recover both from history after a restart. External delivery uses a SQLite outbox, with ordered retries after send failures and restarts. Adapters should deduplicate using the outbound message ID. A slow transport can delay its own deliveries. Live telemetry can be dropped under backlog.
 - **Channel matching.** SQLite finds the latest session for the seat, adapter, channel ID and conversation type. A chat `/new` seals that conversation. Adapters should supply globally unique message IDs so a repeated delivery can be acknowledged without repeating the command.
 - **Follow-ups.** When a Claude result supplies `queued_turn_count`, the driver uses it to update the number of in-flight turns. Codex queues follow-ups and attempts to resume using the saved thread ID.
 
@@ -68,8 +68,8 @@ Each gateway declares the native protocols it serves in `protocols`. Messages ma
 | Tier | Scope | Channel Projection |
 |---|---|---|
 | **L1 audit** | An agent or operator records an action and its rationale | Stored in `audit_logs` and exposed to the cockpit and adapter hooks |
-| **L2 decision** | An agent or operator requests a decision, for example before a deployment | Listed in the cockpit and `/todo`. Resolving it saves the decision and an audit entry |
-| **L3 guardrails** | Claude PreToolUse denies matching tool calls and feeds the reason back to the model. Codex stream monitoring observes reported operations. Native permissions and OS sandboxing determine isolation | The kernel records an L3 audit, scrubs recognized secrets from transcripts/logs, returns goal worker failures to the assistant, and escalates standalone sessions terminated by the Codex monitor to L2 |
+| **L2 decision** | The assistant pauses for material trade-offs, unresolved uncertainty, unaccepted risk, a reserved decision or extra authority | The owner receives the question with a recommendation. Resolving it records the answer and resumes the goal within that scope |
+| **L3 guardrails** | Claude PreToolUse denies matching calls. Codex stops the process when it observes a matching event, which can arrive after the operation started | The kernel records the stop and its reason. A worker reports the blocker to the assistant, which can pursue a permitted alternative |
 
 ---
 

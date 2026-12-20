@@ -237,6 +237,11 @@
           ${task.report_path ? `<div class="goal-text muted">归档报告 <code>${escapeHtml(task.report_path)}</code></div>` : ""}
         </li>`).join("");
       const notes = (goal.notes || []).map((n) => `<li>用户补充 · ${escapeHtml(n.text)}</li>`).join("");
+      const records = (goal.evidence_records || []).map((r) => {
+        const label = r.command || r.tool || r.report || r.job || r.file || r.decision_id || r.settings;
+        const exit = r.exit_code == null ? "" : ` (exit=${r.exit_code})`;
+        return label ? `<li>${escapeHtml(label + exit)}</li>` : "";
+      }).join("");
       const decisions = goal.decisions.map((d) => `
         <li><strong>${d.kind === "authorization" ? "授权" : "决策"} · ${escapeHtml(d.question)}</strong>
           <div class="goal-text">${escapeHtml(d.resolution || d.recommend)}</div></li>`).join("");
@@ -244,10 +249,11 @@
         <header><strong>${escapeHtml(goal.brief)}</strong><span class="pill">${escapeHtml(goalStates[goal.status])}</span></header>
         ${goal.boundary ? `<p class="muted">授权范围 · ${escapeHtml(goal.boundary)}</p>` : ""}
         ${goal.result ? `<div class="goal-text">${renderRichText(goal.result)}</div>` : ""}
-        ${goal.evidence ? `<p class="goal-text"><strong>验收依据</strong>　${escapeHtml(goal.evidence)}</p>` : ""}
-        ${tasks || decisions || notes ? `<details data-id="${escapeHtml(goal.id)}" ${expanded.has(goal.id) ? "open" : ""}>
+        ${goal.evidence ? `<p class="goal-text"><strong>助理说明</strong>　${escapeHtml(goal.evidence)}</p>` : ""}
+        ${tasks || decisions || notes || records ? `<details data-id="${escapeHtml(goal.id)}" ${expanded.has(goal.id) ? "open" : ""}>
           <summary>执行记录 · ${goal.tasks.length} 个工单，${goal.decisions.length} 个请求</summary>
-          <ul>${notes}${tasks}${decisions}</ul></details>` : ""}
+          <ul>${notes}${tasks}${decisions}</ul>
+          ${records ? `<strong>交付关联记录</strong><ul>${records}</ul>` : ""}</details>` : ""}
         <footer><small>${escapeHtml(goal.id)} · ${fmtTime(goal.updated_at)}</small>
           ${goal.status !== "rejected" ? '<button class="btn-sm" data-goal-action="notes">补充要求</button>' : ""}
           ${request ? `<button class="btn-sm btn-warn" data-request="${escapeHtml(request.id)}">处理请求</button>` : ""}
@@ -569,8 +575,8 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
     for (let i = 0; i < n; i++) {
       const cur = (existingWorkers && existingWorkers[i]) || {
         id: labels[i] || `W${i + 1}`,
-        name: `Engineer ${labels[i] || i + 1}`,
-        role: "Full-stack autonomous software engineer",
+        name: `Worker ${labels[i] || i + 1}`,
+        role: "Complete the assigned task using the tools available on this computer",
         runtime_provider: "",
         permission_mode: "",
         gateway_id: "",
@@ -587,6 +593,7 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
           </select>
           <select class="w-perm">
             <option value="" ${!cur.permission_mode ? "selected" : ""}>Perm: Default</option>
+            <option value="managed" ${cur.permission_mode === "managed" ? "selected" : ""}>受管委托（CLI 原生权限）</option>
             <option value="safe" ${cur.permission_mode === "safe" ? "selected" : ""}>🛡️ Safe</option>
             <option value="read_only" ${cur.permission_mode === "read_only" ? "selected" : ""}>👀 Read-Only</option>
             <option value="full_auto" ${cur.permission_mode === "full_auto" ? "selected" : ""}>⚠️ Full-Auto</option>

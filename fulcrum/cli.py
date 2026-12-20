@@ -371,7 +371,7 @@ def cmd_goal(args: argparse.Namespace) -> int:
             cfg,
             "POST",
             "/api/goals",
-            {"brief": args.brief, "boundary": args.boundary, "request_id": args.request_id},
+            {"brief": args.brief, "boundary": args.boundary, "request_id": args.request_id, "required_checks": args.require_check},
         )
         if res is None:
             print("Fulcrum server is not running. Start it with `python3 -m fulcrum serve`.", file=sys.stderr)
@@ -489,6 +489,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_gcreate = gsub.add_parser("create", help="Delegate a new goal to the personal assistant")
     p_gcreate.add_argument("--brief", required=True)
     p_gcreate.add_argument("--boundary", default="")
+    p_gcreate.add_argument("--require-check", action="append", help="Require a successful observed command (repeatable)")
     p_gcreate.add_argument("--request-id", default="")
     p_gcreate.set_defaults(func=cmd_goal)
 
@@ -506,7 +507,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_gresume.add_argument("goal_id")
     p_gresume.set_defaults(func=cmd_goal)
 
-    p_dp = sub.add_parser("dispatch", help="Dispatch an isolated work order to an idle engineer")
+    p_dp = sub.add_parser("dispatch", help="Dispatch a work order to an idle worker")
     p_dp.add_argument("--worker", default="auto", help="auto | A | B | C")
     p_dp.add_argument("--task-id", default="")
     p_dp.add_argument("--title", required=True)

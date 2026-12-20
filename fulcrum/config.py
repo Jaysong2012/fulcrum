@@ -17,6 +17,7 @@ from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit
 
 DEFAULT_PERMISSION_MODE = "full_auto"
+DEFAULT_WORKER_ROLE = "Complete the assigned task using the tools available on this computer"
 _ENV_REF_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
@@ -116,8 +117,8 @@ def build_workers_by_count(
             out.append(
                 AgentSeatConfig(
                     id=wid,
-                    name=f"Engineer {wid}",
-                    role="Full-stack autonomous software engineer",
+                    name=f"Worker {wid}",
+                    role=DEFAULT_WORKER_ROLE,
                     is_chief=False,
                 )
             )
@@ -154,9 +155,7 @@ def default_config_dict() -> Dict[str, Any]:
                 "system_prompt_file": "",
             },
             "workers": [
-                {"id": "A", "name": "Engineer A", "role": "Full-stack autonomous software engineer"},
-                {"id": "B", "name": "Engineer B", "role": "Full-stack autonomous software engineer"},
-                {"id": "C", "name": "Engineer C", "role": "Full-stack autonomous software engineer"},
+                {"id": wid, "name": f"Worker {wid}", "role": DEFAULT_WORKER_ROLE} for wid in ("A", "B", "C")
             ],
         },
         "gateways": {
@@ -207,7 +206,7 @@ class AgentSeatConfig:
     system_prompt_file: str = ""
     runtime_provider: str = ""  # "" = inherit global | "claude-code" | "codex"
     gateway_id: str = ""        # "" = global failover pool | specific preferred gateway id
-    permission_mode: str = ""   # "" = inherit global | "safe" | "read_only" | "full_auto"
+    permission_mode: str = ""   # "" = inherit global | "managed" | "safe" | "read_only" | "full_auto"
 
     workspace: str = ""
     system_prompt: str = ""
@@ -575,8 +574,8 @@ def config_from_dict(path: str, user_raw: Dict[str, Any], *, prepare_dirs: bool 
         workers.append(
             AgentSeatConfig(
                 id=str(item["id"]).strip(),
-                name=str(item.get("name") or f"Engineer {item['id']}"),
-                role=str(item.get("role") or "Full-stack autonomous software engineer"),
+                name=str(item.get("name") or f"Worker {item['id']}"),
+                role=str(item.get("role") or DEFAULT_WORKER_ROLE),
                 is_chief=False,
                 system_prompt_file=str(item.get("system_prompt_file") or ""),
                 system_prompt=str(item.get("system_prompt") or ""),

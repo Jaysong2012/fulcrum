@@ -133,5 +133,11 @@ class SessionRecord:
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
 
+    @property
+    def execution_slot(self) -> str:
+        if self.source_adapter == "kernel" and self.task_id == "assistant-" + self.channel_id:
+            return "planner:" + self.channel_id
+        return self.seat_id
+
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

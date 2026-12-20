@@ -22,7 +22,7 @@ from fulcrum.core.orchestrator import FulcrumKernel
 
 
 CLI = r'''#!/usr/bin/env python3
-import json, os, sys, time
+import json, os, subprocess, sys, time
 from pathlib import Path
 
 def turn(prompt, system):
@@ -77,6 +77,18 @@ def turn(prompt, system):
             return 'Parallel worker ran in ' + str(Path.cwd())
         return 'Verified ' + Path('evidence.txt').read_text().strip() + ' · ' + system.splitlines()[0]
     goal = json.loads(prompt)
+    if '采购建议' in goal['brief']:
+        if not goal['decisions']:
+            return json.dumps({'action':'decision','question':'交期和价格哪个优先？',
+                               'recommend':'价格优先','alternatives':'交期优先'})
+        assert goal['decisions'][-1]['resolution'] == '交期优先'
+        return json.dumps({'action':'complete','result':'建议选乙，报价 120 元，周一到货。'})
+    if goal['brief'].startswith('hold planner') and not goal['decisions']:
+        root = Path(os.environ['FULCRUM_CONFIG']).parent
+        (root / goal['brief']).touch()
+        deadline = time.monotonic() + 8
+        while not (root / 'release planners').exists() and time.monotonic() < deadline:
+            time.sleep(.02)
     if 'solo edit' in goal['brief']:
         assert '"action":"dispatch"' not in system
         if not goal.get('worktrees'):
@@ -84,6 +96,8 @@ def turn(prompt, system):
         Path('solo-result').write_text('verified')
         return json.dumps({'action':'complete','result':'isolated','evidence':str(Path.cwd()/'solo-result')})
     if 'planning loop' in goal['brief']:
+        if goal.get('recovery') and not any(t['status'] == 'done' for t in goal['tasks']):
+            return json.dumps({'action':'dispatch','tasks':[{'worker':'B','title':'Review','prompt':'verify the server'}]})
         if goal.get('recovery'):
             return json.dumps({'action':'complete','result':'reviewed','evidence':'previous reports'})
         return json.dumps({'action':'dispatch','tasks':[{'worker':'B','title':'Inspect','prompt':'temporary failure'}]})
@@ -166,6 +180,18 @@ def turn(prompt, system):
         if 'choose target' in goal['brief']:
             return json.dumps({'action':'decision','question':'Which target?', 'recommend':'Desktop', 'alternatives':'Mobile'})
         return json.dumps({'action':'authorization','question':'Publish this verified build?', 'recommend':'Publish build 7'})
+    if not goal['workers']:
+        report = Path.cwd() / 'component-report.txt'
+        check = subprocess.run(['cat', report.name], capture_output=True, text=True)
+        assert check.stdout == 'component test reports'
+        if '-p' in sys.argv:
+            emit({'type':'assistant','message':{'content':[{'type':'tool_use','name':'Bash','id':'check',
+                  'input':{'command':'cat component-report.txt'}}]}})
+            emit({'type':'user','message':{'content':[{'type':'tool_result','tool_use_id':'check',
+                  'is_error':bool(check.returncode)}]}})
+        else:
+            emit({'type':'item.completed','item':{'type':'command_execution','command':'cat component-report.txt',
+                                                  'exit_code':check.returncode}})
     return json.dumps({'action':'complete','evidence':'component test reports','result':'Delivered build 7. Owner said: ' + goal['decisions'][-1]['resolution']
                        + ' · ' + Path.cwd().name + ' · ' + system.splitlines()[0]})
 
@@ -222,6 +248,7 @@ class TestGoalWorkflow(unittest.TestCase):
         self.server_dir = root / 'server'
         for directory in (self.assistant_dir, self.worker_dir, self.server_dir):
             directory.mkdir()
+        (self.assistant_dir / 'component-report.txt').write_text('component test reports')
         (self.server_dir / 'evidence.txt').write_text('server tests')
         repo = self.worker_dir / 'client'
         subprocess.run(['git', 'init', '-q', str(repo)], check=True)
@@ -347,7 +374,7 @@ class TestGoalWorkflow(unittest.TestCase):
             reply = replies[-1]['text']
             self.assertIn(status, reply.splitlines())
             self.assertIn(instruction, reply)
-            self.assertIn('Engineering Rules:', reply)
+            self.assertIn("Work within the owner's requested scope", reply)
 
     def test_read_only_chat_handoff_and_resumed_live_digest(self):
         self.api('settings', {'worker_count':0, 'chief':{'permission_mode':'read_only'}})
@@ -387,6 +414,45 @@ class TestGoalWorkflow(unittest.TestCase):
         self.assertEqual(len(delivery), 1)
         self.assertIn("Delivered build 7", delivery[0]["text"])
         self.assertIn("component test reports", delivery[0]["text"])
+
+    def test_text_delivery_after_owner_choice_in_original_chat(self):
+        self.api('chat', {'text':'/goal 甲报价 100 元周三到，乙报价 120 元周一到。请写采购建议。'})
+        gid = self.api('goals')['goals'][0]['id']
+        waiting = self.until(gid, 'waiting')
+        did = waiting['decisions'][-1]['id']
+        self.kernel.stop()
+        self.start()
+        self.api('chat', {'text':f'/approve {did} 交期优先'})
+        done = self.until(gid, 'completed')
+        self.assertEqual(done['tasks'], [])
+        self.assertFalse(done.get('worktrees'))
+        self.assertEqual(done['evidence_records'], [])
+        self.assertEqual(self.kernel.store.goal_checks(gid), [])
+        messages = self.api('messages?source=web&channel_id=web:chief')['messages']
+        self.assertEqual([m['text'] for m in messages if m['task_id'] == gid and m['kind'] == 'reply'],
+                         ['建议选乙，报价 120 元，周一到货。'])
+
+    def test_two_live_planners_and_chat_keep_separate_warm_processes(self):
+        self.api('settings', {'chief': {'runtime_provider':'claude-code'}, 'worker_count':0, 'idle_warm_sec':60})
+        first, second = [self.api('goals', {'brief':'hold planner ' + n})['goal']['id'] for n in ('1', '2')]
+        deadline = time.monotonic() + 6
+        while not all((self.root / ('hold planner ' + n)).exists() for n in ('1', '2')):
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.02)
+        handles = self.kernel.runtime.claude._handles
+        pids = {gid: handles['planner:' + gid].proc.pid for gid in (first, second)}
+        self.assertNotEqual(pids[first], pids[second])
+        self.api('chat', {'text':'progress only'})
+        while not any(m['direction'] == 'out' and first in m['text'] for m in self.api('messages')['messages']):
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.02)
+        (self.root / 'release planners').touch()
+        for gid in (first, second):
+            request = self.until(gid, 'waiting')['decisions'][-1]['id']
+            self.api('decisions/' + request + '/resolve', {'resolution':'approved'})
+            self.until(gid, 'completed')
+            self.assertEqual(handles['planner:' + gid].proc.pid, pids[gid])
+        self.assertIn('chief', handles)
 
     def test_solo_git_workspace_and_repo_selection(self):
         repo = self.worker_dir/'client'

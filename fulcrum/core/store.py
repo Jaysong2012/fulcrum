@@ -69,6 +69,19 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS idx_messages_seat_created ON messages(seat_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_channel_created ON messages(channel_id, created_at DESC);
 
+CREATE TABLE IF NOT EXISTS execution_checks (
+    id INTEGER PRIMARY KEY, goal_id TEXT NOT NULL, task_id TEXT NOT NULL, document TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_execution_checks_goal ON execution_checks(goal_id, id);
+
+CREATE TABLE IF NOT EXISTS pending_chats (
+    message_id TEXT PRIMARY KEY, document TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS delivery_outbox (
+    message_id TEXT PRIMARY KEY REFERENCES messages(message_id), adapter TEXT NOT NULL, document TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS decisions (
     decision_id TEXT PRIMARY KEY,
     title TEXT NOT NULL,
@@ -137,8 +150,9 @@ class StateStore:
         with self._lock:
             self._conn.close()
 
-    def save_goal(self, goal: Dict[str, Any], *, message: Optional[OutboundMessage] = None) -> None:
-        goal["updated_at"] = time.time()
+    def save_goal(self, goal: Dict[str, Any], *, message: Optional[OutboundMessage] = None, touch=True) -> None:
+        if touch:
+            goal["updated_at"] = time.time()
         with self._lock, self._conn:
             self._conn.execute(
                 "INSERT INTO goals (id, status, updated_at, document) VALUES (?, ?, ?, ?) "
@@ -190,6 +204,11 @@ class StateStore:
                                       (*statuses, limit, offset)).fetchall()
         return [json.loads(row[0]) for row in rows]
 
+    def old_completed_goals(self, cutoff):
+        with self._lock:
+            return [row[0] for row in self._conn.execute(
+                "SELECT id FROM goals WHERE status='completed' AND updated_at<?", (cutoff,))]
+
     def schedulable_goal_ids(self) -> List[str]:
         with self._lock:
             rows = self._conn.execute(
@@ -199,8 +218,10 @@ class StateStore:
 
     # ── Sessions ──────────────────────────────────────────────────────────────
 
-    def upsert_session(self, rec: SessionRecord, *, continuation_id: str = "") -> None:
+    def upsert_session(self, rec: SessionRecord, *, continuation_id: str = "", pending_chat: str = "") -> None:
         with self._lock, self._conn:
+            if pending_chat:
+                self._conn.execute("DELETE FROM pending_chats WHERE message_id=?", (pending_chat,))
             if continuation_id:
                 claimed = self._conn.execute(
                     "DELETE FROM decision_continuations WHERE decision_id=?", (continuation_id,)
@@ -382,21 +403,56 @@ class StateStore:
         )
         return bool(inserted.rowcount)
 
-    def append_message(self, **fields) -> bool:
-        with self._lock, self._conn:
-            return self._insert_message(**fields)
+    def pending_chats(self):
+        with self._lock:
+            rows = self._conn.execute("SELECT document FROM pending_chats ORDER BY rowid").fetchall()
+            return [json.loads(row[0]) for row in rows]
 
-    def _insert_outbound(self, msg: OutboundMessage) -> bool:
-        return self._insert_message(
+    def discard_chats(self, ids):
+        with self._lock, self._conn:
+            self._conn.executemany("DELETE FROM pending_chats WHERE message_id=?", ((key,) for key in ids))
+
+    def save_pending_chat(self, chat):
+        with self._lock, self._conn:
+            self._enqueue_chat(chat)
+
+    def _enqueue_chat(self, chat):
+        self._conn.execute("INSERT OR IGNORE INTO pending_chats VALUES (?,?)",
+                           (chat["pending_id"], json.dumps(chat, ensure_ascii=False)))
+
+    def append_message(self, *, pending_chat=None, **fields) -> bool:
+        with self._lock, self._conn:
+            inserted = self._insert_message(**fields)
+            if inserted and pending_chat:
+                self._enqueue_chat(pending_chat)
+            return inserted
+
+    def _insert_outbound(self, msg: OutboundMessage, *, deliver=True) -> bool:
+        inserted = self._insert_message(
             message_id=msg.message_id, direction="out", source=msg.target_adapter,
             channel_id=msg.channel_id, seat_id=msg.seat_id, sender_name=msg.seat_name,
             text=msg.text, task_id=msg.task_id, kind=msg.kind, reply_to=msg.reply_to,
             metadata=msg.metadata, created_at=msg.created_at,
         )
 
-    def append_outbound(self, msg: OutboundMessage) -> bool:
+        if inserted and deliver and msg.target_adapter not in ("web", "internal", "kernel"):
+            self._conn.execute("INSERT INTO delivery_outbox VALUES (?,?,?)", (
+                msg.message_id, msg.target_adapter, json.dumps(msg.to_dict(), ensure_ascii=False)))
+        return inserted
+
+    def next_delivery(self, adapter):
+        with self._lock:
+            row = self._conn.execute("SELECT document FROM delivery_outbox WHERE adapter=? ORDER BY rowid LIMIT 1",
+                                     (adapter,)).fetchone()
+            return OutboundMessage(**json.loads(row[0])) if row else None
+
+    def acknowledge_delivery(self, message_id):
         with self._lock, self._conn:
-            return self._insert_outbound(msg)
+            self._conn.execute("DELETE FROM delivery_outbox WHERE message_id=?", (message_id,))
+
+    def append_outbound(self, msg: OutboundMessage, *, deliver=True) -> bool:
+        with self._lock, self._conn:
+            return self._insert_outbound(msg, deliver=deliver)
 
     def list_messages(self, seat_id: Optional[str] = None, channel_id: Optional[str] = None, limit: int = 100,
                       include_internal: bool = True, *, source: str = "", before: str = "") -> List[Dict[str, Any]]:
@@ -590,8 +646,11 @@ class StateStore:
 
     # ── Live Telemetry Stream ─────────────────────────────────────────────────
 
-    def append_stream_event(self, ev: StreamEvent) -> None:
-        with self._lock:
+    def append_stream_event(self, ev: StreamEvent, *, checkpoint=False, goal_id="") -> None:
+        detail = json.dumps(ev.detail, ensure_ascii=False)
+        if len(detail) > 2000:
+            detail = json.dumps({"truncated": True, "preview": detail[:1500]}, ensure_ascii=False)
+        with self._lock, self._conn:
             cur = self._conn.execute(
                 """
                 INSERT INTO stream_events (seat_id, seat_name, task_id, kind, summary, detail_json, timestamp)
@@ -603,14 +662,26 @@ class StateStore:
                     ev.task_id,
                     ev.kind,
                     ev.summary[:400],
-                    json.dumps(ev.detail, ensure_ascii=False)[:2000],
+                    detail,
                     ev.timestamp,
                 ),
             )
+            if goal_id and ev.kind == "tool_result":
+                self._conn.execute("INSERT INTO execution_checks(goal_id, task_id, document) VALUES(?,?,?)",
+                                   (goal_id, ev.task_id, json.dumps(ev.detail, ensure_ascii=False)))
+            if checkpoint:
+                self._conn.execute("UPDATE sessions SET last_step=?, updated_at=? WHERE task_id=? "
+                                   "AND status='running' AND updated_at <= ?",
+                                   (ev.summary[:100], ev.timestamp, ev.task_id, ev.timestamp))
             last_id = cur.lastrowid or 0
             if last_id % 100 == 0 and last_id > 3000:
                 self._conn.execute("DELETE FROM stream_events WHERE id <= ?", (last_id - 3000,))
-            self._conn.commit()
+
+    def goal_checks(self, gid, limit=-1):
+        with self._lock:
+            rows = self._conn.execute("SELECT task_id, document FROM execution_checks WHERE goal_id=? ORDER BY id DESC LIMIT ?",
+                                      (gid, limit)).fetchall()
+            return [dict(json.loads(row["document"]), task_id=row["task_id"]) for row in reversed(rows)]
 
     def list_stream_events(self, seat_id: Optional[str] = None, limit: int = 80) -> List[Dict[str, Any]]:
         with self._lock:

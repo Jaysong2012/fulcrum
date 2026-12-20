@@ -66,6 +66,12 @@ class WorktreeManager:
         return ""
 
     @staticmethod
+    def observed_revision(path):
+        result = subprocess.run(["git", "-C", path, "rev-parse", "--verify", "HEAD"], text=True,
+                                capture_output=True, timeout=5)
+        return result.stdout.strip() if result.returncode == 0 else ""
+
+    @staticmethod
     def _resolve_base_ref(repo_path: str, base_ref: str = "") -> str:
         cand = (base_ref or "").strip()
         if cand:
@@ -127,9 +133,9 @@ class WorktreeManager:
         return repo_path, wt_path, branch
 
     @staticmethod
-    def _git(path: str, *args: str, env=None, data=None) -> bytes:
+    def _git(path: str, *args: str, env=None, data=None, stdin=None, stdout=subprocess.PIPE, timeout=60) -> bytes:
         res = subprocess.run(["git", "-C", path, *args], env=env or _git_env(), input=data,
-                             capture_output=True, timeout=60)
+                             stdin=stdin, stdout=stdout, stderr=subprocess.PIPE, timeout=timeout)
         if res.returncode:
             raise RuntimeError(res.stderr.decode(errors="replace").strip() or f"git {args[0]} failed")
         return res.stdout
@@ -149,7 +155,18 @@ class WorktreeManager:
             if os.path.isfile(src):
                 shutil.copyfile(src, index)
             env = dict(_git_env(), GIT_INDEX_FILE=index)
-            self._git(path, "add", "-A", "--", ".", env=env)
+            # Refuse an oversized working delta before writing its blobs into the object store.
+            changed = self._git(path, "ls-files", "-z", "--modified", "--others", "--exclude-standard", env=env)
+            size = 0
+            for name in set(changed.split(b"\0")) - {b""}:
+                try:
+                    size += os.lstat(os.path.join(path, os.fsdecode(name))).st_size
+                except FileNotFoundError:
+                    continue
+                if size > 256 * 1024 * 1024:
+                    raise ValueError("Parallel snapshot exceeds 256 MiB of changed files. "
+                                     "Commit intended changes or ignore generated artifacts before retrying.")
+            self._git(path, "add", "-A", "--", ".", env=env, timeout=600)
             tree = self._git(path, "write-tree", env=env).decode().strip()
         # Use shared refs: older Git versions prune objects referenced only by linked-worktree refs.
         for oid in {head, tree}:
@@ -171,11 +188,21 @@ class WorktreeManager:
             self.apply_tree_delta(parent, base, tree)
 
     def apply_tree_delta(self, path: str, base: str, result: str) -> None:
-        patch = self._git(path, "diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv",
-                          "--no-renames", "--src-prefix=a/", "--dst-prefix=b/", base, result, "--")
-        if patch:
-            # Plain git apply checks the entire patch before writing and leaves the index alone.
-            self._git(path, "apply", "--whitespace=nowarn", "-", data=patch)
+        with tempfile.TemporaryFile() as patch:
+            self._git(path, "diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv",
+                      "--no-renames", "--src-prefix=a/", "--dst-prefix=b/", base, result, "--",
+                      stdout=patch, timeout=600)
+            if patch.tell():
+                patch.seek(0)
+                self._git(path, "apply", "--whitespace=nowarn", "-", stdin=patch, timeout=600)
+
+    def restore_collected(self, info, collected):
+        path = info["worktree_path"]
+        if path in collected and not os.path.exists(path):
+            branch = info["branch"]
+            self._git(info["repo_path"], "show-ref", "--verify", "refs/heads/" + branch)
+            tid = os.path.basename(os.path.dirname(path))
+            self.prepare(tid, info["repo_path"], branch)
 
     def list_worktrees(self) -> List[Dict[str, str]]:
         """Lists active task worktrees currently present on disk under `worktrees_root`."""

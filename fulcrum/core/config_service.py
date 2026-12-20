@@ -9,6 +9,7 @@ import re
 from typing import Any, Dict, Iterable, List, Optional, Set
 
 from fulcrum.config import (
+    DEFAULT_WORKER_ROLE,
     AgentSeatConfig,
     FulcrumConfig,
     build_workers_by_count,
@@ -18,7 +19,7 @@ from fulcrum.config import (
     write_json_secure,
 )
 from fulcrum.core.config_changes import config_document, prepare_changes, public_value, revision, validate_ready
-from fulcrum.core.guardrails import check_protected_file_path, collect_protected_paths, normalize_permission_mode
+from fulcrum.core.guardrails import VALID_PERMISSION_MODES, check_protected_file_path, collect_protected_paths, normalize_permission_mode
 from fulcrum.core.native_cli import apply_native_clis, discover_native_clis
 from fulcrum.core.runtime import effective_permission_mode, effective_runtime_provider
 from fulcrum.core.setup import configure_quick_start, prepare_gateway_runtimes, quick_gateway
@@ -248,18 +249,18 @@ class ConfigService:
                         and any(pinned == "pin:" + g.id and g.configured for g in cfg.gateway_pool)
                         else "auto"
                     )
-                for wid in removed:
-                    k.stop_seat(wid)
+                self._close_seat_sessions(removed)
+                k._retired_workers.update(removed)
+                k.goals.wake.set()
                 self._publish_config_events()
             k.decisions.log_l1(title="更新内核配置", action=summary, reason="负责人在助理对话中提出修改")
             return ("配置已保存，正在重新加载服务：" if restart else "配置已保存，新任务将使用以下设置：") + "\n" + summary
 
-    def resolve_decision(self, decision_id: str, *, private=None, **answer):
+    def resolve_config_decision(self, item, change, *, private=None, **answer):
         k = self.kernel
         paths = {}
-        item = k.store.get_decision(decision_id)
-        change = next((v for v in item.links if v.get("kind") == "config_change"), None) if item else None
-        if change and item.status == "pending" and answer.get("status", "resolved") == "resolved":
+        decision_id = item.decision_id
+        if item.status == "pending" and answer.get("status", "resolved") == "resolved":
             selected = [
                 p
                 for key, values in change["changes"].items()
@@ -277,27 +278,22 @@ class ConfigService:
                     paths = prepare_gateway_runtimes(candidate, selected)
         with k._dispatch_lock:
             item = k.store.get_decision(decision_id)
-            if item and any(link.get("kind") == "tool_permission" for link in item.links):
-                return k.tool_permissions.resolve(item, answer)
-            change = next((v for v in item.links if v.get("kind") == "config_change"), None) if item else None
-            if change and item.status != "pending":
+            if item.status != "pending":
                 raise ValueError("此配置变更已经签批。")
-            origin = None
-            if change:
-                origin_id = next((v["source_task_id"] for v in item.links if v.get("source_task_id")), "")
-                origin = k.store.get_session(origin_id) if origin_id else None
-                if answer.get("status", "resolved") == "resolved":
-                    answer["resolution"] = self.apply_config_changes(
-                        change["changes"],
-                        approval=change["revision"],
-                        private=private,
-                        runtime_paths=paths,
-                    )
-                    if k.reload_requested.is_set():
-                        k.reload_origin = origin
-                answer["notify_chief"] = False
-            result = k.decisions.resolve_l2(decision_id, config_handled=bool(change), **answer)
-            if change and origin:
+            origin_id = next((v["source_task_id"] for v in item.links if v.get("source_task_id")), "")
+            origin = k.store.get_session(origin_id) if origin_id else None
+            if answer.get("status", "resolved") == "resolved":
+                answer["resolution"] = self.apply_config_changes(
+                    change["changes"],
+                    approval=change["revision"],
+                    private=private,
+                    runtime_paths=paths,
+                )
+                if k.reload_requested.is_set():
+                    k.reload_origin = origin
+            answer["notify_chief"] = False
+            result = k.decisions.resolve_l2(decision_id, config_handled=True, **answer)
+            if origin:
                 k._emit_outbound(
                     OutboundMessage(
                         target_adapter=origin.source_adapter,
@@ -353,7 +349,7 @@ class ConfigService:
                     cfg.chief.gateway_id = str(chief.get("gateway_id") or "").strip().lower()
                 if "permission_mode" in chief:
                     pm = str(chief.get("permission_mode") or "").strip().lower()
-                    if pm and pm not in ("safe", "read_only", "full_auto"):
+                    if pm and pm not in VALID_PERMISSION_MODES:
                         raise ValueError("Invalid chief permission_mode")
                     cfg.chief.permission_mode = pm
             if chief_name is not None and chief_name.strip():
@@ -396,14 +392,14 @@ class ConfigService:
                     if rp not in ("", "claude-code", "codex"):
                         raise ValueError(f"Invalid runtime_provider for worker {wid}")
                     pm = str(item.get("permission_mode") or "").strip().lower()
-                    if pm and pm not in ("safe", "read_only", "full_auto"):
+                    if pm and pm not in VALID_PERMISSION_MODES:
                         raise ValueError(f"Invalid permission_mode for worker {wid}")
-                    previous = cfg.get_seat(wid) or AgentSeatConfig(wid, wid, "")
+                    previous = cfg.get_seat(wid) or AgentSeatConfig(wid, f"Worker {wid}", DEFAULT_WORKER_ROLE)
                     new_workers.append(
                         AgentSeatConfig(
                             id=wid,
-                            name=str(item.get("name") or f"Engineer {wid}").strip(),
-                            role=str(item.get("role") or "Full-stack autonomous software engineer").strip(),
+                            name=str(item.get("name") or previous.name).strip(),
+                            role=str(item.get("role") or previous.role).strip(),
                             is_chief=False,
                             system_prompt_file=str(item.get("system_prompt_file", previous.system_prompt_file) or ""),
                             system_prompt=str(item.get("system_prompt", previous.system_prompt) or ""),
@@ -446,8 +442,9 @@ class ConfigService:
             self._close_seat_sessions(stale_seats)
             k.config.__dict__.update(cfg.__dict__)
             k.worktrees = WorktreeManager(cfg.workspace_root, cfg.worktrees_root)
-            for removed_id in removed:
-                k.stop_seat(removed_id)
+            self._close_seat_sessions(removed)
+            k._retired_workers.update(removed)
+            k.goals.wake.set()
             k.decisions.log_l1(
                 title="更新内核配置",
                 action=f"runtime={cfg.runtime.get('provider')}, permission={cfg.runtime.get('permission_mode')}, workers={len(cfg.workers)}",

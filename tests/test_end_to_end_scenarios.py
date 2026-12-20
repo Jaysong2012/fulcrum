@@ -4,7 +4,7 @@ Real-subprocess end-to-end scenario tests (NO FakeRuntime):
 2. Golden concurrency scenario: 2 parallel worker tasks (one fails mid-way, one succeeds) +
    cross-channel follow-up to busy worker (queued cleanly without session cross-contamination) +
    concurrent Chief chat.
-3. Programmatic L3 guardrails: live secret redaction + dangerous command interception -> L2 escalation.
+3. Programmatic L3 guardrails: redact secrets and stop forbidden commands without an override card.
 4. Heterogeneous fleet: mixed Claude Code (safe) + Codex (read_only) seats with independent gateways.
 5. Security & hygiene: CSRF Content-Type / Origin / Host protection, `/v1` probe URL normalization,
    `${ENV_VAR}` preservation across persist_config, and Worktree L3 branch guard + cleanup API.
@@ -448,22 +448,15 @@ class TestEndToEndScenarios(unittest.TestCase):
             self.assertIn("[REDACTED:L3_CONFIG_SECRET]", out1)
             self.assertIn("[REDACTED:L3_ANTHROPIC_KEY]", out1)
 
-            # 2. Dangerous command interception -> kills subprocess, marks failed, logs L3 audit, creates L2 decision
+            # A hard stop produces a failure and an audit without offering the operation for approval.
             r2 = kernel.handle_inbound(
                 InboundMessage(source="web", channel_id="web:B", target_seat="B", text="TRIGGER_L3_DANGER", is_owner=True)
             )
             self.assertTrue(r2["ok"])
-            ok2 = _wait_until(
-                lambda: (
-                    (kernel.store.get_session(r2["task_id"]).status == "failed")
-                    and len(kernel.decisions.list_decisions(status="pending")) >= 1
-                )
-            )
-            self.assertTrue(ok2, "Dangerous git push --force origin main must be blocked and escalated to L2")
-            decs = kernel.decisions.list_decisions(status="pending")
-            self.assertTrue(any("force_push_protected_branch" in d.title for d in decs))
+            self.assertTrue(_wait_until(lambda: kernel.store.get_session(r2["task_id"]).status == "failed"))
+            self.assertEqual(kernel.decisions.list_decisions(status="pending"), [])
             audits = kernel.decisions.list_audits(limit=10)
-            self.assertTrue(any(a.level == "L3" for a in audits))
+            self.assertTrue(any(a.level == "L3" and "force_push_protected_branch" in a.title for a in audits))
         finally:
             kernel.stop()
 

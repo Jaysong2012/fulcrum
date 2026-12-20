@@ -26,7 +26,10 @@ class TestClaudePermissions(unittest.TestCase):
     def test_safe_approves_or_denies_one_native_tool_call(self):
         self.exercise_web_chat(safe=True)
 
-    def exercise_web_chat(self, *, safe):
+    def test_managed_forwards_native_permission_requests(self):
+        self.exercise_web_chat(safe=True, managed=True)
+
+    def exercise_web_chat(self, *, safe, managed=False):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             workspace = root / "workspace"
@@ -46,6 +49,9 @@ class TestClaudePermissions(unittest.TestCase):
                 ("Read", {"file_path": str(root / "approved.txt")}),
                 ("Read", {"file_path": str(root / "declined.txt")}),
             ]
+
+            if managed:
+                steps = steps[2:]  # The native CLI asks whether to read each file outside its workspace.
 
             class Messages(BaseHTTPRequestHandler):
                 def log_message(self, *args):
@@ -94,7 +100,7 @@ class TestClaudePermissions(unittest.TestCase):
             self.addCleanup(server.shutdown)
             runtime = dict(claude_bin=shutil.which("claude"), idle_warm_sec=0)
             if safe:
-                runtime["permission_mode"] = "safe"
+                runtime["permission_mode"] = "managed" if managed else "safe"
             write_json_secure(str(cfg_path), dict(data_dir=str(root / "data"), workspace_root=str(workspace),
                 runtime=runtime,
                 adapters={"web": {"port": 0}}))
@@ -127,7 +133,7 @@ class TestClaudePermissions(unittest.TestCase):
                     self.assertFalse(api("preflight")["ready"])
                     api("setup", {"base_url": f"http://127.0.0.1:{server.server_port}", "api_key":"fixture-local-only",
                                   "model":"claude-sonnet-4-5", "protocols":["messages"]})
-                    self.assertEqual(api("preflight")["settings"]["permission_mode"], "safe" if safe else "full_auto")
+                    self.assertEqual(api("preflight")["settings"]["permission_mode"], ("managed" if managed else "safe") if safe else "full_auto")
                     self.assertTrue(api("chat", {"text":"Check the local files and report the result."})["ok"])
                     if safe:
                         for name, status in [("approved.txt", "resolved"), ("declined.txt", "rejected")]:
@@ -141,6 +147,10 @@ class TestClaudePermissions(unittest.TestCase):
                         self.assertEqual(api("decisions")["decisions"], [])
                 finally:
                     kernel.stop()
+            if managed:
+                self.assertTrue(any(not r.get("is_error") and "approved-file-evidence" in str(r["content"]) for r in requests))
+                self.assertTrue(any(r.get("is_error") and r["tool_use_id"] == "toolu_1" for r in requests))
+                return
             self.assertTrue((workspace / "ran-test").exists())
             self.assertTrue(any(r.get("is_error") and "L3 guardrail blocked" in str(r.get("content")) for r in requests))
             self.assertTrue(any(not r.get("is_error") and "approved-file-evidence" in str(r["content"]) for r in requests))

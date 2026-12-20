@@ -15,7 +15,7 @@ class ToolPermissions:
     def request(self, did, session, cwd, tool, inputs, respond):
         k = self.kernel
         with k._dispatch_lock:
-            if k._closing or k._active_session_by_seat.get(session.seat_id) is not session:
+            if k._closing or k._active_session_by_seat.get(session.execution_slot) is not session:
                 respond(False)
                 return
             source, channel = session.source_adapter, session.channel_id

@@ -304,7 +304,7 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
         try:
             if path == "/api/goals":
                 goal = k.goals.create(body.get("brief"), str(body.get("boundary") or ""),
-                                      request_id=str(body.get("request_id") or ""))
+                                      request_id=str(body.get("request_id") or ""), required_checks=body.get("required_checks"))
                 self._send_json({"goal": goal}, HTTPStatus.CREATED)
                 return
             if resource == "goals" and action == "notes":

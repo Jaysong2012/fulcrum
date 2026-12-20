@@ -75,44 +75,19 @@ SYNTHETIC_QUOTA_MSG_ID_PREFIXES = (
     "quota-limit-",
 )
 
-GATEWAY_ERROR_MARKERS = (
-    "当前小时请求过于频繁",
-    "下个整点重试",
-    "请求过于频繁",
-    "触发限流",
-    "配额",
-    "额度不足",
-    "额度已用尽",
-    "系统繁忙",
-    "服务暂不可用",
-    "网关错误",
-    "429",
-    "rate limit",
-    "rate_limit",
-    "too many requests",
-    "quota",
-    "500 internal",
-    "status code 500",
-    "502",
-    "bad gateway",
-    "503",
-    "service unavailable",
-    "504",
-    "gateway time-out",
-    "gateway timeout",
-    "overloaded",
-    "upstream",
-    "econnrefused",
-    "etimedout",
-    "enotfound",
-    "econnreset",
-    "socket hang up",
-    "fetch failed",
-    "connection error",
-    "api error",
-    "invalid api key",
-    "authentication_error",
-    "401 unauthorized",
+# Successful turns must match an entire known provider banner.
+_QUOTA_NOTICE = re.compile(
+    "(?:" + "|".join(map(re.escape, FAKE_200_QUOTA_BANNERS)) + ")"
+    r"(?:[，,。.!：: ]+(?:please retry next hour|please try again later|请下个整点重试|请稍后重试))?[。.! ]*",
+    re.I,
+)
+_GATEWAY_FAILURE = re.compile(
+    r"(?:\b(?:http(?:/1\.[01]|/2)?|status(?: code)?|api error)[: =]+(?:401|429|50[0234])\b"
+    r"|\b(?:429 +(?:rate limit|too many requests)|50[0234] +(?:internal server error|bad gateway|service unavailable|gateway time.?out))"
+    r"|\b(?:rate_limit_error|overloaded_error|authentication_error|insufficient_quota|econnrefused|etimedout|enotfound|econnreset)\b"
+    r"|(?:^|\n)(?:api error[: ]+)?(?:rate limit exceeded|too many requests|invalid api key|socket hang up|fetch failed|connection error|"
+    r"upstream (?:connect error|request timeout)|额度不足|系统繁忙|服务暂不可用|网关错误)(?:[:.，。\s]|$))",
+    re.I,
 )
 
 
@@ -136,11 +111,8 @@ def is_gateway_failover_error(
         raw_res = str(result_ev.get("result") or "").strip()
         raw_err = str(result_ev.get("error") or "").strip()
         if not result_ev.get("is_error") and rc in (0, None):
-            if raw_res and len(raw_res) <= 160:
-                low_res = raw_res.lower()
-                for banner in FAKE_200_QUOTA_BANNERS:
-                    if banner in low_res:
-                        return True, f"fake_200_quota({banner}): {raw_res[:120]}"
+            if len(raw_res) <= 160 and _QUOTA_NOTICE.fullmatch(raw_res):
+                return True, f"fake_200_quota: {raw_res[:120]}"
             return False, ""
         chunks.append(raw_res)
         chunks.append(raw_err)
@@ -148,16 +120,12 @@ def is_gateway_failover_error(
         chunks.append(str(stderr_text)[-1500:])
 
     combined = " ".join(chunks).lower()
-    if not combined.strip() and rc not in (0, None):
-        return True, f"process_exit_rc_{rc}"
-
     if any(k in combined for k in ("prompt is too long", "context_length_exceeded", "too many tokens")):
         return False, ""
 
-    for mk in GATEWAY_ERROR_MARKERS:
-        if mk in combined:
-            snippet = " ".join(combined.split())[:140]
-            return True, f"{mk}: {snippet}"
+    match = _GATEWAY_FAILURE.search(combined)
+    if match or _QUOTA_NOTICE.fullmatch(combined.strip()):
+        return True, " ".join(combined.split())[:140]
     return False, ""
 
 
@@ -675,7 +643,7 @@ class GatewayManager:
                 active = (st.get("active_by_provider") or {}).get(engine)
                 healthy = [g for g in compatible if cooldowns.get(g.id, 0) <= now]
                 current = next((g for g in healthy if g.id == active), None)
-                selected = pinned or current or next(iter(healthy), None) or min(compatible, key=lambda g: cooldowns[g.id])
+                selected = pinned or current or next(iter(healthy), None) or min(compatible, key=lambda g: cooldowns.get(g.id, 0.0))
                 routes[engine] = {"slot": selected.id, "mode": "pinned" if pinned else "auto"}
         slots: Dict[str, Dict[str, Any]] = {}
         pool_list: List[Dict[str, Any]] = []

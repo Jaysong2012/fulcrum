@@ -47,7 +47,13 @@ class ChannelAdapter(abc.ABC):
 
 class ChannelDelivery:
     """Serialize outgoing adapter calls without holding up the kernel or another channel."""
-    def __init__(self, name):
+    def __init__(self, name, store, send):
+        self.name = name
+        self.store = store
+        self.send = send
+        self.draining = False
+        self.retry = None
+        self.retry_delay = 1
         self.queue = queue.Queue()
         self.closed = False
         self.lock = threading.Lock()
@@ -60,9 +66,49 @@ class ChannelDelivery:
                 return
             self.queue.put((fn, args))
 
+    def wake_outbox(self):
+        with self.lock:
+            if self.closed or self.draining:
+                return
+            self.draining = True
+            self.queue.put((self._drain_outbox, ()))
+
+    def _drain_outbox(self):
+        while True:
+            with self.lock:
+                if self.closed:
+                    return
+                msg = self.store.next_delivery(self.name)
+                if not msg:
+                    self.draining = False
+                    return
+            try:
+                self.send(msg)
+            except Exception as exc:
+                logging.warning("Delivery to %s failed (%s), retrying", self.name, type(exc).__name__)
+                with self.lock:
+                    if not self.closed:
+                        self.retry = threading.Timer(self.retry_delay, self._retry_delivery)
+                        self.retry.daemon = True
+                        self.retry.start()
+                        self.retry_delay = min(60, self.retry_delay * 2)
+                return
+            with self.lock:
+                if self.closed:
+                    return
+                self.store.acknowledge_delivery(msg.message_id)
+                self.retry_delay = 1
+
+    def _retry_delivery(self):
+        with self.lock:
+            if not self.closed:
+                self.queue.put((self._drain_outbox, ()))
+
     def close(self):
         with self.lock:
             self.closed = True
+            if self.retry:
+                self.retry.cancel()
             self.queue.put(None)
         if threading.current_thread() is not self.thread:
             self.thread.join(timeout=2)

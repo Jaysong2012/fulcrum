@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 
 from fulcrum.config import (AgentSeatConfig, GatewayProfile, build_workers_by_count, clear_gateway_bindings, config_from_dict,
                             default_config_dict, gateway_base_url, local_web_host, provider_for_protocols, run_preflight_checks)
-from fulcrum.core.guardrails import check_protected_file_path, collect_protected_paths
+from fulcrum.core.guardrails import VALID_PERMISSION_MODES, check_protected_file_path, collect_protected_paths
 
 COLLECTIONS = {"fleet.workers": "id", "gateways.pool": "id", "adapters.plugins": "name"}
 SECRET_INPUT = "<private-input>"
@@ -89,7 +89,7 @@ def prepare_changes(cfg, changes, private=None):
             raw["extra_env"] = {}
             changes.setdefault(prefix + "api_key", SECRET_INPUT)
     schema = default_config_dict()
-    seat = AgentSeatConfig("A", "Engineer A", "Full-stack autonomous software engineer").to_dict()
+    seat = AgentSeatConfig(**schema["fleet"]["workers"][0]).to_dict()
     gateway = GatewayProfile("primary", "Primary", "claude-sonnet-4-5", "", "").to_raw_dict()
     plugin = {"name": "", "entrypoint": "", "enabled": True, "settings": {}}
     schema["fleet"].update(chief=seat, workers=[seat])
@@ -204,7 +204,7 @@ def prepare_changes(cfg, changes, private=None):
     seats = after.all_seats()
     if len({s.id.lower() for s in seats}) != len(seats) or any(not re.fullmatch(r"[\w-]+", s.id) for s in seats):
         raise ValueError("席位标识必须有效且互不重复。")
-    if after.runtime["provider"] not in ("claude-code", "codex") or after.runtime["permission_mode"] not in ("safe", "read_only", "full_auto"):
+    if after.runtime["provider"] not in ("claude-code", "codex") or after.runtime["permission_mode"] not in VALID_PERMISSION_MODES:
         raise ValueError("运行时或权限模式无效。")
     for s in seats:
         if s.system_prompt_file and after.runtime.get("l3_guardrails", True) and check_protected_file_path(
@@ -212,7 +212,7 @@ def prepare_changes(cfg, changes, private=None):
             raise ValueError("受保护的文件不能用作席位提示词。")
         if s.gateway_id and (s.gateway_id not in after.gateways or not after.gateways[s.gateway_id].supports(s.runtime_provider or after.runtime["provider"])):
             raise ValueError(f"席位 {s.id} 的首选网关不可用或协议不匹配。")
-        if s.runtime_provider not in ("", "claude-code", "codex") or s.permission_mode not in ("", "safe", "read_only", "full_auto"):
+        if s.runtime_provider not in ("", "claude-code", "codex") or (s.permission_mode and s.permission_mode not in VALID_PERMISSION_MODES):
             raise ValueError(f"席位 {s.id} 的运行时或权限模式无效。")
     for name in ("max_planning_turns", "max_turns", "timeout_sec", "max_session_mb", "sticky_window_sec", "idle_warm_sec"):
         if after.runtime[name] < (0 if name in ("idle_warm_sec", "sticky_window_sec") else 1):
