@@ -1009,16 +1009,25 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
   let channelRefresh = 0;
   let channelTimer = 0;
   function renderChannel(name, data) {
-    const pairing = Boolean(data.qr_image || data.pair_command);
+    const pairing = Boolean(data.qr_image || data.authorizing || data.pair_command);
     $(name + "-bind").classList.toggle("hidden", Boolean(data.bound || pairing || data.disabled));
     $(name + "-unlink").classList.toggle("hidden", !data.bound && !pairing);
-    $(name + "-state").textContent = data.notice || (data.bound ? "已绑定" : pairing ? "等待绑定" : "尚未绑定");
+    let status = data.bound ? "已绑定" : pairing ? "等待绑定" : "尚未绑定";
+    if (data.authorizing) status = data.verification_url ? (data.confirm_identity ? "请用刚才的飞书账号再次确认身份。" : "请扫码或打开链接，在飞书确认授权。") : "正在核实飞书身份…";
+    $(name + "-state").textContent = data.notice || status;
+    const qr = $(name + "-qr");
+    qr.classList.toggle("hidden", !data.qr_image);
+    if (data.qr_image) qr.src = data.qr_image;
+    else qr.removeAttribute("src");
     if (name === "wechat") {
-      $("wechat-qr").classList.toggle("hidden", !data.qr_image);
-      if (data.qr_image) $("wechat-qr").src = data.qr_image;
-      else $("wechat-qr").removeAttribute("src");
       $("wechat-verify").classList.toggle("hidden", !data.needs_code);
     } else {
+      $("feishu-mode-label").classList.toggle("hidden", !data.organization_available);
+      if (!data.organization_available) $("feishu-mode").value = "personal";
+      const link = $("feishu-authorize");
+      link.classList.toggle("hidden", !data.verification_url);
+      if (data.verification_url) link.href = data.verification_url;
+      else link.removeAttribute("href");
       $("feishu-pair").textContent = data.pair_command || "";
     }
   }
@@ -1032,7 +1041,7 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
       for (const name of ["wechat", "feishu"]) {
         renderChannel(name, channels[name] || { disabled: true, notice: "此服务未启用该渠道" });
       }
-      if (Object.values(channels).some((v) => v.qr_image || v.pair_command)) {
+      if (Object.values(channels).some((v) => v.qr_image || v.authorizing || v.pair_command)) {
         channelTimer = setTimeout(refreshChannels, 2000);
       }
     } catch (err) {
@@ -1066,9 +1075,7 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
   };
   $("feishu-bind").onsubmit = (event) => {
     event.preventDefault();
-    const body = {app_id: $("feishu-app").value, app_secret: $("feishu-secret").value};
-    $("feishu-secret").value = "";
-    return changeChannel("feishu", "bind", body);
+    return changeChannel("feishu", "bind", {mode: $("feishu-mode").value});
   };
   for (const name of ["wechat", "feishu"]) {
     $(name + "-unlink").onclick = () => changeChannel(name, "unlink");

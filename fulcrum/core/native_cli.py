@@ -18,7 +18,7 @@ def native_environment(provider, extra_env):
     # A seat only inherits credentials intended for its own CLI.
     excluded = (("OPENAI_API_KEY", "CODEX_API_KEY") if provider == "claude-code" else
                 ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_CUSTOM_HEADERS", "CLAUDE_CODE_OAUTH_TOKEN"))
-    for key in excluded:
+    for key in (*excluded, "FULCRUM_FEISHU_APP_SECRET"):
         env.pop(key, None)
     return env
 

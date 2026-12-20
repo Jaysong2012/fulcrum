@@ -1,12 +1,11 @@
 """Personal WeChat via iLink QR binding and outbound HTTPS long polling."""
 
 import base64
-import io
 import os
 import time
 from urllib.parse import urlencode, urlsplit
 
-from fulcrum.adapters.mobile import ChannelError, MobileChannel, request_json, require_module
+from fulcrum.adapters.mobile import ChannelError, MobileChannel, qr_image, request_json, require_module
 from fulcrum.config import write_json_secure
 
 BASE = "https://ilinkai.weixin.qq.com"
@@ -44,17 +43,11 @@ class WeChatAdapter(MobileChannel):
 
     def prepare(self, body):
         require_module("qrcode", "wechat")
-        import qrcode
-        from qrcode.image.svg import SvgPathImage
-
         qr = api(BASE, "get_bot_qrcode?bot_type=3", {"local_token_list": []})
         if not qr.get("qrcode") or not qr.get("qrcode_img_content"):
             raise ChannelError("微信没有返回登录二维码。")
-        image = qrcode.make(qr["qrcode_img_content"], image_factory=SvgPathImage)
-        buf = io.BytesIO()
-        image.save(buf)
         return ({"qr": qr["qrcode"], "base": BASE, "expires": time.monotonic() + 300},
-                {"qr_image": "data:image/svg+xml;base64," + base64.b64encode(buf.getvalue()).decode()})
+                {"qr_image": qr_image(qr["qrcode_img_content"])})
 
     def verify(self, code):
         with self.changed:

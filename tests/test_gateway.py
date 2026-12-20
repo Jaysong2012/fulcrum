@@ -29,8 +29,10 @@ class TestGatewayFailover(unittest.TestCase):
                 ]},
             })
             manager = GatewayManager(load_config(path))
-            with patch.dict(os.environ, {"CODEX_API_KEY": "old-login", "OPENAI_API_KEY": "old-key"}):
+            with patch.dict(os.environ, {"CODEX_API_KEY": "old-login", "OPENAI_API_KEY": "old-key",
+                                         "FULCRUM_FEISHU_APP_SECRET": "org-fixture"}):
                 slot, _, settings, env = manager.materialize_runtime(tmp, preferred_slot="two", provider="codex")
+                self.assertNotIn("FULCRUM_FEISHU_APP_SECRET", env)
                 self.assertEqual(slot, "two")
                 self.assertEqual(env["OPENAI_API_KEY"], "second-fixture-key")
                 self.assertEqual(env["CODEX_API_KEY"], env["OPENAI_API_KEY"])

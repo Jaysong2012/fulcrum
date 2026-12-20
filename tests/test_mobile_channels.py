@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import os
 from pathlib import Path
 import queue
 import select
@@ -8,11 +9,13 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 import unittest
 import urllib.request
 from unittest.mock import patch
 
+from fulcrum.adapters import feishu_auth as auth
 from fulcrum.adapters.feishu import FeishuAdapter
 from fulcrum.adapters.wechat import WeChatAdapter, platform_base
 from fulcrum.adapters.web import WebCockpitAdapter
@@ -52,6 +55,9 @@ class MobileFlow(unittest.TestCase):
         self._enter(patch("fulcrum.adapters.wechat.api", self.wechat_api))
         self._enter(patch("fulcrum.adapters.feishu.feishu_api", self.feishu_api))
         self._enter(patch("fulcrum.adapters.feishu.require_module"))
+        self._enter(patch.dict(os.environ, {"FULCRUM_FEISHU_APP_ID": "", "FULCRUM_FEISHU_APP_SECRET": ""}))
+        if importlib.util.find_spec("qrcode") is None:
+            self._enter(patch("fulcrum.adapters.feishu.qr_image", return_value="data:image/svg+xml;base64,test"))
 
         def receive(adapter, account):
             try:
@@ -61,7 +67,7 @@ class MobileFlow(unittest.TestCase):
             with adapter.changed:
                 if account is adapter.account and not adapter.closed:
                     adapter._accept(account, event)
-        self._enter(patch.object(FeishuAdapter, "receive", receive))
+        self._enter(patch.object(FeishuAdapter, "_subscribe", receive))
         self.start()
 
     def _enter(self, context):
@@ -114,19 +120,20 @@ class MobileFlow(unittest.TestCase):
     def feishu_api(self, path, body, token=None):
         if path.startswith("/auth/"):
             return {"tenant_access_token": "app-token", "expire": 7200}
-        self.assertEqual(path, "/im/v1/messages?receive_id_type=chat_id")
-        self.assertEqual(body["receive_id"], "oc_1")
+        recipients = {"oc_1": "chat_id", "ou_1": "open_id"}
+        self.assertEqual(path, "/im/v1/messages?receive_id_type=" + recipients[body["receive_id"]])
         self.assertEqual(token, "app-token")
         self.sent["feishu"].append(json.loads(body["content"])["text"])
-        return {"code": 0}
+        return {"code": 0, "data": {"message_id": "om_result"}}
 
-    def message(self, channel, mid, text, *, outsider=False, group=False):
+    def message(self, channel, mid, text, *, outsider=False, group=False, tenant="tenant1", app="cli_1"):
         if channel == "wechat":
             self.weixin.put({"msgs": [{"message_id": mid, "from_user_id": "other" if outsider else "wx-owner",
                 "message_type": 1, "context_token": "private-context", "group_id": "g" if group else "",
                 "item_list": [{"type": 1, "text_item": {"text": text}}]}], "get_updates_buf": str(mid)})
         else:
-            self.feishu.put({"id": mid, "chat_type": "group" if group else "p2p", "sender_type": "user",
+            self.feishu.put({"id": mid, "app_id": app, "tenant_key": tenant,
+                "chat_type": "group" if group else "p2p", "sender_type": "user",
                 "message_type": "text", "sender": "other" if outsider else "ou_1", "chat": "oc_1", "text": text})
 
     def exercise(self, channel):
@@ -167,6 +174,84 @@ class MobileFlow(unittest.TestCase):
         self.message("feishu", "0c", code)
         self.assertNotIn("private-app-secret", json.dumps(self.web()))
         self.exercise("feishu")
+
+    challenge = {"verification_uri_complete": "https://open.feishu.cn/confirm", "device_code": "device-private",
+                 "interval": 1, "expires_in": 60}
+
+    def test_personal_registration_and_private_chat(self):
+        form = self._enter(patch.object(auth, "form"))
+        form.side_effect = [{"supported_auth_methods": ["client_secret"]}, self.challenge,
+                            {"error": "authorization_pending"}, {"client_id": "cli_1", "client_secret": "private-app",
+                            "user_info": {"open_id": "ou_1", "tenant_key": "tenant1"}}]
+        public = self.web("/feishu/bind", {})
+        self.assertEqual(public["verification_url"], self.challenge["verification_uri_complete"])
+        self.assertNotIn("device-private", json.dumps(public))
+        self.assertFalse(public["organization_available"])
+        self.wait(lambda: self.fs.status()["bound"])
+        self.assertEqual([c.args[1]["action"] for c in form.call_args_list], ["init", "begin", "poll", "poll"])
+        self.assertEqual(form.call_args_list[1].args[1]["archetype"], "PersonalAgent")
+        self.message("feishu", "other-tenant", "忽略", tenant="tenant2")
+        self.message("feishu", "other-app", "忽略", app="other")
+        self.exercise("feishu")
+
+    def test_registration_requests_same_owner_when_tenant_missing(self):
+        form = self._enter(patch.object(auth, "form"))
+        form.side_effect = [{"supported_auth_methods": ["client_secret"]}, self.challenge,
+                            {"client_id": "cli_1", "client_secret": "app-private", "user_info": {"open_id": "owner"}},
+                            dict(self.challenge, verification_uri_complete="https://accounts.feishu.cn/second"),
+                            {"access_token": "user-private"}]
+        identity = self._enter(patch.object(auth, "request_json", return_value={
+            "code": 0, "data": {"open_id": "other", "tenant_key": "tenant1"}}))
+        self.web("/feishu/bind", {})
+        second = self.wait(lambda: self.fs.status().get("confirm_identity") and self.web()["feishu"])
+        self.assertEqual(second["verification_url"], "https://accounts.feishu.cn/second")
+        self.assertNotIn("app-private", json.dumps(second))
+        self.wait(lambda: "账号不同" in self.fs.status()["notice"])
+        self.assertFalse(self.fs.status()["bound"])
+        self.assertFalse(Path(self.fs.path).exists())
+        self.assertEqual(identity.call_args.kwargs["headers"]["Authorization"], "Bearer user-private")
+
+    def test_organization_device_flow(self):
+        self._enter(patch.dict(os.environ, FULCRUM_FEISHU_APP_ID="cli_1", FULCRUM_FEISHU_APP_SECRET="secret"))
+        form = self._enter(patch.object(auth, "form"))
+        form.side_effect = [self.challenge, {"access_token": "user-private"}]
+        self._enter(patch.object(auth, "request_json", return_value={"code": 0, "data": {"open_id": "ou_1", "tenant_key": "tenant1"}}))
+        self.assertTrue(self.web()["feishu"]["organization_available"])
+        self.web("/feishu/bind", {"mode": "organization"})
+        self.wait(lambda: self.fs.status()["bound"])
+        self.assertEqual(form.call_args_list[0].args, (auth.DEVICE, {"client_id": "cli_1"}, {"Authorization": "Basic Y2xpXzE6c2VjcmV0"}))
+        self.assertEqual(form.call_args.args[0], auth.TOKEN)
+        self.assertNotIn("app_secret", self.fs.account)
+        self.assertNotIn("user-private", Path(self.fs.path).read_text())
+        self.exercise("feishu")
+
+    def test_unlink_during_poll_discards_late_credentials(self):
+        polling, release = threading.Event(), threading.Event()
+        def late(*args):
+            polling.set()
+            release.wait(3)
+            return {"client_id": "old", "client_secret": "late-secret", "user_info": {"open_id": "late", "tenant_key": "tenant1"}}
+        form = self._enter(patch.object(auth, "form"))
+        answers = iter([{"supported_auth_methods": ["client_secret"]}, self.challenge])
+        form.side_effect = lambda *args: next(answers) if args[1]["action"] != "poll" else late(*args)
+        self.web("/feishu/bind", {})
+        self.assertTrue(polling.wait(3))
+        self.web("/feishu/unlink", {})
+        current = self.web("/feishu/bind", {"app_id": "cli_1", "app_secret": "current"})
+        release.set()
+        self.message("feishu", "confirm", current["pair_command"])
+        self.wait(lambda: self.fs.status()["bound"])
+        self.assertEqual(self.fs.account["owner"], "ou_1")
+        self.assertNotIn("late-secret", Path(self.fs.path).read_text())
+
+    def test_device_slow_down_and_bad_verification_link(self):
+        for interval, expected in ((5, 10), (58, 60)):
+            with patch.object(auth, "form", return_value={"error": "slow_down"}):
+                self.assertEqual(auth.advance({"phase": "registration", "device_code": "x", "interval": interval}),
+                                 {"interval": expected})
+        for url in ("https://feishu.cn.example.org/", "https://evil.org@feishu.cn/", "http://open.feishu.cn/"):
+            with self.assertRaises(auth.AuthorizationEnded):
+                auth.challenge("registration", {"verification_uri_complete": url, "device_code": "x"})
 
     def test_wechat_bound_private_chat(self):
         # The QR renderer is optional. Exercise the full polling and binding path in a core-only install too.
@@ -241,7 +326,7 @@ class FeishuSDK(unittest.TestCase):
         script = textwrap.dedent("""
             import json, runpy, sys, threading
             import lark_oapi
-            payload = {"schema": "2.0", "header": {"event_type": "im.message.receive_v1"}, "event": {
+            payload = {"schema": "2.0", "header": {"event_type": "im.message.receive_v1", "app_id": "app", "tenant_key": "tenant1"}, "event": {
                 "message": {"message_id": "om_1", "chat_id": "oc_1", "chat_type": "p2p",
                             "message_type": "text", "content": json.dumps({"text": "报价到了"})},
                 "sender": {"sender_type": "user", "sender_id": {"open_id": "ou_1"}},
@@ -262,7 +347,7 @@ class FeishuSDK(unittest.TestCase):
                 child.stdin.flush()
                 self.assertTrue(select.select([child.stdout], [], [], 20)[0])
                 self.assertEqual(json.loads(child.stdout.readline()), {
-                    "id": "om_1", "chat": "oc_1", "chat_type": "p2p", "message_type": "text",
+                    "id": "om_1", "app_id": "app", "tenant_key": "tenant1", "chat": "oc_1", "chat_type": "p2p", "message_type": "text",
                     "sender": "ou_1", "sender_type": "user", "text": "报价到了",
                 })
                 self.assertFalse(select.select([child.stdout], [], [], .1)[0])

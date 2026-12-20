@@ -1,4 +1,4 @@
-"""Feishu self-built bot, using the official SDK for its outbound WebSocket."""
+"""Private Feishu assistant with owner authorization and an outbound SDK WebSocket."""
 
 import hmac
 import json
@@ -10,13 +10,12 @@ import sys
 import threading
 import time
 
-from fulcrum.adapters.mobile import ChannelError, MobileChannel, request_json, require_module
-
-API = "https://open.feishu.cn/open-apis"
+from fulcrum.adapters import feishu_auth as auth
+from fulcrum.adapters.mobile import ChannelError, MobileChannel, qr_image, request_json, require_module
 
 
 def feishu_api(path, body, token=None):
-    response = request_json(API + path, body, headers={"Authorization": "Bearer " + token} if token else {})
+    response = request_json(auth.API + path, body, headers={"Authorization": "Bearer " + token} if token else {})
     if response.get("code") != 0:
         raise ChannelError(f"飞书拒绝了请求（错误码 {response.get('code')}），请检查应用凭据、权限及发布状态。")
     return response
@@ -30,8 +29,36 @@ class FeishuAdapter(MobileChannel):
         self.proc = None
         self.access = None
 
+    def status(self):
+        return dict(super().status(), organization_available=all(auth.organization()))
+
+    def _authorization_view(self, state):
+        public = {"authorizing": True}
+        if "verification_url" in state:
+            url = state["verification_url"]
+            public.update(verification_url=url, qr_image=qr_image(url),
+                          confirm_identity=bool(state.get("expected_owner")))
+        return public
+
     def prepare(self, body):
         require_module("lark_oapi", "feishu")
+        # Older local API clients can still explicitly pair a preconfigured bot.
+        if "app_id" in body or "app_secret" in body:
+            return self._pair_by_code(body)
+        require_module("qrcode", "feishu")
+        mode = body.get("mode", "personal")
+        if mode == "personal":
+            state = auth.begin_personal()
+        elif mode == "organization":
+            app_id, secret = auth.organization()
+            if not app_id or not secret:
+                raise ValueError("此工作站尚未配置组织应用。")
+            state = auth.begin_device(dict(app_id=app_id, app_secret=secret, organization=True))
+        else:
+            raise ValueError("未知的飞书授权方式。")
+        return state, self._authorization_view(state)
+
+    def _pair_by_code(self, body):
         app_id, secret = body.get("app_id"), body.get("app_secret")
         if not all(isinstance(v, str) and v.strip() for v in (app_id, secret)):
             raise ValueError("请填写飞书应用的 App ID 和 App Secret。")
@@ -41,16 +68,25 @@ class FeishuAdapter(MobileChannel):
         account["expires"] = time.monotonic() + 600
         return account, {"pair_command": "/bind " + account["pair_code"]}
 
+    def _secret(self, account):
+        if account.get("organization"):
+            app_id, secret = auth.organization()
+            if account["app_id"] != app_id or not secret:
+                raise ChannelError("请恢复此绑定使用的组织应用配置，或重新绑定。")
+            return secret
+        return account["app_secret"]
+
     def _token(self, account):
         with self.changed:
-            if self.access and self.access[:2] == (account["app_id"], account["app_secret"]):
+            secret = self._secret(account)
+            if self.access and self.access[:2] == (account["app_id"], secret):
                 if self.access[2] > time.monotonic():
                     return self.access[3]
             data = feishu_api("/auth/v3/tenant_access_token/internal", {
-                "app_id": account["app_id"], "app_secret": account["app_secret"],
+                "app_id": account["app_id"], "app_secret": secret,
             })
             token = data["tenant_access_token"]
-            self.access = (account["app_id"], account["app_secret"], time.monotonic() + data["expire"] - 60, token)
+            self.access = (account["app_id"], secret, time.monotonic() + data["expire"] - 60, token)
             return token
 
     def interrupt(self):
@@ -60,16 +96,46 @@ class FeishuAdapter(MobileChannel):
                 self.proc.terminate()
 
     def receive(self, account):
+        if "phase" not in account:
+            self._subscribe(account)
+            return
+        with self.changed:
+            if self.changed.wait_for(lambda: self.closed or self.account is not account, timeout=account.get("interval", 0)):
+                return
+        try:
+            next_state = auth.advance(account)
+        except auth.AuthorizationEnded as exc:
+            self._expire_pairing(account, str(exc))
+            return
         with self.changed:
             if self.closed or self.account is not account:
                 return
+            if account["expires"] <= time.monotonic():
+                self._expire_pairing(account)
+            elif "owner" in next_state:
+                if next_state.get("organization"):
+                    next_state.pop("app_secret")
+                self.bind(account, next_state)
+            elif "phase" in next_state:
+                next_state["route"] = account["route"]
+                next_state.setdefault("expires", account["expires"])
+                self._set_pairing(next_state, self._authorization_view(next_state))
+            else:
+                account["interval"] = next_state["interval"]
+                self.notice = ""
+
+    def _subscribe(self, account):
+        with self.changed:
+            if self.closed or self.account is not account:
+                return
+            secret = self._secret(account)
             proc = self.proc = subprocess.Popen(
                 [sys.executable, "-m", "fulcrum.adapters.feishu"], stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
             )
         try:
             # The child owns the SDK's event loop. Its first frame is private and never appears in argv.
-            proc.stdin.write(json.dumps([account["app_id"], account["app_secret"]]) + "\n")
+            proc.stdin.write(json.dumps([account["app_id"], secret]) + "\n")
             proc.stdin.flush()
             for line in proc.stdout:
                 event = json.loads(line)
@@ -99,7 +165,7 @@ class FeishuAdapter(MobileChannel):
                     self.proc = None
 
     def _accept(self, account, event):
-        if (event.get("chat_type") != "p2p" or event.get("sender_type") != "user"
+        if (event.get("app_id") != account["app_id"] or event.get("chat_type") != "p2p" or event.get("sender_type") != "user"
                 or event.get("message_type") != "text" or not all(event.get(k) for k in
                     ("sender", "chat", "id", "text"))):
             return
@@ -109,7 +175,9 @@ class FeishuAdapter(MobileChannel):
                 self.bind(account, {"app_id": account["app_id"], "app_secret": account["app_secret"],
                                     "owner": event["sender"], "chat": event["chat"]})
             return
-        if (event["sender"] == account["owner"] and event["chat"] == account["chat"]
+        if (event["sender"] == account["owner"]
+                and (not account.get("tenant_key") or event.get("tenant_key") == account["tenant_key"])
+                and (not account.get("chat") or event["chat"] == account["chat"])
                 and not event["text"].strip().startswith("/bind ")):
             self.notice = ""
             self.deliver_inbound(account, event["id"], event["text"])
@@ -117,10 +185,13 @@ class FeishuAdapter(MobileChannel):
     def send_text(self, account, text, part_id):
         token = self._token(account)
         try:
-            feishu_api("/im/v1/messages?receive_id_type=chat_id", {
-                "receive_id": account["chat"], "msg_type": "text",
+            recipient_type = "chat_id" if account.get("chat") else "open_id"
+            receipt = feishu_api("/im/v1/messages?receive_id_type=" + recipient_type, {
+                "receive_id": account.get("chat") or account["owner"], "msg_type": "text",
                 "content": json.dumps({"text": text}, ensure_ascii=False), "uuid": part_id,
             }, token)
+            if not (receipt.get("data") or {}).get("message_id"):
+                raise ChannelError("飞书未返回消息回执，将重试投递。")
         except ValueError:
             with self.changed:
                 self.access = None
@@ -148,6 +219,7 @@ def _listen_child():
         if msg.chat_type != "p2p" or msg.message_type != "text" or sender.sender_type != "user":
             return
         event = {"id": msg.message_id, "chat": msg.chat_id, "chat_type": msg.chat_type,
+                 "app_id": data.header.app_id, "tenant_key": sender.tenant_key or data.header.tenant_key,
                  "message_type": msg.message_type, "sender": sender.sender_id.open_id,
                  "sender_type": sender.sender_type, "text": json.loads(msg.content).get("text")}
         print(json.dumps(event), file=frames, flush=True)

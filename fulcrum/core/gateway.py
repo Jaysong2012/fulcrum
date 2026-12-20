@@ -592,6 +592,7 @@ class GatewayManager:
                            "ANTHROPIC_AUTH_TOKEN": prof.api_key, "ANTHROPIC_API_KEY": prof.api_key, **prof.extra_env}
                 excluded = ("OPENAI_API_KEY", "CODEX_API_KEY")
             proc_env.update(payload)
+            excluded = (*excluded, "FULCRUM_FEISHU_APP_SECRET")
             for key in excluded:
                 proc_env.pop(key, None)
             if prof.proxy:

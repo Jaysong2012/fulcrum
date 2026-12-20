@@ -1,7 +1,9 @@
 """Private text channels. A binding identifies one owner and one destination."""
 
+import base64
 import hashlib
 import importlib.util
+import io
 import json
 import logging
 import os
@@ -20,6 +22,15 @@ from fulcrum.core.types import InboundMessage
 def require_module(name, extra):
     if importlib.util.find_spec(name) is None:
         raise ValueError(f"请在运行 Fulcrum 的 Python 环境安装渠道依赖：python3 -m pip install '.[{extra}]'")
+
+
+def qr_image(content):
+    import qrcode
+    from qrcode.image.svg import SvgPathImage
+
+    buf = io.BytesIO()
+    qrcode.make(content, image_factory=SvgPathImage).save(buf)
+    return "data:image/svg+xml;base64," + base64.b64encode(buf.getvalue()).decode()
 
 
 def request_json(url, body=None, *, headers=None, timeout=15):
@@ -98,23 +109,27 @@ class MobileChannel(ChannelAdapter):
                 raise ValueError("已有绑定或绑定正在进行，请先取消原绑定。")
             account, public = self.prepare(body)
             account["route"] = self.name + ":" + uuid.uuid4().hex
-            self.account, self.pending, self.notice = account, public, ""
-            self.pairing_timer = threading.Timer(account["expires"] - time.monotonic(), self._expire_pairing, (account,))
-            self.pairing_timer.daemon = True
-            self.pairing_timer.start()
-            self.changed.notify_all()
+            self._set_pairing(account, public)
             return self.status()
+
+    def _set_pairing(self, account, public):
+        self._cancel_timer()
+        self.account, self.pending, self.notice = account, public, ""
+        self.pairing_timer = threading.Timer(account["expires"] - time.monotonic(), self._expire_pairing, (account,))
+        self.pairing_timer.daemon = True
+        self.pairing_timer.start()
+        self.changed.notify_all()
 
     def _cancel_timer(self):
         if self.pairing_timer:
             self.pairing_timer.cancel()
             self.pairing_timer = None
 
-    def _expire_pairing(self, account):
+    def _expire_pairing(self, account, notice="绑定已过期，请重新绑定。"):
         with self.changed:
             if self.account is account:
                 self._cancel_timer()
-                self.account, self.pending, self.notice = None, {}, "绑定已过期，请重新绑定。"
+                self.account, self.pending, self.notice = None, {}, notice
                 self.interrupt()
                 self.changed.notify_all()
 

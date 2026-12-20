@@ -49,7 +49,9 @@ python3 -m fulcrum serve
 Open **设置 → 手机渠道** in the local Web interface.
 
 - **WeChat** — Request a QR code, scan it with your personal account and confirm on your phone. If WeChat displays a pairing code, enter it on the local page. Once paired, send `/status` in the assistant chat to establish the reply context.
-- **Feishu** — Create an enterprise self-built app, enable its bot and grant `im:message.p2p_msg:readonly` and `im:message:send_as_bot`. Enter the App ID and App Secret on the local page and start the connection. In Feishu, select long connection mode, subscribe to `im.message.receive_v1` and publish a version available to your account. Within ten minutes, send the entire displayed `/bind …` command to the bot in a private chat. Send `/status` to verify delivery.
+- **Feishu** — Select **连接飞书** and scan the QR code or open the Feishu authorization page. Confirm creation of your personal bot. If prompted to confirm your identity again, use the same Feishu account. Once the settings page shows **已绑定**, send `/status` privately to the bot. Feishu issues the app credentials. The workstation initiates all connections.
+
+**Existing organization apps.** An operator can set `FULCRUM_FEISHU_APP_ID` and `FULCRUM_FEISHU_APP_SECRET` in the service environment. Members can then select **组织应用** and authorize with their own account. Enable the bot, grant `im:message.p2p_msg:readonly` and `im:message:send_as_bot`, select long connection mode, subscribe to `im.message.receive_v1` and publish the app to the intended members.
 
 Each channel accepts private text from its paired owner. Delegate in plain language and reply with `/approve <id> [choice]` or `/reject <id> [reason]`. Keep the workstation and service online to receive notifications. Bindings persist in the workstation data directory under `channels/`. Unlink the account from the same settings page. Each new pairing has its own delivery destination.
 
