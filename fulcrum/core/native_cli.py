@@ -1,87 +1,95 @@
-"""Check a user's existing CLI connection without importing its credentials or model settings."""
+"""Check a user's existing CLI connections via AgentCliRegistry without importing credentials."""
 
-from concurrent.futures import ThreadPoolExecutor
-import json
+from __future__ import annotations
+
 import os
-import signal
-import subprocess
-import tempfile
+from typing import Any, Dict, Optional, Sequence
 
 from fulcrum.config import detect_cli_binary
+from fulcrum.core.cli_adapters.base import PROBE_PROMPT, PROBE_REPLY, ProbeResult
+from fulcrum.core.cli_adapters.registry import AgentCliRegistry, create_default_registry
 
-PROBE_REPLY = "FULCRUM_OK"
-PROBE_PROMPT = "Reply with exactly FULCRUM_OK. Do not use tools or inspect files."
 
-
-def native_environment(provider, extra_env):
-    env = {**os.environ, **extra_env}
-    # A seat only inherits credentials intended for its own CLI.
-    excluded = (("OPENAI_API_KEY", "CODEX_API_KEY") if provider == "claude-code" else
-                ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_CUSTOM_HEADERS", "CLAUDE_CODE_OAUTH_TOKEN"))
-    for key in (*excluded, "FULCRUM_FEISHU_APP_SECRET"):
-        env.pop(key, None)
+def native_environment(
+    provider: str,
+    extra_env: Optional[Dict[str, str]] = None,
+    *,
+    registry: Optional[AgentCliRegistry] = None,
+) -> Dict[str, str]:
+    """Builds a credential-isolated environment for a CLI engine via its registered adapter."""
+    reg = registry or create_default_registry()
+    adapter = reg.get(provider)
+    if adapter is not None:
+        return adapter.build_native_env(extra_env)
+    env = {**os.environ, **(extra_env or {})}
+    env.pop("FULCRUM_FEISHU_APP_SECRET", None)
     return env
 
 
-def _probe(provider, binary, extra_env):
-    if provider == "claude-code":
-        args = ["-p", "--output-format", "json", "--tools", "", "--no-session-persistence", PROBE_PROMPT]
-    else:
-        args = ["exec", "--json", "--ephemeral", "--sandbox", "read-only", "--skip-git-repo-check", PROBE_PROMPT]
-    try:
-        with tempfile.TemporaryDirectory() as cwd, tempfile.TemporaryFile() as output:
-            with subprocess.Popen([binary, *args], cwd=cwd, env=native_environment(provider, extra_env),
-                                  stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.DEVNULL,
-                                  start_new_session=True) as proc:
-                try:
-                    rc = proc.wait(timeout=30)
-                except subprocess.TimeoutExpired:
-                    try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    return False
-            if rc or output.tell() > 1024 * 1024:
-                return False
-            output.seek(0)
-            if provider == "claude-code":
-                event = json.load(output)
-                return (isinstance(event, dict) and event.get("type") == "result" and not event.get("is_error")
-                        and PROBE_REPLY in str(event.get("result") or ""))
-            replied = completed = False
-            for line in output:
-                if not line.lstrip().startswith(b"{"):
-                    continue
-                event = json.loads(line)
-                kind = event.get("type")
-                if kind in ("turn.failed", "error"):
-                    return False
-                if kind == "item.completed":
-                    item = event.get("item") or {}
-                    if item.get("type") == "agent_message" and PROBE_REPLY in str(item.get("text") or ""):
-                        replied = True
-                if kind == "turn.completed":
-                    completed = True
-            return replied and completed
-    except (OSError, ValueError, AttributeError):
-        return False
+def discover_agent_clis(
+    runtime_or_config: Any,
+    *,
+    agent_ids: Optional[Sequence[str]] = None,
+    registry: Optional[AgentCliRegistry] = None,
+    timeout: float = 30.0,
+    enabled_only: bool = True,
+) -> Dict[str, ProbeResult]:
+    """Probes registered agent CLI adapters concurrently via `AgentCliRegistry`."""
+    reg = registry or create_default_registry()
+    is_dict = isinstance(runtime_or_config, dict)
+    return reg.probe_all(
+        agent_ids=agent_ids,
+        config=None if is_dict else runtime_or_config,
+        runtime=runtime_or_config if is_dict else None,
+        timeout=timeout,
+        enabled_only=enabled_only,
+        binary_resolver=detect_cli_binary,
+    )
 
 
-def discover_native_clis(runtime, providers=("claude-code", "codex")):
+def discover_native_clis(
+    runtime: Dict[str, Any],
+    providers: Sequence[str] = ("claude-code", "codex"),
+    *,
+    registry: Optional[AgentCliRegistry] = None,
+) -> Dict[str, str]:
     """Return verified provider/binary pairs in preference order. Do not run this on Web reads."""
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        probes = []
-        for provider in providers:
-            name = "claude" if provider == "claude-code" else "codex"
-            binary = detect_cli_binary(name, runtime.get(name + "_bin", name))
-            if binary:
-                probes.append((provider, binary, pool.submit(_probe, provider, binary, runtime.get("extra_env", {}))))
-        return {provider: binary for provider, binary, result in probes if result.result()}
+    reg = registry or create_default_registry()
+    provider_list = list(providers)
+    canonical_to_requested: Dict[str, str] = {}
+    targets = []
+    for p in provider_list:
+        adapter = reg.get(p)
+        if adapter is None:
+            continue
+        if adapter.id not in canonical_to_requested:
+            canonical_to_requested[adapter.id] = p
+            targets.append(adapter.id)
+    results = reg.probe_all(
+        agent_ids=targets,
+        runtime=runtime,
+        binary_resolver=detect_cli_binary,
+    )
+    verified: Dict[str, str] = {}
+    for cid in targets:
+        res = results.get(cid)
+        if res and res.ok and res.binary:
+            verified[canonical_to_requested[cid]] = res.binary
+    return verified
 
 
-def apply_native_clis(runtime, verified):
+def apply_native_clis(
+    runtime: Dict[str, Any],
+    verified: Dict[str, str],
+    *,
+    registry: Optional[AgentCliRegistry] = None,
+) -> None:
+    """Applies verified CLI paths into legacy `runtime` dict without hardcoding binary keys."""
+    reg = registry or create_default_registry()
     runtime["native_cli"] = list(verified)
     if verified and runtime.get("provider") not in verified:
         runtime["provider"] = next(iter(verified))
     for engine, path in verified.items():
-        runtime["claude_bin" if engine == "claude-code" else "codex_bin"] = path
+        adapter = reg.get(engine)
+        bin_name = (adapter.default_bin or adapter.id) if adapter else ("claude" if engine == "claude-code" else engine)
+        runtime[f"{bin_name}_bin"] = path
