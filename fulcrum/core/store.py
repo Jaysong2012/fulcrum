@@ -140,11 +140,42 @@ class StateStore:
         self._conn.row_factory = sqlite3.Row
         with self._lock:
             self._conn.executescript(_SCHEMA_SQL)
+            self._migrate_schema_locked()
             self._conn.commit()
         try:
             os.chmod(db_path, 0o600)
         except OSError:
             pass
+
+    def _migrate_schema_locked(self) -> None:
+        """Idempotently upgrades legacy SQLite tables via ALTER TABLE ADD COLUMN without data loss."""
+        session_cols = {row[1] for row in self._conn.execute("PRAGMA table_info(sessions)").fetchall()}
+        session_additions = (
+            ("instance_id", "TEXT NOT NULL DEFAULT ''"),
+            ("agent_id", "TEXT NOT NULL DEFAULT ''"),
+            ("model", "TEXT NOT NULL DEFAULT ''"),
+            ("effort", "TEXT NOT NULL DEFAULT ''"),
+            ("keep_open", "INTEGER NOT NULL DEFAULT 0"),
+            ("profile_id", "TEXT NOT NULL DEFAULT ''"),
+        )
+        for col, ddl in session_additions:
+            if col not in session_cols:
+                self._conn.execute(f"ALTER TABLE sessions ADD COLUMN {col} {ddl}")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sessions_instance_id ON sessions(instance_id, updated_at DESC)"
+        )
+
+        decision_cols = {row[1] for row in self._conn.execute("PRAGMA table_info(decisions)").fetchall()}
+        decision_additions = (
+            ("scope", "TEXT NOT NULL DEFAULT 'goal'"),
+            ("dispatch_id", "TEXT NOT NULL DEFAULT ''"),
+        )
+        for col, ddl in decision_additions:
+            if col not in decision_cols:
+                self._conn.execute(f"ALTER TABLE decisions ADD COLUMN {col} {ddl}")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_decisions_dispatch_id ON decisions(dispatch_id, status)"
+        )
 
     def close(self) -> None:
         with self._lock:
@@ -234,8 +265,9 @@ class StateStore:
                     task_id, seat_id, seat_name, session_id, title, source_adapter, channel_id,
                     status, conversational, callback_chief, initialized, sticky_closed,
                     turn_count, worktrees_json, last_step, last_result_preview, gateway_slot,
+                    instance_id, agent_id, model, effort, keep_open, profile_id,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(task_id) DO UPDATE SET
                     seat_id=excluded.seat_id,
                     seat_name=excluded.seat_name,
@@ -253,6 +285,12 @@ class StateStore:
                     last_step=excluded.last_step,
                     last_result_preview=excluded.last_result_preview,
                     gateway_slot=excluded.gateway_slot,
+                    instance_id=excluded.instance_id,
+                    agent_id=excluded.agent_id,
+                    model=excluded.model,
+                    effort=excluded.effort,
+                    keep_open=excluded.keep_open,
+                    profile_id=excluded.profile_id,
                     updated_at=excluded.updated_at
                 """,
                 (
@@ -273,12 +311,19 @@ class StateStore:
                     rec.last_step,
                     rec.last_result_preview,
                     rec.gateway_slot,
+                    rec.instance_id,
+                    rec.agent_id,
+                    rec.model,
+                    rec.effort,
+                    int(rec.keep_open),
+                    rec.profile_id,
                     rec.created_at,
                     rec.updated_at,
                 ),
             )
 
     def _row_to_session(self, row: sqlite3.Row) -> SessionRecord:
+        keys = set(row.keys())
         return SessionRecord(
             task_id=row["task_id"],
             seat_id=row["seat_id"],
@@ -297,6 +342,12 @@ class StateStore:
             last_step=row["last_step"],
             last_result_preview=row["last_result_preview"],
             gateway_slot=row["gateway_slot"],
+            instance_id=row["instance_id"] if "instance_id" in keys else "",
+            agent_id=row["agent_id"] if "agent_id" in keys else "",
+            model=row["model"] if "model" in keys else "",
+            effort=row["effort"] if "effort" in keys else "",
+            keep_open=bool(row["keep_open"]) if "keep_open" in keys else False,
+            profile_id=row["profile_id"] if "profile_id" in keys else "",
             created_at=float(row["created_at"]),
             updated_at=float(row["updated_at"]),
         )
@@ -305,6 +356,22 @@ class StateStore:
         with self._lock:
             row = self._conn.execute("SELECT * FROM sessions WHERE task_id = ?", (task_id,)).fetchone()
             return self._row_to_session(row) if row else None
+
+    def get_session_by_instance(self, instance_id: str) -> Optional[SessionRecord]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM sessions WHERE instance_id = ? ORDER BY updated_at DESC LIMIT 1",
+                (instance_id,),
+            ).fetchone()
+            return self._row_to_session(row) if row else None
+
+    def list_sessions_by_instance(self, instance_id: str, limit: int = 20) -> List[SessionRecord]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM sessions WHERE instance_id = ? ORDER BY updated_at DESC LIMIT ?",
+                (instance_id, limit),
+            ).fetchall()
+            return [self._row_to_session(r) for r in rows]
 
     def latest_channel_session(self, seat_id: str, source: str, channel_id: str, conversational: bool) -> Optional[SessionRecord]:
         with self._lock:
@@ -509,13 +576,14 @@ class StateStore:
                 """
                 INSERT INTO decisions (
                     decision_id, title, question, recommend, alternatives, context,
-                    status, resolution, source_seat, links_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    status, resolution, source_seat, links_json, scope, dispatch_id, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(decision_id) DO UPDATE SET
                     title=excluded.title, question=excluded.question, recommend=excluded.recommend,
                     alternatives=excluded.alternatives, context=excluded.context, status=excluded.status,
                     resolution=excluded.resolution, source_seat=excluded.source_seat,
-                    links_json=excluded.links_json, updated_at=excluded.updated_at
+                    links_json=excluded.links_json, scope=excluded.scope, dispatch_id=excluded.dispatch_id,
+                    updated_at=excluded.updated_at
                 WHERE ? = 0
                 """,
                 (
@@ -529,6 +597,8 @@ class StateStore:
                     item.resolution,
                     item.source_seat,
                     json.dumps(item.links, ensure_ascii=False),
+                    item.scope or "goal",
+                    item.dispatch_id or "",
                     item.created_at,
                     item.updated_at,
                     int(create_only),
@@ -539,6 +609,7 @@ class StateStore:
             return bool(changed.rowcount)
 
     def _row_to_decision(self, row: sqlite3.Row) -> DecisionItem:
+        keys = set(row.keys())
         return DecisionItem(
             decision_id=row["decision_id"],
             title=row["title"],
@@ -550,6 +621,8 @@ class StateStore:
             resolution=row["resolution"],
             source_seat=row["source_seat"],
             links=json.loads(row["links_json"] or "[]"),
+            scope=row["scope"] if "scope" in keys else "goal",
+            dispatch_id=row["dispatch_id"] if "dispatch_id" in keys else "",
             created_at=float(row["created_at"]),
             updated_at=float(row["updated_at"]),
         )
@@ -565,18 +638,33 @@ class StateStore:
         with self._lock:
             return self._conn.execute("SELECT count(*) FROM decisions WHERE status='pending'").fetchone()[0]
 
-    def list_decisions(self, status: Optional[str] = None, limit: int = 100) -> List[DecisionItem]:
+    def list_decisions(
+        self,
+        status: Optional[str] = None,
+        limit: int = 100,
+        *,
+        scope: Optional[str] = None,
+        dispatch_id: Optional[str] = None,
+    ) -> List[DecisionItem]:
         with self._lock:
+            clauses: List[str] = []
+            params: List[Any] = []
             if status:
-                rows = self._conn.execute(
-                    "SELECT * FROM decisions WHERE status = ? ORDER BY updated_at DESC LIMIT ?",
-                    (status, limit),
-                ).fetchall()
-            else:
-                rows = self._conn.execute(
-                    "SELECT * FROM decisions ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, updated_at DESC LIMIT ?",
-                    (limit,),
-                ).fetchall()
+                clauses.append("status = ?")
+                params.append(status)
+            if scope:
+                clauses.append("scope = ?")
+                params.append(scope)
+            if dispatch_id:
+                clauses.append("dispatch_id = ?")
+                params.append(dispatch_id)
+            where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+            order = "ORDER BY updated_at DESC" if status else "ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, updated_at DESC"
+            params.append(limit)
+            rows = self._conn.execute(
+                f"SELECT * FROM decisions {where}{order} LIMIT ?",
+                params,
+            ).fetchall()
             return [self._row_to_decision(r) for r in rows]
 
     # ── L1 Audit Logs ─────────────────────────────────────────────────────────

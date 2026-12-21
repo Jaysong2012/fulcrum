@@ -44,11 +44,14 @@ For independent work, dispatch compatible available workers together. Use one wo
 Set repo to the repository name or the absolute Git checkout path provided by the owner. The kernel prepares its
 worktree even when the checkout is outside your CLI workspace. Read the recorded decisions and notes before
 asking for a missing path. For tasks about this installation, use fulcrum_source_checkout when provided.
-Match work orders to configured worker roles, workspaces and permissions. Dispatch to a worker ID or auto.
-{"action":"dispatch","tasks":[{"worker":"auto","title":"...","prompt":"...","repo":"optional repository","branch":"optional branch"}]}
+Dispatch dynamic worker tasks specifying optional agent, model, effort, profile, and worktree strategy
+(inherit_goal, new_child, existing_path, or none); omit agent to use the default enabled CLI.
+{"action":"dispatch","tasks":[{"agent":"optional cli id","model":"optional","effort":"optional","profile":"optional","worktree":"inherit_goal","title":"...","prompt":"...","repo":"optional repository","branch":"optional branch"}]}
 Wait for worker results. Read report_path if the excerpt is insufficient. Parallel changes integrate before
 the next batch. For integration status "needs_review", dispatch one task with "integrates": "<job id>",
 title and prompt to reconcile both worktrees on the primary branch and verify the result."""
+
+VALID_WORKTREE_STRATEGIES = ("inherit_goal", "new_child", "existing_path", "none")
 
 SOLO_CHARTER = _GOAL_RULES + """
 You are the sole executor. Inspect, implement and verify the work yourself.
@@ -250,9 +253,10 @@ class GoalEngine:
             os.close(directory)
 
     def start(self):
-        # Leave a launch thread for each seat, including hot expansion to eight workers.
+        # Leave launch threads for concurrent dynamic workers and planners.
         self._launch_pool = concurrent.futures.ThreadPoolExecutor(
-            max_workers=max(9, len(self.kernel.config.all_seats())), thread_name_prefix="fulcrum-launch"
+            max_workers=max(9, self.kernel.max_concurrent_workers() + 4, len(self.kernel.config.all_seats())),
+            thread_name_prefix="fulcrum-launch",
         )
         self.thread = threading.Thread(target=self._loop, daemon=True, name="fulcrum-goals")
         self.thread.start()
@@ -293,7 +297,7 @@ class GoalEngine:
                             break
                         seats = self.kernel.config.all_seats()
                         in_use = [self.kernel.config.workspace_for(seat) for seat in seats]
-                        for session in self.kernel._active_session_by_seat.values():
+                        for session in self.kernel.active_sessions():
                             in_use.extend(w["worktree_path"] for w in session.worktrees.values())
                         if any(os.path.commonpath((real, os.path.realpath(p))) == real for p in in_use):
                             continue
@@ -438,12 +442,12 @@ class GoalEngine:
                 raise ValueError("This goal is not executing")
             goal.update(status="interrupted", result="Paused by owner. Check previous work before continuing.")
             for job in goal["tasks"]:
-                if job["status"] == "running":
+                if job["status"] in ("running", "waiting_gate"):
                     job.update(status="interrupted", result="Paused by owner")
                 elif job["status"] == "queued":
                     job.update(status="cancelled", result="Paused before dispatch")
             self._save(goal)
-            sessions = [session for session in self.kernel._active_session_by_seat.values()
+            sessions = [session for session in self.kernel.active_sessions()
                         if session.source_adapter == "kernel" and session.channel_id == gid]
             for session in sessions:
                 self.kernel._goal_callbacks.pop(session.task_id, None)
@@ -452,6 +456,64 @@ class GoalEngine:
         for session in sessions:
             self.kernel.stop_reserved_session(session)
         return goal
+
+    def create_task_gate(
+        self,
+        gid: str,
+        job_id: str,
+        *,
+        question: str,
+        recommend: str,
+        alternatives: str = "",
+        kind: str = "decision",
+        title: str = "",
+    ):
+        """Creates a non-blocking task-scoped L2 Gate: pauses only `job_id` while sibling workers keep running."""
+        q_text = required_text({"question": question}, "question")
+        rec_text = required_text({"recommend": recommend}, "recommend")
+        gate_kind = "authorization" if kind == "authorization" else "decision"
+        with self.lock:
+            goal = self.store.get_goal(gid)
+            job = next((j for j in goal["tasks"] if j["id"] == job_id), None)
+            if not job:
+                raise KeyError(f"Task {job_id} not found in goal {gid}")
+            did = new_id("gate")
+            dispatch_id = str(job.get("instance_id") or job["id"])
+            gate_rec = {
+                "id": did,
+                "kind": gate_kind,
+                "scope": "task",
+                "dispatch_id": dispatch_id,
+                "job_id": job["id"],
+                "status": "pending",
+                "question": q_text,
+                "recommend": rec_text,
+                "alternatives": alternatives if gate_kind == "decision" else "",
+            }
+            job["status"] = "waiting_gate"
+            job["gate_decision_id"] = did
+            job["gate"] = gate_rec
+            goal.setdefault("decisions", []).append(gate_rec)
+            self._save(goal)
+            active_session = self.kernel._active_sessions.get(job["id"])
+            if active_session is not None:
+                self.kernel._goal_callbacks.pop(active_session.task_id, None)
+        if active_session is not None:
+            self.kernel.stop_reserved_session(active_session)
+        message = self._waiting_message(goal, gate_rec)
+        return self.kernel.decisions.ask_l2(
+            message=message,
+            decision_id=did,
+            title=title or q_text,
+            question=q_text,
+            recommend=rec_text,
+            alternatives=gate_rec["alternatives"],
+            context=f"{goal['brief']} (task: {job['title']})",
+            source_seat=str(job.get("seat") or self.kernel.config.chief.id),
+            links=[{"goal_id": gid, "job_id": job["id"], "dispatch_id": dispatch_id, "kind": gate_kind, "scope": "task"}],
+            scope="task",
+            dispatch_id=dispatch_id,
+        )
 
     def resume(self, gid):
         with self.lock:
@@ -495,6 +557,9 @@ class GoalEngine:
             "decisions": goal.get("decisions") or [],
             "notes": goal.get("notes") or [],
             "workers": [self.kernel.seat_profile(w) for w in self.kernel.config.workers],
+            "agents": [a.id for a in self.kernel.worker_pool.registry.list_enabled(self.kernel.config)],
+            "profiles": {pid: pc.to_dict() for pid, pc in (getattr(self.kernel.config, "profiles", None) or {}).items()},
+            "max_concurrent_workers": self.kernel.max_concurrent_workers(),
             "configuration": public_value("", config_document(self.kernel.config)),
         }
         checkout = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -509,25 +574,31 @@ class GoalEngine:
         while not self.closing.is_set():
             self.wake.clear()
             try:
-                self.kernel.retire_removed_workers()
                 self.kernel.dispatch_decision_continuations()
             except Exception:
                 logging.exception("Could not dispatch pending decision continuation")
             for goal_id in self.store.schedulable_goal_ids():
                 if self.closing.is_set():
                     return
-                launch_plan = None
+                launch_plans = []
                 with self.lock:
                     if self.closing.is_set():
                         return
                     goal = self.store.get_goal(goal_id)
                     try:
-                        launch_plan = self._advance_locked(goal)
+                        # Advance up to available concurrency budget in one tick so parallel tasks launch promptly.
+                        while True:
+                            plan = self._advance_locked(goal)
+                            if plan is None:
+                                break
+                            launch_plans.append(plan)
+                            if goal["status"] != "working":
+                                break
                     except Exception as exc:
                         logging.exception("Could not advance goal %s", goal["id"])
                         goal.update(status="failed", result=str(exc))
                         self._save(goal, notify=True)
-                if launch_plan is not None:
+                for launch_plan in launch_plans:
                     self._submit_launch(launch_plan)
             self.wake.wait(0.5)
 
@@ -597,46 +668,122 @@ class GoalEngine:
 
         if goal["status"] == "queued":
             seat = self.kernel.config.chief
-            active_planners = sum(s.execution_slot != s.seat_id for s in self.kernel._active_session_by_seat.values())
-            if active_planners < 2 and "planner:" + goal["id"] not in self.kernel._active_session_by_seat:
+            planner_tid = "assistant-" + goal["id"]
+            active_planners = sum(
+                1 for s in self.kernel._active_sessions.values()
+                if s.source_adapter == "kernel" and s.task_id == "assistant-" + s.channel_id
+            )
+            planner_budget = max(2, self.kernel.max_concurrent_workers())
+            if active_planners < planner_budget and planner_tid not in self.kernel._active_sessions:
                 return self._reserve_launch_locked(goal, seat, "", None)
             return None
 
         if goal["status"] == "working":
+            # 1. Reconcile task-scoped non-blocking Gates without halting sibling parallel workers.
+            gate_changed = False
+            for job in goal["tasks"]:
+                if job["status"] != "waiting_gate":
+                    continue
+                did = str(job.get("gate_decision_id") or "")
+                if not did:
+                    continue
+                item = self.store.get_decision(did)
+                if item is None:
+                    gate_rec = job.get("gate") or {}
+                    if gate_rec:
+                        message = self._waiting_message(goal, gate_rec)
+                        self.kernel.decisions.ask_l2(
+                            message=message,
+                            decision_id=did,
+                            title=gate_rec.get("question") or job["title"],
+                            question=gate_rec["question"],
+                            recommend=gate_rec["recommend"],
+                            alternatives=gate_rec.get("alternatives", ""),
+                            context=f"{goal['brief']} (task: {job['title']})",
+                            source_seat=str(job.get("seat") or self.kernel.config.chief.id),
+                            links=[{"goal_id": goal["id"], "job_id": job["id"], "dispatch_id": gate_rec.get("dispatch_id", job["id"]),
+                                    "kind": gate_rec.get("kind", "decision"), "scope": "task"}],
+                            scope="task",
+                            dispatch_id=str(gate_rec.get("dispatch_id") or job["id"]),
+                        )
+                elif item.status != "pending":
+                    gate_changed = True
+                    if isinstance(job.get("gate"), dict):
+                        job["gate"].update(status=item.status, resolution=item.resolution)
+                    for d in goal.get("decisions", []):
+                        if d.get("id") == did:
+                            d.update(status=item.status, resolution=item.resolution)
+                    if item.status == "rejected":
+                        job.update(status="failed", result=item.resolution)
+                    else:
+                        job["gate_resolution"] = item.resolution
+                        job["status"] = "queued"
+            if gate_changed:
+                self._save(goal)
+
+            # 2. Launch queued tasks dynamically up to execution.max_concurrent_workers budget.
             for job in goal["tasks"]:
                 if job["status"] != "queued":
                     continue
+                if self.kernel.active_worker_count() >= self.kernel.max_concurrent_workers():
+                    break
                 try:
-                    seat = self.kernel.pick_idle_worker(job["worker"], repo=str(job.get("repo") or ""))
-                    if not self.kernel.config.workers:
-                        raise ValueError("No worker seats configured")
+                    seat, spec = self.kernel.resolve_dynamic_target(
+                        agent=str(job.get("agent") or ""),
+                        model=str(job.get("model") or ""),
+                        effort=str(job.get("effort") or ""),
+                        profile=str(job.get("profile") or ""),
+                        worker=str(job.get("worker") or ""),
+                        workspace=str(job.get("workspace") or ""),
+                    )
                 except ValueError as exc:
                     job.update(status="failed", result=str(exc))
                     self._save(goal)
                     return None
-                if seat:
-                    prompt = (f"Work order: {job['prompt']}\nGoal: {goal['brief']}\n"
-                              f"Owner scope: {goal['boundary']}\nReport evidence and blockers to the assistant.")
-                    if goal.get("required_checks"):
-                        prompt += "\nOwner acceptance commands: " + json.dumps(goal["required_checks"], ensure_ascii=False)
-                    if goal.get("notes"):
-                        prompt += "\nOwner updates: " + json.dumps(goal["notes"], ensure_ascii=False)
-                    answers = [d for d in goal["decisions"] if d["status"] == "resolved"]
-                    if answers:
-                        prompt += "\nOwner decisions: " + json.dumps(answers, ensure_ascii=False)
-                    return self._reserve_launch_locked(goal, seat, prompt, job)
-            if all(job["status"] not in ("queued", "running") for job in goal["tasks"]):
+                explicit_seat = spec.get("explicit_seat_id") or ""
+                if explicit_seat and f"seat:{explicit_seat}" in self.kernel._active_by_queue:
+                    continue
+                prompt = (f"Work order: {job['prompt']}\nGoal: {goal['brief']}\n"
+                          f"Owner scope: {goal['boundary']}\nReport evidence and blockers to the assistant.")
+                if job.get("gate_resolution"):
+                    prompt += f"\nOwner gate decision for this task: {job['gate_resolution']}"
+                if goal.get("required_checks"):
+                    prompt += "\nOwner acceptance commands: " + json.dumps(goal["required_checks"], ensure_ascii=False)
+                if goal.get("notes"):
+                    prompt += "\nOwner updates: " + json.dumps(goal["notes"], ensure_ascii=False)
+                answers = [d for d in goal["decisions"] if d["status"] == "resolved"]
+                if answers:
+                    prompt += "\nOwner decisions: " + json.dumps(answers, ensure_ascii=False)
+                return self._reserve_launch_locked(goal, seat, prompt, job, spec=spec)
+
+            if all(job["status"] not in ("queued", "running", "waiting_gate") for job in goal["tasks"]):
                 goal["status"] = "queued"
                 self._save(goal)
         return None
 
-    def _reserve_launch_locked(self, goal: Dict[str, Any], seat, prompt: str, job: Optional[Dict[str, Any]]):
+    def _reserve_launch_locked(
+        self,
+        goal: Dict[str, Any],
+        seat,
+        prompt: str,
+        job: Optional[Dict[str, Any]],
+        *,
+        spec: Optional[Dict[str, Any]] = None,
+    ):
         tid = job["id"] if job else "assistant-" + goal["id"]
         note_count = len(goal.get("notes", []))
         gid = goal["id"]
         is_worker_job = job is not None
         if job is not None:
             job.update(status="running", seat=seat.id)
+            if spec:
+                job["agent"] = spec["agent_id"]
+                if spec["model"]:
+                    job["model"] = spec["model"]
+                if spec["effort"]:
+                    job["effort"] = spec["effort"]
+                if spec["profile_id"]:
+                    job["profile"] = spec["profile_id"]
             title = job["title"]
         else:
             limit = max(1, int(self.kernel.config.runtime.get("max_planning_turns", 15)))
@@ -699,17 +846,33 @@ class GoalEngine:
                     return
                 self._save(latest, notify=terminal_notify)
 
-        session = self.kernel.reserve_goal_turn(seat, tid, gid, title, finished, planner=job is None)
+        session = self.kernel.reserve_goal_turn(
+            seat,
+            tid,
+            gid,
+            title,
+            finished,
+            planner=job is None,
+            agent_id=(spec or {}).get("agent_id", ""),
+            model=(spec or {}).get("model", ""),
+            effort=(spec or {}).get("effort", ""),
+            profile_id=(spec or {}).get("profile_id", ""),
+            keep_open=bool((job or {}).get("keep_open", False)),
+            explicit_seat_id=(spec or {}).get("explicit_seat_id", ""),
+        )
+        if job is not None:
+            job["instance_id"] = session.instance_id
+            self._save(goal)
         job_snap = dict(job) if job is not None else None
         return (gid, seat, session, prompt, job_snap, finished)
 
     def _prepare_goal_worktree(
-        self, gid: str, tid: str, seat, repo_arg: str, requested_branch: str
+        self, gid: str, tid: str, seat, repo_arg: str, requested_branch: str, *, force_new_child: bool = False
     ) -> Tuple[str, Dict[str, Dict[str, str]]]:
         """
         Resolves or creates the worktree for a worker task outside the global dispatch lock.
         Sequential tasks in the same goal reuse the goal's repository worktree & branch so code edits
-        carry forward naturally; concurrent tasks on the same repository isolate onto child branches.
+        carry forward naturally; concurrent tasks (or worktree='new_child') isolate onto child branches.
         """
         wt_mgr = self.kernel.worktrees_for(seat)
         try:
@@ -739,15 +902,21 @@ class GoalEngine:
                 if info["worktree_path"] == primary["worktree_path"] and job["status"] == "running":
                     writer = info
 
+        if force_new_child and primary and not writer:
+            writer = primary
+
         if writer:
             # The fork point was captured before launching the sibling, even if it has edited files since.
             head, tree = writer.get("fork_head", ""), writer.get("fork_tree", "")
             if not head or not tree:
                 head, tree = wt_mgr.snapshot(writer["worktree_path"])
-            _, path, branch = wt_mgr.prepare(tid, repo_path, branch_name=f"feat/{tid}", base_ref=head)
+            _, path, branch = wt_mgr.prepare(tid, repo_path, branch_name=req_branch or f"feat/{tid}", base_ref=head)
             wt_mgr.apply_tree_delta(path, head, tree)
             info = dict(repo_path=repo_path, worktree_path=path, branch=branch,
                         parent_worktree=writer["worktree_path"], parent_branch=writer["branch"], fork_head=head, fork_tree=tree)
+        elif force_new_child:
+            _, path, branch = wt_mgr.prepare(tid, repo_path, branch_name=req_branch or f"feat/{tid}", base_ref=base_branch)
+            info = dict(repo_path=repo_path, worktree_path=path, branch=branch)
         else:
             if primary:
                 wt_mgr.restore_collected(primary, latest.get("collected_worktrees", []))
@@ -783,7 +952,7 @@ class GoalEngine:
                 continue
             with self.kernel._worktree_lock:
                 with self.lock:
-                    if (self.kernel._active_session_by_seat.get(session.execution_slot) is not session
+                    if (not self.kernel.is_session_active(session)
                             or session.task_id not in self.kernel._goal_callbacks):
                         return
                     latest = self.store.get_goal(gid)
@@ -864,11 +1033,23 @@ class GoalEngine:
             charter = WORKER_CHARTER
             if job_snap is not None:
                 repo = job_snap.get("repo")
-                with self.kernel._worktree_lock if repo else nullcontext():
-                    if repo:
-                        work_dir, worktrees = self._prepare_goal_worktree(
-                            gid, tid, seat, str(repo), str(job_snap.get("branch") or "")
-                        )
+                wt_strategy = str(job_snap.get("worktree") or ("inherit_goal" if repo else "none")).strip().lower()
+                use_wt = bool(repo) and wt_strategy in ("inherit_goal", "new_child")
+                if wt_strategy == "existing_path":
+                    existing = str(job_snap.get("worktree_path") or job_snap.get("workspace") or "").strip()
+                    if existing:
+                        work_dir = os.path.abspath(os.path.expanduser(existing))
+                with self.kernel._worktree_lock if use_wt else nullcontext():
+                    if use_wt:
+                        if wt_strategy == "new_child":
+                            work_dir, worktrees = self._prepare_goal_worktree(
+                                gid, tid, seat, str(repo), str(job_snap.get("branch") or ""),
+                                force_new_child=True,
+                            )
+                        else:
+                            work_dir, worktrees = self._prepare_goal_worktree(
+                                gid, tid, seat, str(repo), str(job_snap.get("branch") or ""),
+                            )
                     with self.lock:
                         latest = self.store.get_goal(gid)
                         current = next((j for j in latest["tasks"] if j["id"] == tid), None)
@@ -884,7 +1065,7 @@ class GoalEngine:
                         self.store.upsert_session(session)
             else:
                 self._integrate_workers(gid, session)
-                solo = not self.kernel.config.workers
+                solo = not self.kernel.config.workers and not getattr(self.kernel.config, "profiles", None)
                 charter = SOLO_CHARTER if solo else CHARTER
                 with self.kernel._worktree_lock if solo else nullcontext():
                     if solo:
@@ -893,7 +1074,7 @@ class GoalEngine:
                     sys_prompt = self.kernel.build_system_prompt(seat, tid, work_dir=work_dir, charter=charter)
                     signature = hashlib.sha256(sys_prompt.encode()).hexdigest()
                     with self.lock:
-                        if self.kernel._active_session_by_seat.get(session.execution_slot) is not session or tid not in self.kernel._goal_callbacks:
+                        if not self.kernel.is_session_active(session) or tid not in self.kernel._goal_callbacks:
                             return
                         goal = self.store.get_goal(gid)
                         if goal.get("planner_signature") != signature and session.initialized:
@@ -954,28 +1135,95 @@ class GoalEngine:
         elif kind == "failed":
             goal.update(status="failed", result=required_text(action, "result"))
         elif kind in ("decision", "authorization"):
-            goal["decisions"].append(dict(id=new_id("request"), kind=kind, status="pending",
-                                          question=required_text(action, "question"),
-                                          recommend=required_text(action, "recommend"),
-                                          alternatives=str(action.get("alternatives") or "") if kind == "decision" else ""))
-            goal["status"] = "waiting"
+            scope = str(action.get("scope") or "goal").strip().lower()
+            dispatch_id = str(action.get("dispatch_id") or "").strip()
+            if scope == "task" and dispatch_id:
+                target_job = next(
+                    (j for j in goal["tasks"] if j["id"] == dispatch_id or j.get("instance_id") == dispatch_id),
+                    None,
+                )
+                if not target_job:
+                    raise ValueError(f"Unknown task dispatch_id for task gate: {dispatch_id}")
+                did = new_id("gate")
+                gate_rec = dict(
+                    id=did,
+                    kind=kind,
+                    scope="task",
+                    dispatch_id=str(target_job.get("instance_id") or target_job["id"]),
+                    job_id=target_job["id"],
+                    status="pending",
+                    question=required_text(action, "question"),
+                    recommend=required_text(action, "recommend"),
+                    alternatives=str(action.get("alternatives") or "") if kind == "decision" else "",
+                )
+                target_job["status"] = "waiting_gate"
+                target_job["gate_decision_id"] = did
+                target_job["gate"] = gate_rec
+                goal["decisions"].append(gate_rec)
+                goal["status"] = "working"
+            else:
+                goal["decisions"].append(dict(
+                    id=new_id("request"), kind=kind, scope="goal", status="pending",
+                    question=required_text(action, "question"),
+                    recommend=required_text(action, "recommend"),
+                    alternatives=str(action.get("alternatives") or "") if kind == "decision" else "",
+                ))
+                goal["status"] = "waiting"
         elif kind == "worktree" and not self.kernel.config.workers:
             goal.update(status="queued", solo_repo=required_text(action, "repo"))
         elif kind == "dispatch":
             tasks = action.get("tasks")
-            if not isinstance(tasks, list) or not tasks or not self.kernel.config.workers:
-                raise ValueError("Dispatch requires configured workers and at least one task")
+            if not isinstance(tasks, list) or not tasks:
+                raise ValueError("Dispatch requires at least one task")
             jobs: List[Dict[str, Any]] = []
             for task in tasks:
                 if not isinstance(task, dict):
                     raise ValueError("Invalid work order")
-                worker = task.get("worker") or "auto"
-                if worker != "auto" and worker not in {s.id for s in self.kernel.config.workers}:
-                    raise ValueError(f"Unknown worker: {worker}")
+                raw_agent = str(task.get("agent") or "").strip()
+                raw_model = str(task.get("model") or "").strip()
+                raw_effort = str(task.get("effort") or "").strip().lower()
+                raw_profile = str(task.get("profile") or "").strip()
+                raw_worker = str(task.get("worker") or "").strip()
+                # Smoothly map legacy `worker` to `profile` or default dynamic instance
+                if raw_worker.lower() == "auto":
+                    raw_worker = ""
+                if raw_worker and not raw_profile:
+                    if raw_worker in (getattr(self.kernel.config, "profiles", None) or {}):
+                        raw_profile = raw_worker
+                # Validate target early so invalid agent/profile fails cleanly at planning time
+                self.kernel.resolve_dynamic_target(
+                    agent=raw_agent,
+                    model=raw_model,
+                    effort=raw_effort,
+                    profile=raw_profile,
+                    worker=raw_worker,
+                )
+                repo = str(task.get("repo") or "").strip()
+                worktree_strategy = str(task.get("worktree") or ("inherit_goal" if repo else "none")).strip().lower()
+                if worktree_strategy not in VALID_WORKTREE_STRATEGIES:
+                    raise ValueError(f"Invalid worktree strategy: {worktree_strategy}")
+                prompt_text = required_text(task, "prompt")
+                raw_title = str(task.get("title") or "").strip() or " ".join(prompt_text.split())[:60]
                 branch = str(task.get("branch") or "").strip()
-                jobs.append(dict(id=new_id("job"), worker=worker, title=required_text(task, "title"),
-                                 prompt=required_text(task, "prompt"), repo=str(task.get("repo") or "").strip(),
-                                 branch=branch, status="queued", result=""))
+                job_entry: Dict[str, Any] = dict(
+                    id=new_id("job"),
+                    worker=raw_worker or "auto",
+                    agent=raw_agent,
+                    model=raw_model,
+                    effort=raw_effort,
+                    profile=raw_profile,
+                    worktree=worktree_strategy,
+                    worktree_path=str(task.get("worktree_path") or "").strip(),
+                    workspace=str(task.get("workspace") or "").strip(),
+                    keep_open=bool(task.get("keep_open", False)),
+                    title=raw_title,
+                    prompt=prompt_text,
+                    repo=repo,
+                    branch=branch,
+                    status="queued",
+                    result="",
+                )
+                jobs.append(job_entry)
                 if task.get("integrates"):
                     source = next((j for j in goal["tasks"] if j["id"] == task["integrates"]
                                    and j.get("integration") == "needs_review"), None)
@@ -984,7 +1232,7 @@ class GoalEngine:
                     child = next((w for w in source.get("worktrees", {}).values() if w.get("parent_worktree")), None)
                     if not child:
                         raise ValueError("Integration source has no parent worktree")
-                    jobs[-1].update(repo=child["repo_path"], branch=child["parent_branch"], integrates=source["id"])
+                    jobs[-1].update(repo=child["repo_path"], branch=child["parent_branch"], worktree="inherit_goal", integrates=source["id"])
                     base = child["fork_tree"] or "(unrecorded, compare both branches)"
                     jobs[-1]["prompt"] += (f"\nInspect {child['worktree_path']} against fork tree {base}. "
                                            f"Reconcile changes in {child['parent_worktree']}, verify and report evidence.")

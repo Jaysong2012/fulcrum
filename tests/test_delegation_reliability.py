@@ -110,7 +110,6 @@ class TestReliableDelegation(unittest.TestCase):
             self.assertTrue(entered.wait(2))
             self.assertTrue(finished.wait(2))
         thread.join(2)
-        self.kernel.retire_removed_workers()
         self.assertIsNone(self.kernel.config.get_seat("C"))
 
     def test_planner_keeps_attached_tree_and_observes_new_seat_permissions(self):

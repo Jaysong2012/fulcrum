@@ -440,7 +440,9 @@ class TestGoalWorkflow(unittest.TestCase):
             self.assertLess(time.monotonic(), deadline)
             time.sleep(.02)
         handles = self.kernel.runtime.claude._handles
-        pids = {gid: handles['planner:' + gid].proc.pid for gid in (first, second)}
+        def planner_handle(gid):
+            return next(h for h in handles.values() if h.session.source_adapter == 'kernel' and h.session.channel_id == gid)
+        pids = {gid: planner_handle(gid).proc.pid for gid in (first, second)}
         self.assertNotEqual(pids[first], pids[second])
         self.api('chat', {'text':'progress only'})
         while not any(m['direction'] == 'out' and first in m['text'] for m in self.api('messages')['messages']):
@@ -451,8 +453,8 @@ class TestGoalWorkflow(unittest.TestCase):
             request = self.until(gid, 'waiting')['decisions'][-1]['id']
             self.api('decisions/' + request + '/resolve', {'resolution':'approved'})
             self.until(gid, 'completed')
-            self.assertEqual(handles['planner:' + gid].proc.pid, pids[gid])
-        self.assertIn('chief', handles)
+            self.assertEqual(planner_handle(gid).proc.pid, pids[gid])
+        self.assertTrue(any(h.seat.is_chief and h.session.conversational for h in handles.values()))
 
     def test_solo_git_workspace_and_repo_selection(self):
         repo = self.worker_dir/'client'

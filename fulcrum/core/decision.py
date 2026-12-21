@@ -11,6 +11,9 @@ from fulcrum.core.store import StateStore
 from fulcrum.core.types import AuditLogEntry, DecisionItem, OutboundMessage, new_id
 
 
+VALID_DECISION_SCOPES = ("task", "goal", "tool")
+
+
 def _slug(text: str) -> str:
     s = re.sub(r"[^a-zA-Z0-9_-]+", "-", (text or "").strip()).strip("-").lower()
     return s[:48] or new_id("dec")
@@ -69,8 +72,13 @@ class DecisionCenter:
         source_task_id: str = "",
         links: Optional[List[Dict[str, str]]] = None,
         message: Optional[OutboundMessage] = None,
+        scope: str = "goal",
+        dispatch_id: str = "",
     ) -> DecisionItem:
         now = time.time()
+        norm_scope = (scope or "goal").strip().lower()
+        if norm_scope not in VALID_DECISION_SCOPES:
+            raise ValueError(f"Invalid decision scope: {scope}")
         did = _slug(decision_id) if decision_id else new_id("dec")
         links = list(links or [])
         if not all(isinstance(link, dict) for link in links):
@@ -104,6 +112,8 @@ class DecisionCenter:
             resolution="",
             source_seat=source_seat,
             links=list(links or []),
+            scope=norm_scope,
+            dispatch_id=(dispatch_id or "").strip(),
             created_at=now,
             updated_at=now,
         )
@@ -152,7 +162,11 @@ class DecisionCenter:
             links=existing.links,
             created_at=time.time(),
         )
-        notify = notify_chief and not any(link.get("goal_id") for link in existing.links)
+        notify = (
+            notify_chief
+            and existing.scope != "task"
+            and not any(link.get("goal_id") for link in existing.links)
+        )
         if not self.store.finish_decision(existing, audit, notify=notify):
             raise ValueError("This decision has already been answered")
         self.event_bus.publish("decision.resolved", existing.to_dict())

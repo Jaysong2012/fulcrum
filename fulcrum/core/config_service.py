@@ -51,7 +51,7 @@ class ConfigService:
 
     def _close_seat_sessions(self, seat_ids: Iterable[str]) -> None:
         affected = set(seat_ids)
-        for active in self.kernel._active_session_by_seat.values():
+        for active in self.kernel.active_sessions():
             if active.seat_id in affected:
                 active.sticky_closed = True
         for sid in affected:
@@ -219,8 +219,7 @@ class ConfigService:
             removed = {w.id for w in k.config.workers} - {w.id for w in cfg.workers}
             self._validate_worker_removals(removed)
             if restart and (
-                k._active_session_by_seat
-                or any(k._pending_by_seat.values())
+                k.has_active_work()
                 or k.store.list_goals(("queued", "working", "running"))
             ):
                 raise ValueError("配置需要重启服务，请在活动任务结束后签批。")
@@ -251,7 +250,9 @@ class ConfigService:
                         else "auto"
                     )
                 self._close_seat_sessions(removed)
-                k._retired_workers.update(removed)
+                if removed:
+                    for rid in removed:
+                        k.runtime.stop_seat(rid)
                 k.goals.wake.set()
                 self._publish_config_events()
             k.decisions.log_l1(title="更新内核配置", action=summary, reason="负责人在助理对话中提出修改")
@@ -418,6 +419,20 @@ class ConfigService:
             removed = old_worker_ids - new_worker_ids
             self._validate_worker_removals(removed)
 
+            if isinstance(workers, list) or worker_count is not None:
+                cfg.profiles = dict(cfg.profiles)
+                for rid in removed:
+                    cfg.profiles.pop(rid, None)
+                cfg.execution = copy.copy(cfg.execution)
+                cfg.execution.max_concurrent_workers = max(1, len(cfg.workers))
+            if idle_warm_sec is not None:
+                cfg.execution = copy.copy(cfg.execution)
+                cfg.execution.idle_warm_sec = max(0, int(idle_warm_sec))
+            if runtime_provider is not None and runtime_provider.strip():
+                from fulcrum.config import normalize_agent_id
+                cfg.execution = copy.copy(cfg.execution)
+                cfg.execution.default_agent = normalize_agent_id(runtime_provider)
+
             protected = collect_protected_paths(cfg) if cfg.runtime.get("l3_guardrails", True) else []
             for seat in cfg.all_seats():
                 if seat.system_prompt_file and protected and check_protected_file_path(seat.system_prompt_file, protected):
@@ -444,7 +459,9 @@ class ConfigService:
             k.config.__dict__.update(cfg.__dict__)
             k.worktrees = WorktreeManager(cfg.workspace_root, cfg.worktrees_root)
             self._close_seat_sessions(removed)
-            k._retired_workers.update(removed)
+            if removed:
+                for rid in removed:
+                    k.runtime.stop_seat(rid)
             k.goals.wake.set()
             k.decisions.log_l1(
                 title="更新内核配置",

@@ -259,33 +259,49 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
         self._handles: Dict[str, _LiveHandle] = {}
         self._lock = threading.RLock()
 
+    def _matching_handles_locked(self, key: str) -> List[Tuple[str, _LiveHandle]]:
+        if key in self._handles:
+            return [(key, self._handles[key])]
+        return [(k, h) for k, h in self._handles.items() if h.seat.id == key or h.session.task_id == key]
+
     def is_seat_busy(self, seat_id: str) -> bool:
         with self._lock:
-            h = self._handles.get(seat_id)
-            if not h or not h.proc or h.proc.poll() is not None:
-                return False
+            handles = [h for _, h in self._matching_handles_locked(seat_id)]
+        for h in handles:
+            if not h.proc or h.proc.poll() is not None:
+                continue
             with h.lock:
-                return h.inflight_turns > 0
+                if h.inflight_turns > 0:
+                    return True
+        return False
 
     def is_seat_warm(self, seat_id: str) -> bool:
         with self._lock:
-            h = self._handles.get(seat_id)
-            if not h or not h.proc or h.proc.poll() is not None:
-                return False
+            handles = [h for _, h in self._matching_handles_locked(seat_id)]
+        for h in handles:
+            if not h.proc or h.proc.poll() is not None:
+                continue
             with h.lock:
-                return h.inflight_turns == 0
+                if h.inflight_turns == 0:
+                    return True
+        return False
 
     def stop_seat(self, seat_id: str) -> bool:
         with self._lock:
-            h = self._handles.pop(seat_id, None)
-        if not h:
-            return False
-        with h.lock:
-            h.aborted = True
-            h.done_ev.set()
-            if h.proc:
-                kill_process_group(h.proc.pid)
-        return True
+            matches = self._matching_handles_locked(seat_id)
+            popped = [self._handles.pop(k, None) for k, _ in matches]
+        stopped = False
+        for h in popped:
+            if not h:
+                continue
+            stopped = True
+            self._cancel_permissions(h)
+            with h.lock:
+                h.aborted = True
+                h.done_ev.set()
+                if h.proc:
+                    kill_process_group(h.proc.pid)
+        return stopped
 
     def shutdown(self) -> None:
         with self._lock:
@@ -304,13 +320,21 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
         on_event: Callable[[StreamEvent], None],
         on_complete: Callable[[SessionRecord, str, bool], None],
     ) -> str:
+        slot = session.execution_slot
         with self._lock:
-            if session.execution_slot != seat.id and session.execution_slot not in self._handles:
-                planners = [h for h in self._handles.values() if h.session.execution_slot != h.seat.id]
+            if session.source_adapter == "kernel" and seat.is_chief and slot not in self._handles:
+                planners = [h for h in self._handles.values() if h.session.source_adapter == "kernel" and h.seat.is_chief]
                 idle = [h for h in planners if h.session.status == "warm_standby" and not h.inflight_turns]
                 if len(planners) >= 4 and idle:
                     self.stop_seat(min(idle, key=lambda h: h.idle_since).session.execution_slot)
-            existing = self._handles.get(session.execution_slot)
+            existing = self._handles.get(slot)
+            if existing is None and session.conversational:
+                # Reuse warm process for the same conversation task_id even if instance_id rotated
+                for k, h in list(self._handles.items()):
+                    if h.session.task_id == session.task_id and h.session.session_id == session.session_id:
+                        existing = h
+                        slot = k
+                        break
             if existing and existing.proc and existing.proc.poll() is None:
                 if (existing.session.task_id == session.task_id and existing.session.session_id == session.session_id
                         and existing.work_dir == work_dir and existing.system_prompt == system_prompt):
@@ -330,7 +354,7 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
                             existing.last_user_prompt = prompt
                             existing.inflight_turns += 1
                             return mode
-                self.stop_seat(session.execution_slot)
+                self.stop_seat(slot)
 
         run_dir = os.path.join(self.config.tasks_dir, session.task_id)
         os.makedirs(run_dir, mode=0o700, exist_ok=True)
@@ -404,6 +428,8 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
                 run_dir=run_dir,
                 session_id=session.session_id,
                 system_prompt=system_prompt,
+                model=session.model,
+                effort=session.effort,
                 permission_mode=perm_mode,
                 use_resume=use_resume,
                 binary=claude_bin,
@@ -571,6 +597,8 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
         self.tool_permissions.request(did, h.session, h.cwd, tool, inputs, respond)
 
     def _cancel_permissions(self, h, request_id=None):
+        if not isinstance(getattr(h, "pending_permissions", None), dict):
+            return
         with h.lock:
             keys = list(h.pending_permissions) if request_id is None else [request_id]
             expired = [h.finish_permission(k) for k in keys if k in h.pending_permissions]
@@ -867,29 +895,43 @@ class CodexRuntime(BaseAgentRuntime):
         self.adapter: CodexAdapter = adapter or CodexAdapter()
         self._procs: Dict[str, subprocess.Popen] = {}
         self._active: Dict[str, bool] = {}
+        self._in_turn: Dict[str, bool] = {}
+        self._seat_by_slot: Dict[str, str] = {}
         self._threads: Dict[str, threading.Thread] = {}
         self._aborted: Dict[str, bool] = {}
         self._queues: Dict[str, Deque[Tuple[Any, ...]]] = collections.defaultdict(collections.deque)
         self._last_charter: Dict[str, Tuple[str, str]] = {}
         self._lock = threading.RLock()
 
+    def _matching_slots_locked(self, key: str) -> List[str]:
+        all_slots = set(self._procs.keys()) | set(self._active.keys()) | set(self._in_turn.keys()) | set(self._queues.keys())
+        if key in all_slots:
+            return [key]
+        return [s for s in all_slots if self._seat_by_slot.get(s) == key]
+
     def is_seat_busy(self, seat_id: str) -> bool:
         with self._lock:
-            return bool(self._active.get(seat_id)) or bool(self._queues.get(seat_id))
+            slots = self._matching_slots_locked(seat_id)
+            return any(bool(self._in_turn.get(s)) or bool(self._queues.get(s)) for s in slots)
 
     def is_seat_warm(self, seat_id: str) -> bool:
         return False
 
     def stop_seat(self, seat_id: str) -> bool:
         with self._lock:
-            self._aborted[seat_id] = True
-            self._queues[seat_id].clear()
-            p = self._procs.pop(seat_id, None)
-            was_active = bool(self._active.get(seat_id))
-        if p:
+            slots = self._matching_slots_locked(seat_id)
+            procs = []
+            was_active = False
+            for s in slots:
+                self._aborted[s] = True
+                self._queues[s].clear()
+                p = self._procs.pop(s, None)
+                if p:
+                    procs.append(p)
+                was_active = was_active or bool(self._active.get(s))
+        for p in procs:
             kill_process_group(p.pid)
-            return True
-        return was_active
+        return bool(procs) or was_active
 
     def shutdown(self) -> None:
         with self._lock:
@@ -921,15 +963,18 @@ class CodexRuntime(BaseAgentRuntime):
         os.makedirs(run_dir, mode=0o700, exist_ok=True)
         job = (seat, session, prompt, system_prompt, work_dir, run_dir, on_event, on_complete)
         with self._lock:
-            if self._active.get(session.execution_slot):
-                self._queues[session.execution_slot].append(job)
+            slot = session.execution_slot
+            self._seat_by_slot[slot] = seat.id
+            if self._active.get(slot):
+                self._queues[slot].append(job)
                 return "queued"
-            self._active[session.execution_slot] = True
-            self._aborted[session.execution_slot] = False
+            self._active[slot] = True
+            self._in_turn[slot] = True
+            self._aborted[slot] = False
 
-            thread = threading.Thread(target=self._drain_seat_loop, args=(session.execution_slot, job),
+            thread = threading.Thread(target=self._drain_seat_loop, args=(slot, job),
                                       daemon=True, name=f"fulcrum-codex-{seat.id}")
-            self._threads[session.execution_slot] = thread
+            self._threads[slot] = thread
             mode = "resume" if session.initialized and session.session_id else "spawn"
             thread.start()
         return mode
@@ -938,18 +983,24 @@ class CodexRuntime(BaseAgentRuntime):
         while True:
             seat, session, prompt, system_prompt, work_dir, run_dir, on_event, on_complete = job
             try:
+                with self._lock:
+                    self._in_turn[seat_id] = True
                 self._run_turn(seat, session, prompt, system_prompt, work_dir, run_dir,
                                bool(session.initialized and session.session_id), False, on_event, on_complete)
             except Exception as exc:
+                with self._lock:
+                    self._in_turn.pop(seat_id, None)
                 if not self._aborted.get(seat_id):
                     session.status = "failed"
                     on_complete(session, self._scrub(str(exc)), True)
             with self._lock:
+                self._in_turn.pop(seat_id, None)
                 if not self._queues[seat_id]:
                     self._active.pop(seat_id, None)
                     self._aborted.pop(seat_id, None)
                     self._queues.pop(seat_id, None)
                     self._threads.pop(seat_id, None)
+                    self._seat_by_slot.pop(seat_id, None)
                     return
                 self._aborted[seat_id] = False
                 job = self._queues[seat_id].popleft()
@@ -986,6 +1037,8 @@ class CodexRuntime(BaseAgentRuntime):
                 run_dir=run_dir,
                 session_id=session.session_id,
                 system_prompt=system_prompt,
+                model=session.model,
+                effort=session.effort,
                 permission_mode=perm_mode,
                 use_resume=use_resume,
                 binary=codex_bin,
@@ -1035,6 +1088,7 @@ class CodexRuntime(BaseAgentRuntime):
                     start_new_session=True,
                 )
                 self._procs[session.execution_slot] = proc
+                self._in_turn[session.execution_slot] = True
         stderr_reader = capture_stderr(proc, stderr_path, self._scrub)
 
         timed_out = threading.Event()
@@ -1147,6 +1201,7 @@ class CodexRuntime(BaseAgentRuntime):
             with self._lock:
                 if self._procs.get(session.execution_slot) is proc:
                     self._procs.pop(session.execution_slot, None)
+                self._in_turn.pop(session.execution_slot, None)
 
         if timed_out.is_set():
             failure_messages.append("Codex execution timed out")
@@ -1327,13 +1382,8 @@ class WorkerPool:
         self.registry = registry or create_default_registry()
         self.tool_permissions = tool_permissions
         exec_cfg = getattr(config, "execution", None)
-        self.max_concurrent_workers = max(
-            1,
-            int(
-                max_concurrent_workers
-                if max_concurrent_workers is not None
-                else (exec_cfg.max_concurrent_workers if exec_cfg else max(1, len(config.workers)))
-            ),
+        self._max_concurrent_override = (
+            max(1, int(max_concurrent_workers)) if max_concurrent_workers is not None else None
         )
         self.idle_warm_sec = max(
             0,
@@ -1348,6 +1398,19 @@ class WorkerPool:
         )
         self._handles: Dict[str, _PoolHandle] = {}
         self._lock = threading.RLock()
+
+    @property
+    def max_concurrent_workers(self) -> int:
+        if self._max_concurrent_override is not None:
+            return self._max_concurrent_override
+        exec_cfg = getattr(self.config, "execution", None)
+        if exec_cfg is not None:
+            return max(1, int(exec_cfg.max_concurrent_workers))
+        return max(1, len(self.config.workers))
+
+    @max_concurrent_workers.setter
+    def max_concurrent_workers(self, value: int) -> None:
+        self._max_concurrent_override = max(1, int(value))
 
     def _scrub(self, text: str) -> str:
         if not self.config.runtime.get("l3_guardrails", True):
@@ -1380,7 +1443,13 @@ class WorkerPool:
         if not h:
             return False
         with h.lock:
-            return bool(h.pending_permissions)
+            if h.pending_permissions:
+                return True
+        if self.tool_permissions:
+            checker = getattr(self.tool_permissions, "has_pending_for_dispatch", None)
+            if callable(checker) and checker(instance_id):
+                return True
+        return False
 
     def add_pending_permission(self, instance_id: str, request_id: str, decision_id: str) -> None:
         with self._lock:
@@ -1656,6 +1725,8 @@ class WorkerPool:
         with self._lock:
             handles = list(self._handles.values())
         for h in handles:
+            if self.has_pending_permissions(h.instance.instance_id):
+                continue
             should_reap = False
             with h.lock:
                 st = h.instance.status
@@ -1685,6 +1756,13 @@ class WorkerPool:
         for did in expired:
             if did and self.tool_permissions:
                 self.tool_permissions.expire(did)
+        if request_id is None and self.tool_permissions:
+            expire_dispatch = getattr(self.tool_permissions, "expire_for_dispatch", None)
+            if callable(expire_dispatch):
+                expire_dispatch(h.instance.instance_id)
+            expire_task = getattr(self.tool_permissions, "expire_for_task", None)
+            if callable(expire_task) and h.instance.task_id:
+                expire_task(h.instance.task_id)
 
     def _terminate_handle(self, h: _PoolHandle, *, final_status: str) -> None:
         self._cancel_handle_permissions(h)
@@ -1888,14 +1966,15 @@ class WorkerPool:
                 kill_process_group(proc.pid)
                 break
             now_mono = awake_clock()
+            has_pending = self.has_pending_permissions(h.instance.instance_id)
             with h.lock:
                 if h.inflight_turns > 0:
-                    if not h.pending_permissions and now_mono - h.batch_start > timeout_sec:
+                    if not has_pending and not h.pending_permissions and now_mono - h.batch_start > timeout_sec:
                         h.done_ev.set()
                         kill_process_group(proc.pid)
                         break
                     continue
-                if h.instance.keep_open or h.pending_permissions:
+                if h.instance.keep_open or has_pending or h.pending_permissions:
                     continue
                 if self.idle_warm_sec > 0 and now_mono - h.idle_since >= self.idle_warm_sec:
                     h.done_ev.set()
@@ -2289,6 +2368,10 @@ class CompositeRuntime(BaseAgentRuntime):
         self._seat_instances: Dict[str, str] = {}
         self._seat_lock = threading.RLock()
 
+    def set_tool_permissions(self, tool_permissions: Any) -> None:
+        self.claude.tool_permissions = tool_permissions
+        self.pool.tool_permissions = tool_permissions
+
     def _for_seat(self, seat: AgentSeatConfig) -> Optional[BaseAgentRuntime]:
         provider = effective_runtime_provider(self.config, seat)
         if provider == "codex":
@@ -2358,17 +2441,24 @@ class CompositeRuntime(BaseAgentRuntime):
         inst = self.pool.spawn(
             agent_id=agent_id,
             prompt=prompt,
+            profile_id=session.profile_id,
+            model=session.model,
+            effort=session.effort,
             workspace=work_dir,
             system_prompt=system_prompt,
             permission_mode=effective_permission_mode(self.config, seat),
+            keep_open=session.keep_open,
             gateway_slot=seat.gateway_id,
             task_id=session.task_id,
             session_id=session.session_id if session.initialized else "",
+            instance_id=session.instance_id or "",
             is_chief=seat.is_chief,
             seat_name=seat.name,
             on_event=bridge_event,
             on_complete=bridge_complete,
         )
+        if not session.instance_id:
+            session.instance_id = inst.instance_id
         with self._seat_lock:
             self._seat_instances[slot] = inst.instance_id
         return "resume" if session.initialized and session.session_id else "spawn"
