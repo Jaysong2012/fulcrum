@@ -1,4 +1,40 @@
 {
+  "agents": {
+    "claude": {
+      "enabled": true,
+      "bin": "claude",
+      "default_model": "",
+      "gateway_protocols": ["messages"]
+    },
+    "codex": {
+      "enabled": true,
+      "bin": "codex",
+      "default_model": "",
+      "gateway_protocols": ["responses"]
+    },
+    "gemini": {
+      "enabled": true,
+      "bin": "gemini",
+      "default_model": "",
+      "gateway_protocols": []
+    }
+  },
+  "execution": {
+    "max_concurrent_workers": 3,
+    "default_agent": "claude",
+    "idle_warm_sec": 300,
+    "auto_release": true
+  },
+  "profiles": {
+    "reviewer": {
+      "agent": "codex",
+      "model": "",
+      "effort": "high",
+      "permission_mode": "read_only",
+      "role": "Code reviewer focused on correctness and regressions",
+      "system_prompt": ""
+    }
+  },
   "gateways": {
     "pool": [
       {

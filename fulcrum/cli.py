@@ -22,6 +22,7 @@ from fulcrum.adapters.web import WebCockpitAdapter
 from fulcrum.adapters.feishu import FeishuAdapter
 from fulcrum.adapters.wechat import WeChatAdapter
 from fulcrum.config import FulcrumConfig, init_config_file, load_config, local_web_host, resolve_config_path, run_preflight_checks, write_json_secure
+from fulcrum.core.cli_adapters.registry import create_default_registry
 from fulcrum.core.decision import DecisionCenter
 from fulcrum.core.event_bus import EventBus
 from fulcrum.core.gateway import GatewayManager, NoRedirect
@@ -31,7 +32,14 @@ from fulcrum.core.store import StateStore
 from fulcrum.core.types import OutboundMessage
 
 
-def _api_request(cfg: FulcrumConfig, method: str, path: str, body: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+def _api_request(
+    cfg: FulcrumConfig,
+    method: str,
+    path: str,
+    body: Optional[Dict[str, Any]] = None,
+    *,
+    timeout: float = 10.0,
+) -> Optional[Dict[str, Any]]:
     """Attempts to call a running local Fulcrum daemon over HTTP; returns None if server is offline."""
     web = cfg.web_adapter
     if not web.get("enabled", True):
@@ -49,7 +57,7 @@ def _api_request(cfg: FulcrumConfig, method: str, path: str, body: Optional[Dict
     req = urllib.request.Request(url, data=raw, headers=headers, method=method)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
     try:
-        with opener.open(req, timeout=10) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as he:
         err_body = he.read().decode("utf-8", errors="replace")
@@ -140,11 +148,14 @@ def cmd_serve(args: argparse.Namespace) -> int:
 def _print_startup(kernel, web_adapter):
     cfg = kernel.config
     pf = kernel.preflight()
+    enabled_agents = [a["id"] for a in kernel.list_agents(probe=False) if a.get("enabled")]
     print(f"⚡ Fulcrum v{__version__} started (node={cfg.node_name})")
     print(f"   Config    : {cfg.config_path} (mode 0600)")
     print(f"   Workspace : {cfg.workspace_root}")
-    print(f"   Fleet     : Chief={cfg.chief.name} + {len(cfg.workers)} worker(s) ({', '.join(w.id for w in cfg.workers) or 'Solo Mode'})")
-    print(f"   Runtime   : {cfg.runtime.get('provider', 'claude-code')}")
+    print(
+        f"   Pool      : Chief={cfg.chief.name} · max_concurrent={cfg.execution.max_concurrent_workers} "
+        f"· default_agent={cfg.execution.default_agent} · agents=[{', '.join(enabled_agents)}]"
+    )
     print(f"   Readiness : {'🟢 READY' if pf['ready'] else '🟠 SETUP REQUIRED -> open Web UI to finish configuration'}")
     if web_adapter:
         url = f"http://{web_adapter.url_host}:{web_adapter.bound_port}"
@@ -152,7 +163,6 @@ def _print_startup(kernel, web_adapter):
         if web_adapter.auth_token:
             print(f"   Auth Token: configured in {cfg.config_path}")
     print("Press Ctrl+C to stop.")
-
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -168,14 +178,25 @@ def cmd_status(args: argparse.Namespace) -> int:
         for engine, route in gw.get("routes", {}).items():
             print(f"   {engine}: {route['slot']} ({route['mode']})")
         print(
+            f"   Pool     : {fleet.get('active_worker_count', 0)}/{fleet.get('max_concurrent_workers', 1)} active"
+            + (f", {fleet.get('queued_dispatches_count', 0)} queued" if fleet.get("queued_dispatches_count") else "")
+        )
+        print(
             f"   Goals    : {fleet.get('active_goals_count', 0)} active, "
             f"{fleet.get('waiting_goals_count', 0)} waiting"
         )
         print(f"   Pending  : {fleet['pending_decisions_count']} L2 decision(s)")
-        for s in fleet["seats"]:
-            lt = s.get("latest_task")
-            tail = f" — {lt['task_id']} ({lt['last_step']})" if lt else ""
-            print(f"   [{s['id']}] {s['name']}: {s['state']}{tail}")
+        for ag in fleet.get("agents") or []:
+            st = "disabled" if not ag.get("enabled") else ("ready" if ag.get("installed") else "missing")
+            p = ag.get("probe")
+            if p is not None:
+                st = f"probe:{'ok' if p.get('ok') else 'fail'}({p.get('latency_ms', 0)}ms)"
+            print(f"   agent[{ag['id']}] {ag.get('display_name', ag['id'])}: {st}")
+        for inst in fleet.get("instances") or []:
+            if inst.get("status") in ("starting", "running", "warm_standby", "idle", "queued") or inst.get("keep_open"):
+                ko = " keep_open" if inst.get("keep_open") else ""
+                m = f" model={inst['model']}" if inst.get("model") else ""
+                print(f"   instance[{inst['instance_id']}] {inst.get('agent_id')}{m}: {inst.get('status')}{ko} — {inst.get('last_step', '')}")
         return 0
 
     store = StateStore(cfg.db_path)
@@ -188,6 +209,10 @@ def cmd_status(args: argparse.Namespace) -> int:
     print(f"   DB       : {cfg.db_path}")
     for engine, route in gw.get("routes", {}).items():
         print(f"   {engine}: {route['slot']} ({route['mode']})")
+    print(
+        f"   Pool     : max_concurrent={cfg.execution.max_concurrent_workers}, "
+        f"default_agent={cfg.execution.default_agent}"
+    )
     print(f"   Goals    : {active_g} active, {waiting_g} waiting ({sum(counts.values())} total)")
     print(f"   Pending  : {pending} L2 decision(s)")
     store.close()
@@ -203,6 +228,266 @@ def cmd_todo(args: argparse.Namespace) -> int:
     return 0
 
 
+def _local_agents_list(cfg: FulcrumConfig, *, probe: bool = False, agent_id: str = "", timeout: float = 15.0) -> List[Dict[str, Any]]:
+    registry = create_default_registry()
+    adapters = [registry.require(agent_id)] if agent_id else registry.list_adapters()
+    probed = (
+        registry.probe_all(agent_ids=[a.id for a in adapters], config=cfg, timeout=timeout, enabled_only=False)
+        if probe and adapters
+        else {}
+    )
+    out: List[Dict[str, Any]] = []
+    for adapter in adapters:
+        ac = cfg.agents.get(adapter.id)
+        configured_bin = registry.configured_binary(adapter.id, config=cfg)
+        resolved_bin = adapter.resolve_binary(configured_bin) or ""
+        res = probed.get(adapter.id)
+        out.append(
+            {
+                "id": adapter.id,
+                "display_name": getattr(adapter, "display_name", "") or adapter.id,
+                "aliases": list(adapter.aliases),
+                "enabled": registry.is_enabled(adapter.id, cfg),
+                "configured_bin": configured_bin,
+                "resolved_bin": resolved_bin,
+                "installed": bool(resolved_bin),
+                "default_model": ac.default_model if ac else "",
+                "gateway_protocols": registry.protocols_for_agent(adapter.id, config=cfg),
+                "extra_args": list(ac.extra_args) if ac else [],
+                "capabilities": adapter.capabilities.to_dict(),
+                "is_default": adapter.id == cfg.execution.default_agent,
+                "probe": res.to_dict() if res is not None else None,
+            }
+        )
+    return out
+
+
+def cmd_agents(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    if args.agents_cmd == "list":
+        live = _api_request(cfg, "GET", "/api/agents")
+        agents = live["agents"] if live is not None else _local_agents_list(cfg, probe=False)
+        if args.json:
+            print(json.dumps({"agents": agents, "default_agent": cfg.execution.default_agent}, ensure_ascii=False, indent=2))
+            return 0
+        for ag in agents:
+            default_mark = " (default)" if ag.get("is_default") else ""
+            enabled_mark = "enabled" if ag.get("enabled") else "disabled"
+            bin_mark = ag.get("resolved_bin") or f"missing ({ag.get('configured_bin')})"
+            protos = ",".join(ag.get("gateway_protocols") or []) or "native"
+            model = f" model={ag['default_model']}" if ag.get("default_model") else ""
+            print(f"[{ag['id']}]{default_mark} {ag.get('display_name', ag['id'])} — {enabled_mark} · bin={bin_mark} · protocols={protos}{model}")
+        return 0
+
+    if args.agents_cmd == "probe":
+        qs = ["probe=1", f"timeout={args.timeout}"]
+        if args.agent:
+            qs.append("agent=" + urllib.parse.quote(args.agent, safe=""))
+        live = _api_request(cfg, "GET", "/api/agents?" + "&".join(qs), timeout=max(10.0, float(args.timeout) + 5.0))
+        if live is not None:
+            agents = live["agents"]
+        else:
+            try:
+                agents = _local_agents_list(cfg, probe=True, agent_id=args.agent or "", timeout=float(args.timeout))
+            except KeyError as exc:
+                print(exc, file=sys.stderr)
+                return 1
+        if args.json:
+            print(json.dumps({"agents": agents}, ensure_ascii=False, indent=2))
+        else:
+            for ag in agents:
+                p = ag.get("probe") or {}
+                icon = "🟢" if p.get("ok") else "🔴"
+                ver = f" v={p['version']}" if p.get("version") else ""
+                print(
+                    f"{icon} [{ag['id']}] {ag.get('display_name', ag['id'])}: "
+                    f"{p.get('detail') or ('ok' if p.get('ok') else 'failed')} "
+                    f"({p.get('latency_ms', 0)}ms){ver}"
+                )
+        if args.agent:
+            return 0 if agents and (agents[0].get("probe") or {}).get("ok") else 1
+        return 0 if any((ag.get("probe") or {}).get("ok") for ag in agents) else 1
+
+    return 1
+
+
+def cmd_worker(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    if args.worker_cmd == "spawn":
+        prompt = args.prompt
+        if args.prompt_file:
+            with open(args.prompt_file, "r", encoding="utf-8") as fh:
+                prompt = fh.read()
+        if not prompt or not prompt.strip():
+            print("Either --prompt or --prompt-file is required.", file=sys.stderr)
+            return 1
+        title = (args.title or "").strip() or " ".join((prompt.splitlines() or [prompt])[0].split())[:60] or "Worker task"
+        payload: Dict[str, Any] = {
+            "title": title,
+            "prompt": prompt,
+            "agent": args.agent,
+            "model": args.model,
+            "effort": args.effort,
+            "profile": args.profile,
+            "worktree": args.worktree,
+            "repo": args.repo,
+            "branch": args.branch,
+            "workspace": args.workspace,
+            "keep_open": bool(args.keep_open),
+            "task_id": args.task_id,
+            "permission_mode": args.permission_mode,
+            "callback_chief": not args.no_callback,
+        }
+        res = _api_request(cfg, "POST", "/api/dispatch", payload)
+        if res is None:
+            print("Fulcrum server is not running. Start it with `python3 -m fulcrum serve`.", file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        elif res.get("ok"):
+            print(
+                f"Spawned worker instance `{res.get('instance_id')}` "
+                f"(agent={res.get('agent_id')}, mode={res.get('mode')}, task_id={res.get('task_id')})"
+            )
+        else:
+            print(f"Failed to spawn worker: {res.get('error')}", file=sys.stderr)
+        return 0 if res.get("ok") else 1
+
+    if args.worker_cmd == "list":
+        qs = [f"include_released={'1' if args.all else '0'}", f"limit={args.limit}"]
+        if args.agent:
+            qs.append("agent=" + urllib.parse.quote(args.agent, safe=""))
+        if args.status:
+            qs.append("status=" + urllib.parse.quote(args.status, safe=""))
+        live = _api_request(cfg, "GET", "/api/instances?" + "&".join(qs))
+        if live is not None:
+            items = live.get("instances") or []
+            active_n = live.get("active_worker_count", 0)
+            max_n = live.get("max_concurrent_workers", cfg.execution.max_concurrent_workers)
+        else:
+            store = StateStore(cfg.db_path)
+            try:
+                recs = store.list_sessions(limit=args.limit, include_planners=False)
+            finally:
+                store.close()
+            items = []
+            for r in recs:
+                if r.conversational and r.seat_id == cfg.chief.id:
+                    continue
+                if not args.all and r.status == "released":
+                    continue
+                if args.agent and r.agent_id != args.agent:
+                    continue
+                if args.status and r.status != args.status:
+                    continue
+                items.append(
+                    {
+                        "instance_id": r.instance_id or r.task_id,
+                        "task_id": r.task_id,
+                        "agent_id": r.agent_id,
+                        "model": r.model,
+                        "effort": r.effort,
+                        "profile_id": r.profile_id,
+                        "status": r.status,
+                        "keep_open": r.keep_open,
+                        "title": r.title,
+                        "last_step": r.last_step,
+                    }
+                )
+            active_n = sum(1 for x in items if x["status"] in ("starting", "running", "warm_standby", "idle"))
+            max_n = cfg.execution.max_concurrent_workers
+        if args.json:
+            print(
+                json.dumps(
+                    {"instances": items, "active_worker_count": active_n, "max_concurrent_workers": max_n},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return 0
+        print(f"Worker Instances ({active_n}/{max_n} active)")
+        if not items:
+            print("  (none)")
+            return 0
+        for inst in items:
+            model = f" model={inst['model']}" if inst.get("model") else ""
+            ko = " [keep_open]" if inst.get("keep_open") else ""
+            step = f" — {inst['last_step']}" if inst.get("last_step") else ""
+            print(f"  [{inst['instance_id']}] agent={inst.get('agent_id')}{model} status={inst.get('status')}{ko}{step}")
+        return 0
+
+    if args.worker_cmd == "read":
+        iid = urllib.parse.quote(args.instance_id, safe="")
+        live = _api_request(cfg, "GET", f"/api/instances/{iid}?since={args.since}")
+        if live is not None:
+            data = live
+        else:
+            store = StateStore(cfg.db_path)
+            try:
+                rec = store.get_session_by_instance(args.instance_id) or store.get_session(args.instance_id)
+                if rec is None:
+                    print(f"Unknown worker instance: {args.instance_id}", file=sys.stderr)
+                    return 1
+                evs = store.list_stream_events(task_id=rec.task_id, limit=200)
+            finally:
+                store.close()
+            start = max(0, int(args.since))
+            data = {
+                "instance": {
+                    "instance_id": rec.instance_id or rec.task_id,
+                    "task_id": rec.task_id,
+                    "agent_id": rec.agent_id,
+                    "model": rec.model,
+                    "status": rec.status,
+                    "keep_open": rec.keep_open,
+                    "turn_count": rec.turn_count,
+                },
+                "status": rec.status,
+                "turn_count": rec.turn_count,
+                "last_result": rec.last_result_preview,
+                "last_error": rec.last_result_preview if rec.status == "failed" else "",
+                "events": evs[start:],
+                "next_offset": len(evs),
+            }
+        if args.json:
+            print(json.dumps(data, ensure_ascii=False, indent=2))
+            return 0
+        inst = data.get("instance") or {}
+        print(
+            f"Instance `{inst.get('instance_id', args.instance_id)}` "
+            f"[{inst.get('agent_id', '')}] status={data.get('status')} turns={data.get('turn_count', 0)}"
+        )
+        if data.get("last_result"):
+            print("\n--- Last Result ---")
+            print(data["last_result"])
+        if data.get("last_error"):
+            print("\n--- Last Error ---")
+            print(data["last_error"])
+        if data.get("events"):
+            print(f"\n--- Events ({len(data['events'])}) ---")
+            for ev in data["events"]:
+                print(f"  [{ev.get('kind')}] {ev.get('summary')}")
+        return 0
+
+    if args.worker_cmd in ("stop", "release", "keep-open"):
+        iid = urllib.parse.quote(args.instance_id, safe="")
+        body: Dict[str, Any] = {}
+        if args.worker_cmd == "keep-open":
+            body["enabled"] = not args.off
+        res = _api_request(cfg, "POST", f"/api/instances/{iid}/{args.worker_cmd}", body)
+        if res is None:
+            print("Fulcrum server is not running. Start it with `python3 -m fulcrum serve`.", file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            inst = res.get("instance") or {}
+            print(f"Instance `{inst.get('instance_id', args.instance_id)}` -> status={inst.get('status')} keep_open={inst.get('keep_open')}")
+        return 0 if res.get("ok") else 1
+
+    return 1
+
+
 def cmd_dispatch(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     prompt = args.prompt
@@ -214,6 +499,12 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         return 1
     payload = {
         "worker": args.worker,
+        "agent": args.agent,
+        "model": args.model,
+        "effort": args.effort,
+        "profile": args.profile,
+        "worktree": args.worktree,
+        "keep_open": bool(args.keep_open),
         "title": args.title,
         "prompt": prompt,
         "task_id": args.task_id,
@@ -512,8 +803,79 @@ def build_parser() -> argparse.ArgumentParser:
     p_gresume.add_argument("goal_id")
     p_gresume.set_defaults(func=cmd_goal)
 
-    p_dp = sub.add_parser("dispatch", help="Dispatch a work order to an idle worker")
-    p_dp.add_argument("--worker", default="auto", help="auto | A | B | C")
+    p_agents = sub.add_parser("agents", help="List and probe registered Agent CLI adapters")
+    asub = p_agents.add_subparsers(dest="agents_cmd", required=True)
+
+    p_alist = asub.add_parser("list", help="List registered Agent CLI adapters and their configuration")
+    p_alist.add_argument("--json", action="store_true")
+    p_alist.set_defaults(func=cmd_agents)
+
+    p_aprobe = asub.add_parser("probe", help="Probe registered Agent CLI adapters for live readiness")
+    p_aprobe.add_argument("--agent", default="", help="Probe a specific agent ID (default: all registered)")
+    p_aprobe.add_argument("--timeout", type=float, default=15.0, help="Per-CLI probe timeout in seconds")
+    p_aprobe.add_argument("--json", action="store_true")
+    p_aprobe.set_defaults(func=cmd_agents)
+
+    p_worker = sub.add_parser("worker", help="Spawn, inspect, and manage dynamic worker CLI instances")
+    wsub = p_worker.add_subparsers(dest="worker_cmd", required=True)
+
+    p_wspawn = wsub.add_parser("spawn", help="Spawn a dynamic worker instance for a task")
+    p_wspawn.add_argument("--agent", default="", help="Target agent CLI (e.g. claude, codex, gemini)")
+    p_wspawn.add_argument("--model", default="", help="Model override")
+    p_wspawn.add_argument("--effort", default="", help="Reasoning effort override (e.g. low, medium, high)")
+    p_wspawn.add_argument("--profile", default="", help="Reusable worker profile preset ID")
+    p_wspawn.add_argument("--keep-open", action="store_true", help="Protect instance from idle reclamation")
+    p_wspawn.add_argument("--worktree", default="", help="Worktree strategy: none | new | inherit_goal")
+    p_wspawn.add_argument("--repo", default="", help="Git repository name or absolute path")
+    p_wspawn.add_argument("--branch", default="", help="Target git branch")
+    p_wspawn.add_argument("--workspace", default="", help="Working directory override")
+    p_wspawn.add_argument("--permission-mode", default="", help="Permission mode override")
+    p_wspawn.add_argument("--task-id", default="")
+    p_wspawn.add_argument("--title", default="")
+    p_wspawn.add_argument("--prompt", default="")
+    p_wspawn.add_argument("--prompt-file", default="")
+    p_wspawn.add_argument("--no-callback", action="store_true")
+    p_wspawn.add_argument("--json", action="store_true")
+    p_wspawn.set_defaults(func=cmd_worker)
+
+    p_wlist = wsub.add_parser("list", help="List dynamic worker instances")
+    p_wlist.add_argument("--all", action="store_true", help="Include released instances")
+    p_wlist.add_argument("--agent", default="", help="Filter by agent ID")
+    p_wlist.add_argument("--status", default="", help="Filter by instance status")
+    p_wlist.add_argument("--limit", type=int, default=50)
+    p_wlist.add_argument("--json", action="store_true")
+    p_wlist.set_defaults(func=cmd_worker)
+
+    p_wread = wsub.add_parser("read", help="Read status, last output, and stream events of a worker instance")
+    p_wread.add_argument("instance_id")
+    p_wread.add_argument("--since", type=int, default=0, help="Event offset to read from")
+    p_wread.add_argument("--json", action="store_true")
+    p_wread.set_defaults(func=cmd_worker)
+
+    p_wstop = wsub.add_parser("stop", help="Stop a running worker instance")
+    p_wstop.add_argument("instance_id")
+    p_wstop.add_argument("--json", action="store_true")
+    p_wstop.set_defaults(func=cmd_worker)
+
+    p_wrel = wsub.add_parser("release", help="Stop and release a worker instance")
+    p_wrel.add_argument("instance_id")
+    p_wrel.add_argument("--json", action="store_true")
+    p_wrel.set_defaults(func=cmd_worker)
+
+    p_wko = wsub.add_parser("keep-open", help="Toggle keep-open protection on a worker instance")
+    p_wko.add_argument("instance_id")
+    p_wko.add_argument("--off", action="store_true", help="Disable keep-open so idle reclamation can run")
+    p_wko.add_argument("--json", action="store_true")
+    p_wko.set_defaults(func=cmd_worker)
+
+    p_dp = sub.add_parser("dispatch", help="Dispatch a work order to a dynamic worker instance")
+    p_dp.add_argument("--worker", default="auto", help="Legacy worker/profile selector (default: auto)")
+    p_dp.add_argument("--agent", default="", help="Target agent CLI (e.g. claude, codex, gemini)")
+    p_dp.add_argument("--model", default="", help="Model override")
+    p_dp.add_argument("--effort", default="", help="Effort override")
+    p_dp.add_argument("--profile", default="", help="Worker profile preset ID")
+    p_dp.add_argument("--worktree", default="", help="Worktree strategy")
+    p_dp.add_argument("--keep-open", action="store_true")
     p_dp.add_argument("--task-id", default="")
     p_dp.add_argument("--title", required=True)
     p_dp.add_argument("--repo", default="")

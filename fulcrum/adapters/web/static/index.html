@@ -22,6 +22,7 @@
       <nav class="nav-list" aria-label="主导航">
         <button class="nav-item active" data-view="chat">助理对话</button>
         <button class="nav-item" data-view="goals">执行记录 <span class="badge badge-warn hidden" id="badge-goals"></span></button>
+        <button class="nav-item" data-view="instances">动态实例 <span class="badge badge-warn hidden" id="badge-instances"></span></button>
         <button class="nav-item" data-view="decisions">决策与授权 <span class="badge badge-warn hidden" id="badge-decisions"></span></button>
         <button class="nav-item" data-view="setup">设置 <span class="badge badge-err hidden" id="badge-setup">!</span></button>
       </nav>
@@ -76,6 +77,111 @@
           </form>
           <div id="chat-status" class="muted" role="status"></div>
           <button class="btn-sm hidden" id="cancel-reply">取消针对这条请求的回复</button>
+        </div>
+      </section>
+
+      <!-- Dynamic Multi-CLI Instances Cockpit View -->
+      <section id="view-instances" class="view">
+        <div class="panel-pad goal-panel">
+          <div class="panel-header">
+            <div>
+              <h2>动态多 Agent CLI 实例驾驶舱</h2>
+              <p class="muted" id="instances-budget-summary">并发预算加载中…</p>
+            </div>
+            <div class="btn-row">
+              <button type="button" class="btn-sm" id="btn-agents-probe-all">🔍 探活全部 CLI</button>
+              <button type="button" class="btn-sm" id="btn-instances-refresh">🔄 刷新</button>
+            </div>
+          </div>
+
+          <div class="card" style="margin-bottom: 14px;">
+            <div class="card-title">
+              <span>🤖 已注册 Agent CLI 引擎</span>
+              <span class="pill" id="agents-count-pill">0</span>
+            </div>
+            <div id="agents-grid" class="agents-grid"></div>
+          </div>
+
+          <details class="card form-card" id="manual-dispatch-panel" style="margin-bottom: 14px;">
+            <summary style="cursor:pointer; font-weight:650;">🚀 手动动态派发任务</summary>
+            <form id="dispatch-form" class="grid-form">
+              <label>
+                <span>目标 Agent CLI</span>
+                <select id="disp-agent"></select>
+              </label>
+              <label>
+                <span>角色预设（可选）</span>
+                <select id="disp-profile"><option value="">不使用预设</option></select>
+              </label>
+              <label>
+                <span>模型覆盖（可选）</span>
+                <input id="disp-model" type="text" placeholder="留空沿用 Agent/预设默认模型" />
+              </label>
+              <label>
+                <span>推理强度 Effort（可选）</span>
+                <select id="disp-effort">
+                  <option value="">默认</option>
+                  <option value="low">low</option>
+                  <option value="medium">medium</option>
+                  <option value="high">high</option>
+                  <option value="max">max</option>
+                </select>
+              </label>
+              <label>
+                <span>Worktree 策略</span>
+                <select id="disp-worktree">
+                  <option value="none">none（直接工作目录）</option>
+                  <option value="new">new（新建独立 worktree）</option>
+                  <option value="inherit_goal">inherit_goal</option>
+                </select>
+              </label>
+              <label>
+                <span>仓库名/路径（可选）</span>
+                <input id="disp-repo" type="text" placeholder="仅启用 worktree 时填写" />
+              </label>
+              <label class="span-2">
+                <span>任务标题 *</span>
+                <input id="disp-title" type="text" required placeholder="例如：核查单测覆盖率" />
+              </label>
+              <label class="span-2">
+                <span>任务指令 Prompt *</span>
+                <textarea id="disp-prompt" rows="3" required placeholder="输入要派发给动态 CLI 实例的具体任务说明…"></textarea>
+              </label>
+              <label class="checkbox-row span-2">
+                <input id="disp-keep-open" type="checkbox" />
+                <span>Keep-Open（任务完成后保持实例不被空闲自动回收）</span>
+              </label>
+              <div class="span-2 form-actions">
+                <button type="submit" class="btn-primary" id="btn-dispatch-submit">🚀 派发动态实例</button>
+                <span id="dispatch-status" class="form-status" role="status"></span>
+              </div>
+            </form>
+          </details>
+
+          <div class="panel-header" style="margin-bottom: 10px;">
+            <div>
+              <h3 style="margin:0; font-size:15px;">动态活跃与历史实例流</h3>
+            </div>
+            <label style="font-size:12px; color:var(--muted);">
+              状态筛选
+              <select id="instances-filter" class="btn-sm">
+                <option value="all">全部实例</option>
+                <option value="active">仅活跃 / Keep-Open</option>
+                <option value="done">已完成 / 失败 / 已停止</option>
+                <option value="released">已释放</option>
+              </select>
+            </label>
+          </div>
+          <span id="instances-feedback" class="form-status" role="status"></span>
+          <div id="instances-list" class="card-stack"></div>
+
+          <dialog id="instance-output-dialog" aria-labelledby="instance-output-title">
+            <h2 id="instance-output-title">实例输出</h2>
+            <div id="instance-output-meta" class="muted" style="margin-bottom:8px;"></div>
+            <pre id="instance-output-text" class="goal-text"></pre>
+            <div id="instance-output-events" class="telemetry-feed" style="max-height: 30vh;"></div>
+            <form method="dialog" style="margin-top:10px;"><button class="btn-sm">关闭</button></form>
+          </dialog>
         </div>
       </section>
 
@@ -231,20 +337,20 @@
           </details>
           <p id="settings-chat-hint" class="hidden">
             <button type="button" class="btn-sm" id="btn-settings-chat">请助理调整配置</button>
-            <span class="muted">例如：把工作席位调到两个，让 A 负责测试。</span>
+            <span class="muted">例如：把最大并发实例调到 4，或新增一个使用 Codex 的 reviewer 角色预设。</span>
           </p>
           <details id="advanced-settings" class="card inventory">
           <summary>高级设置与环境检查</summary>
           <button class="btn-sm" id="btn-recheck-preflight">重新检查</button>
           <div id="preflight-checks" class="card-stack"></div>
           <details class="card inventory">
-            <summary>当前席位的执行配置</summary>
+            <summary>当前 Agent CLI 与角色预设概览</summary>
             <div id="seat-inventory"></div>
           </details>
 
           <div class="card form-card" style="margin-top: 16px;">
             <div class="card-title">
-              <span>🛠️ Local Runtime & Fleet Topology</span>
+              <span>🛠️ 动态多 CLI 执行池与个人助理设置</span>
               <span class="pill" id="setup-config-path">~/.fulcrum/config.json</span>
             </div>
             <form id="settings-form" class="grid-form">
@@ -253,14 +359,27 @@
                 <input id="set-node-name" type="text" placeholder="local-workstation" />
               </label>
               <label>
-                <span>Default Agent Runtime</span>
-                <select id="set-runtime-provider">
-                  <option value="claude-code">Claude Code CLI (stream-json + 5m Warm Standby)</option>
-                  <option value="codex">OpenAI Codex CLI (codex exec --json)</option>
+                <span>默认 Agent CLI（execution.default_agent）</span>
+                <select id="set-default-agent">
+                  <option value="claude">Claude Code</option>
+                  <option value="codex">OpenAI Codex</option>
+                  <option value="gemini">Gemini CLI</option>
                 </select>
               </label>
               <label>
-                <span>Default Execution Permission Mode</span>
+                <span>最大并发实例数（max_concurrent_workers）</span>
+                <input id="set-max-concurrent" type="number" min="1" max="32" value="3" />
+              </label>
+              <label>
+                <span>空闲保活时长（idle_warm_sec，秒）</span>
+                <input id="set-warm-sec" type="number" min="0" max="3600" value="300" />
+              </label>
+              <label class="checkbox-row span-2">
+                <input id="set-auto-release" type="checkbox" checked />
+                <span>自动释放空闲超时的非 Keep-Open 动态实例（execution.auto_release）</span>
+              </label>
+              <label>
+                <span>默认执行权限模式</span>
                 <select id="set-permission-mode">
                   <option value="managed">受管委托（沿用 CLI 原生权限）</option>
                   <option value="safe">🛡️ Safe (Workspace-Write Sandbox / AcceptEdits)</option>
@@ -270,7 +389,7 @@
               </label>
               <label class="checkbox-row">
                 <input id="set-l3-guardrails" type="checkbox" checked />
-                <span>Enforce Programmatic L3 Guardrails (Secret Redaction + Dangerous Command Block)</span>
+                <span>启用程序化 L3 安全护栏（脱敏 + 拦截危险命令）</span>
               </label>
               <label>
                 <span>个人助理名称</span>
@@ -288,26 +407,17 @@
               <label><span>助理工作目录</span><input id="set-chief-workspace" placeholder="继承全局工作目录" /></label>
               <label class="span-2"><span>助理补充提示词</span><textarea id="set-chief-prompt" rows="3" placeholder="例如：默认用中文，交付时列出验收结果。内核保留调度与授权规则。"></textarea></label>
               <label class="span-2"><span>助理提示词文件（内联提示词为空时使用）</span><input id="set-chief-file" placeholder="~/prompts/assistant.md" /></label>
-              <label>
-                <span>Warm Standby TTL (seconds)</span>
-                <input id="set-warm-sec" type="number" min="0" max="3600" value="300" />
-              </label>
-              <label class="span-2">
-                <span>Worker Seats Count (0 = Solo Chief Mode, 1–8 = Heterogeneous Fleet)</span>
-                <div class="worker-picker">
-                  <input id="set-worker-count" type="number" min="0" max="8" value="3" style="width:80px;" />
-                  <div class="btn-row" id="worker-presets">
-                    <button type="button" class="btn-sm" data-wcount="0">0 (Solo)</button>
-                    <button type="button" class="btn-sm" data-wcount="1">1</button>
-                    <button type="button" class="btn-sm" data-wcount="2">2</button>
-                    <button type="button" class="btn-sm" data-wcount="3">3 (A/B/C)</button>
-                    <button type="button" class="btn-sm" data-wcount="5">5</button>
-                    <button type="button" class="btn-sm" data-wcount="8">8</button>
-                  </div>
+              <div class="span-2">
+                <div class="muted" style="margin-bottom:6px;">已注册 Agent CLI 配置（启用 / 二进制路径 / 默认模型 / 网关协议）</div>
+                <div id="agents-config-box"></div>
+              </div>
+              <div class="span-2">
+                <div class="card-title" style="margin-bottom:6px;">
+                  <span class="muted">动态角色预设（profiles）</span>
+                  <button type="button" class="btn-sm" id="btn-add-profile">➕ 新增角色预设</button>
                 </div>
-                <small id="worker-mode-hint" class="muted"></small>
-              </label>
-              <div class="span-2" id="hetero-workers-box"></div>
+                <div id="profiles-config-box"></div>
+              </div>
               <label class="span-2">
                 <span>Workspace Root Directory</span>
                 <input id="set-workspace" type="text" placeholder="~/workspace" />
@@ -316,17 +426,9 @@
                 <input id="set-create-ws" type="checkbox" checked />
                 <span>Automatically create workspace directory if it does not exist</span>
               </label>
-              <label id="row-claude-bin">
-                <span>Claude CLI Binary Path</span>
-                <input id="set-claude-bin" type="text" placeholder="claude or ~/.local/bin/claude" />
-              </label>
-              <label id="row-codex-bin">
-                <span>Codex CLI Binary Path</span>
-                <input id="set-codex-bin" type="text" placeholder="codex or /usr/local/bin/codex" />
-              </label>
               <div class="span-2 form-actions">
-                <button type="submit" class="btn-primary">💾 Save Runtime & Fleet Settings</button>
-                <button type="button" class="btn-sm" id="btn-goto-gateways">🌐 Configure LLM Gateways →</button>
+                <button type="submit" class="btn-primary">💾 保存配置并热重载</button>
+                <button type="button" class="btn-sm" id="btn-goto-gateways">🌐 配置模型网关池 →</button>
                 <span id="settings-status" class="form-status"></span>
               </div>
             </form>

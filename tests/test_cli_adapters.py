@@ -395,6 +395,107 @@ class TestCliAdapters(unittest.TestCase):
         self.assertFalse(plain_outcome.is_error)
         self.assertEqual(plain_outcome.text, "line 1\nline 2")
 
+    def test_phase3_config_changes_validation_and_offline_cli_commands(self):
+        import io
+        from contextlib import redirect_stdout
+        from fulcrum.cli import main as cli_main
+        from fulcrum.core.config_changes import prepare_changes
+        from fulcrum.core.store import StateStore
+        from fulcrum.core.types import SessionRecord
+
+        ws = self.root / "p3_ws"
+        ws.mkdir(exist_ok=True)
+        cfg_path = self.root / "phase3_cfg.json"
+        write_json_secure(
+            str(cfg_path),
+            {
+                "data_dir": str(self.root / "p3_data"),
+                "workspace_root": str(ws),
+                "agents": {
+                    "claude": {"bin": str(self.bin_dir / "claude"), "enabled": True, "gateway_protocols": ["messages"]},
+                    "codex": {"bin": str(self.bin_dir / "codex"), "enabled": True, "gateway_protocols": ["responses"]},
+                    "gemini": {"bin": str(self.bin_dir / "gemini"), "enabled": True, "gateway_protocols": []},
+                    "custom-x": {"bin": "/tmp/custom-x", "enabled": True, "gateway_protocols": []},
+                },
+                "profiles": {
+                    "qa": {"agent": "gemini", "model": "gemini-2.5-flash", "effort": "low", "role": "QA"},
+                },
+                "execution": {
+                    "max_concurrent_workers": 3,
+                    "default_agent": "claude",
+                    "idle_warm_sec": 60,
+                    "auto_release": True,
+                },
+                "adapters": {"web": {"enabled": False}},
+            },
+        )
+        cfg = load_config(str(cfg_path))
+
+        # Built-in agent deletion is rejected; custom agent deletion requires L2 auth and succeeds
+        with self.assertRaises(ValueError):
+            prepare_changes(cfg, {"agents.claude": None})
+        doc_del, after_del, auth_del, _, _ = prepare_changes(cfg, {"agents.custom-x": None})
+        self.assertTrue(auth_del)
+        self.assertNotIn("custom-x", after_del.agents)
+        self.assertNotIn("custom-x", doc_del["agents"])
+
+        # Profile add/delete and L3 protected file guard
+        _, after_pdel, auth_pdel, _, _ = prepare_changes(cfg, {"profiles.qa": None})
+        self.assertFalse(auth_pdel)
+        self.assertNotIn("qa", after_pdel.profiles)
+
+        with self.assertRaises(ValueError):
+            prepare_changes(cfg, {"profiles.bad.system_prompt_file": str(cfg_path)})
+
+        # Execution validation: invalid max_concurrent_workers & disabled default_agent
+        with self.assertRaises(ValueError):
+            prepare_changes(cfg, {"execution.max_concurrent_workers": 0})
+        with self.assertRaises(ValueError):
+            prepare_changes(cfg, {"agents.claude.enabled": False})
+
+        # Offline CLI commands: `fulcrum agents list`, `fulcrum worker list`, `fulcrum worker read`
+        store = StateStore(cfg.db_path)
+        try:
+            store.upsert_session(
+                SessionRecord(
+                    task_id="offline-t1",
+                    seat_id="qa",
+                    seat_name="QA",
+                    session_id="sess-off-1",
+                    title="Offline Check",
+                    source_adapter="web",
+                    channel_id="web:chief",
+                    status="done",
+                    conversational=False,
+                    turn_count=1,
+                    last_step="Completed",
+                    last_result_preview="offline-ok",
+                    instance_id="wrk_offline_1",
+                    agent_id="gemini",
+                    model="gemini-2.5-flash",
+                )
+            )
+        finally:
+            store.close()
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cli_main(["--config", str(cfg_path), "agents", "list", "--json"])
+        self.assertEqual(rc, 0)
+        self.assertTrue({"claude", "codex", "gemini"}.issubset({a["id"] for a in json.loads(buf.getvalue())["agents"]}))
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cli_main(["--config", str(cfg_path), "worker", "list", "--json"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(buf.getvalue())["instances"][0]["instance_id"], "wrk_offline_1")
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cli_main(["--config", str(cfg_path), "worker", "read", "wrk_offline_1", "--json"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(buf.getvalue())["last_result"], "offline-ok")
+
 
 if __name__ == "__main__":
     unittest.main()

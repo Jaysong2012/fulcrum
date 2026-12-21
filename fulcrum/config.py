@@ -733,23 +733,26 @@ def _parse_profiles(
     profiles_raw: Any,
     unexpanded_profiles_raw: Any,
     workers: List[AgentSeatConfig],
+    *,
+    explicit_profiles: bool = False,
 ) -> Dict[str, WorkerProfileConfig]:
-    """Derives worker profiles from legacy `fleet.workers` and merges explicit `profiles` entries."""
+    """Derives worker profiles from legacy `fleet.workers` when `profiles` is absent, or parses explicit `profiles`."""
     profiles: Dict[str, WorkerProfileConfig] = {}
-    for w in workers:
-        profiles[w.id] = WorkerProfileConfig(
-            id=w.id,
-            agent=normalize_agent_id(w.runtime_provider),
-            model="",
-            effort="",
-            permission_mode=w.permission_mode,
-            system_prompt=w.system_prompt,
-            name=w.name,
-            role=w.role,
-            workspace=w.workspace,
-            system_prompt_file=w.system_prompt_file,
-            gateway_id=w.gateway_id,
-        )
+    if not explicit_profiles:
+        for w in workers:
+            profiles[w.id] = WorkerProfileConfig(
+                id=w.id,
+                agent=normalize_agent_id(w.runtime_provider),
+                model="",
+                effort="",
+                permission_mode=w.permission_mode,
+                system_prompt=w.system_prompt,
+                name=w.name,
+                role=w.role,
+                workspace=w.workspace,
+                system_prompt_file=w.system_prompt_file,
+                gateway_id=w.gateway_id,
+            )
 
     raw_map = unexpanded_profiles_raw if isinstance(unexpanded_profiles_raw, dict) else {}
     if isinstance(profiles_raw, dict):
@@ -787,10 +790,14 @@ def _parse_profiles(
     return profiles
 
 
-def clear_gateway_bindings(fleet: dict, removed_ids: set) -> None:
+def clear_gateway_bindings(fleet: dict, removed_ids: set, profiles: Optional[dict] = None) -> None:
     for seat in [fleet.get("chief"), *(fleet.get("workers") or [])]:
         if isinstance(seat, dict) and str(expand_env_vars(seat.get("gateway_id") or "")).strip().lower() in removed_ids:
             seat["gateway_id"] = ""
+    if isinstance(profiles, dict):
+        for prof in profiles.values():
+            if isinstance(prof, dict) and str(expand_env_vars(prof.get("gateway_id") or "")).strip().lower() in removed_ids:
+                prof["gateway_id"] = ""
 
 
 def load_config(explicit_path: Optional[str] = None) -> FulcrumConfig:
@@ -803,10 +810,13 @@ def load_config(explicit_path: Optional[str] = None) -> FulcrumConfig:
                 user_raw = loaded
 
     cfg = config_from_dict(path, user_raw, prepare_dirs=True)
-    # Older versions could leave deleted gateway IDs on seats. Repair on the next normal save.
-    missing = {s.gateway_id for s in cfg.all_seats() if s.gateway_id} - cfg.gateways.keys()
+    # Older versions could leave deleted gateway IDs on seats or profiles. Repair on the next normal save.
+    missing = (
+        {s.gateway_id for s in cfg.all_seats() if s.gateway_id}
+        | {p.gateway_id for p in cfg.profiles.values() if p.gateway_id}
+    ) - cfg.gateways.keys()
     if missing:
-        clear_gateway_bindings(cfg.stored_raw["fleet"], missing)
+        clear_gateway_bindings(cfg.stored_raw["fleet"], missing, cfg.stored_raw.get("profiles"))
         cfg = config_from_dict(path, cfg.stored_raw)
     return cfg
 
@@ -887,7 +897,13 @@ def config_from_dict(path: str, user_raw: Dict[str, Any], *, prepare_dirs: bool 
     runtime_dict = dict(expanded.get("runtime") or {})
     agents = _parse_agents(expanded.get("agents"), runtime_dict, user_raw)
     execution = _parse_execution(expanded.get("execution"), runtime_dict, workers, user_raw)
-    profiles = _parse_profiles(expanded.get("profiles"), merged.get("profiles"), workers)
+    explicit_profiles = isinstance(user_raw.get("profiles"), dict)
+    profiles = _parse_profiles(
+        expanded.get("profiles"),
+        merged.get("profiles"),
+        workers,
+        explicit_profiles=explicit_profiles,
+    )
 
     return FulcrumConfig(
         config_path=path,
@@ -933,12 +949,10 @@ def persist_config(config: FulcrumConfig) -> None:
     fleet_section["chief"] = config.chief.to_dict()
     fleet_section["workers"] = [w.to_dict() for w in config.workers]
 
-    if config.agents:
-        payload["agents"] = {aid: ac.to_dict() for aid, ac in config.agents.items()}
+    payload["agents"] = {aid: ac.to_dict() for aid, ac in (config.agents or {}).items()}
     if config.execution:
         payload["execution"] = config.execution.to_dict()
-    if config.profiles:
-        payload["profiles"] = {pid: pc.to_dict() for pid, pc in config.profiles.items()}
+    payload["profiles"] = {pid: pc.to_dict() for pid, pc in (config.profiles or {}).items()}
 
     gw_section = payload.setdefault("gateways", {})
     gw_section.pop("primary", None)

@@ -106,6 +106,7 @@ class FulcrumKernel:
         self._pending_by_queue: Dict[str, Deque[Dict[str, Any]]] = collections.defaultdict(collections.deque)
         self._active_worker_tasks: Dict[str, SessionRecord] = {}
         self._pending_dispatches: Deque[Dict[str, Any]] = collections.deque()
+        self._agent_probes: Dict[str, Dict[str, Any]] = {}
         self._started = False
         self._closing = False
         self._goal_callbacks = {}
@@ -700,6 +701,7 @@ class FulcrumKernel:
                 }
                 self._pending_dispatches.append(entry)
                 qpos = len(self._pending_dispatches)
+                self.event_bus.publish("instance.updated", self._session_to_instance_dict(rec))
                 return {
                     "ok": True,
                     "mode": "queued",
@@ -708,6 +710,10 @@ class FulcrumKernel:
                     "task_id": tid,
                     "instance_id": iid,
                     "agent_id": spec["agent_id"],
+                    "model": spec["model"],
+                    "effort": spec["effort"],
+                    "profile_id": spec["profile_id"],
+                    "keep_open": bool(keep_open),
                     "queue_position": qpos,
                 }
 
@@ -1181,6 +1187,13 @@ class FulcrumKernel:
                     if self.config.get_seat(seat.id):
                         self.event_bus.publish("seat.updated", self.seat_snapshot(seat.id))
             if was_worker_task:
+                self.event_bus.publish(
+                    "instance.updated",
+                    self._session_to_instance_dict(
+                        done_session,
+                        self.worker_pool.get_instance(done_session.instance_id) if done_session.instance_id else None,
+                    ),
+                )
                 self._drain_pending_dispatches()
                 self.goals.wake.set()
             if goal_callback:
@@ -1348,6 +1361,11 @@ class FulcrumKernel:
             return {"ok": False, "error": str(exc), "task_id": session.task_id}
         if self.config.get_seat(seat.id):
             self.event_bus.publish("seat.updated", self.seat_snapshot(seat.id))
+        if not seat.is_chief and session.instance_id:
+            self.event_bus.publish(
+                "instance.updated",
+                self._session_to_instance_dict(session, self.worker_pool.get_instance(session.instance_id)),
+            )
         return {
             "ok": True,
             "mode": mode,
@@ -1357,6 +1375,10 @@ class FulcrumKernel:
             "session_id": session.session_id,
             "instance_id": session.instance_id,
             "agent_id": session.agent_id,
+            "model": session.model,
+            "effort": session.effort,
+            "profile_id": session.profile_id,
+            "keep_open": session.keep_open,
         }
 
     # ── Seat & Dynamic Instance Controls & Snapshots ──────────────────────────
@@ -1606,6 +1628,336 @@ class FulcrumKernel:
     def update_settings(self, **kwargs) -> Dict[str, Any]:
         return self.config_service.update_settings(**kwargs)
 
+    def list_agents(
+        self,
+        *,
+        probe: bool = False,
+        agent_id: str = "",
+        timeout: float = 15.0,
+    ) -> List[Dict[str, Any]]:
+        registry = self.worker_pool.registry
+        if agent_id:
+            adapters = [registry.require(agent_id)]
+        else:
+            adapters = registry.list_adapters()
+
+        if probe and adapters:
+            probed = registry.probe_all(
+                agent_ids=[a.id for a in adapters],
+                config=self.config,
+                timeout=timeout,
+                enabled_only=False,
+            )
+            with self._dispatch_lock:
+                for aid, res in probed.items():
+                    self._agent_probes[aid] = res.to_dict()
+
+        default_agent = (
+            self.config.execution.default_agent
+            if getattr(self.config, "execution", None)
+            else normalize_agent_id(str(self.config.runtime.get("provider") or "claude-code"))
+        )
+        agents_cfg = getattr(self.config, "agents", None) or {}
+        out: List[Dict[str, Any]] = []
+        with self._dispatch_lock:
+            cached_probes = dict(self._agent_probes)
+        for adapter in adapters:
+            ac = agents_cfg.get(adapter.id)
+            configured_bin = registry.configured_binary(adapter.id, config=self.config)
+            resolved_bin = adapter.resolve_binary(configured_bin) or ""
+            protocols = registry.protocols_for_agent(adapter.id, config=self.config)
+            out.append(
+                {
+                    "id": adapter.id,
+                    "display_name": getattr(adapter, "display_name", "") or adapter.id,
+                    "aliases": list(adapter.aliases),
+                    "enabled": registry.is_enabled(adapter.id, self.config),
+                    "configured_bin": configured_bin,
+                    "resolved_bin": resolved_bin,
+                    "installed": bool(resolved_bin),
+                    "default_model": ac.default_model if ac else "",
+                    "gateway_protocols": protocols,
+                    "extra_args": list(ac.extra_args) if ac else [],
+                    "capabilities": adapter.capabilities.to_dict(),
+                    "is_default": adapter.id == default_agent,
+                    "probe": cached_probes.get(adapter.id),
+                }
+            )
+        return out
+
+    def _session_to_instance_dict(
+        self,
+        rec: Optional[SessionRecord] = None,
+        pool_inst: Optional[WorkerInstance] = None,
+    ) -> Dict[str, Any]:
+        if pool_inst is not None and rec is not None:
+            status = pool_inst.status
+            if rec.status in ("released", "stopped") and pool_inst.status not in ("running", "starting"):
+                status = rec.status
+            return {
+                "instance_id": pool_inst.instance_id or rec.instance_id,
+                "task_id": rec.task_id or pool_inst.task_id,
+                "seat_id": rec.seat_id,
+                "seat_name": rec.seat_name,
+                "title": rec.title or rec.seat_name or pool_inst.agent_id,
+                "agent_id": pool_inst.agent_id or rec.agent_id,
+                "model": pool_inst.model or rec.model,
+                "effort": pool_inst.effort or rec.effort,
+                "profile_id": pool_inst.profile_id or rec.profile_id,
+                "status": status,
+                "keep_open": bool(pool_inst.keep_open),
+                "workspace": pool_inst.workspace or self.config.workspace_root,
+                "turn_count": max(int(pool_inst.turn_count), int(rec.turn_count)),
+                "last_step": rec.last_step or (pool_inst.last_error[:100] if pool_inst.last_error else ""),
+                "last_result": pool_inst.last_result or rec.last_result_preview,
+                "last_error": pool_inst.last_error,
+                "gateway_slot": pool_inst.gateway_slot or rec.gateway_slot,
+                "worktrees": list((rec.worktrees or {}).values()),
+                "created_at": min(pool_inst.created_at, rec.created_at),
+                "updated_at": max(pool_inst.last_active_at, rec.updated_at),
+                "in_pool": True,
+            }
+        if pool_inst is not None:
+            return {
+                "instance_id": pool_inst.instance_id,
+                "task_id": pool_inst.task_id,
+                "seat_id": pool_inst.profile_id or pool_inst.agent_id,
+                "seat_name": pool_inst.profile_id or pool_inst.agent_id,
+                "title": pool_inst.profile_id or f"{pool_inst.agent_id} instance",
+                "agent_id": pool_inst.agent_id,
+                "model": pool_inst.model,
+                "effort": pool_inst.effort,
+                "profile_id": pool_inst.profile_id,
+                "status": pool_inst.status,
+                "keep_open": bool(pool_inst.keep_open),
+                "workspace": pool_inst.workspace,
+                "turn_count": int(pool_inst.turn_count),
+                "last_step": pool_inst.last_error[:100] if pool_inst.last_error else f"Status: {pool_inst.status}",
+                "last_result": pool_inst.last_result,
+                "last_error": pool_inst.last_error,
+                "gateway_slot": pool_inst.gateway_slot,
+                "worktrees": [],
+                "created_at": pool_inst.created_at,
+                "updated_at": pool_inst.last_active_at,
+                "in_pool": True,
+            }
+        assert rec is not None
+        return {
+            "instance_id": rec.instance_id or rec.task_id,
+            "task_id": rec.task_id,
+            "seat_id": rec.seat_id,
+            "seat_name": rec.seat_name,
+            "title": rec.title,
+            "agent_id": rec.agent_id or normalize_agent_id(str(self.config.runtime.get("provider") or "claude")),
+            "model": rec.model,
+            "effort": rec.effort,
+            "profile_id": rec.profile_id,
+            "status": rec.status,
+            "keep_open": bool(rec.keep_open),
+            "workspace": next((w.get("worktree_path", "") for w in (rec.worktrees or {}).values()), self.config.workspace_root),
+            "turn_count": int(rec.turn_count),
+            "last_step": rec.last_step,
+            "last_result": rec.last_result_preview,
+            "last_error": rec.last_result_preview if rec.status == "failed" else "",
+            "gateway_slot": rec.gateway_slot,
+            "worktrees": list((rec.worktrees or {}).values()),
+            "created_at": rec.created_at,
+            "updated_at": rec.updated_at,
+            "in_pool": False,
+        }
+
+    def list_instances(
+        self,
+        *,
+        include_released: bool = True,
+        agent_id: str = "",
+        status: str = "",
+        limit: int = 50,
+    ) -> List[Dict[str, Any]]:
+        norm_agent = self.worker_pool.registry.canonical_id(agent_id) if agent_id else ""
+        norm_status = (status or "").strip().lower()
+        pool_map = {inst.instance_id: inst for inst in self.worker_pool.list_instances(include_released=True)}
+        sessions_by_iid: Dict[str, SessionRecord] = {}
+        with self._dispatch_lock:
+            for rec in self._active_worker_tasks.values():
+                key = rec.instance_id or rec.task_id
+                sessions_by_iid[key] = rec
+            for entry in self._pending_dispatches:
+                rec = entry["session"]
+                key = rec.instance_id or rec.task_id
+                sessions_by_iid.setdefault(key, rec)
+        for rec in self.store.list_sessions(limit=max(limit * 2, 60), include_planners=False):
+            if rec.conversational and rec.seat_id == self.config.chief.id:
+                continue
+            key = rec.instance_id or rec.task_id
+            if not key:
+                continue
+            sessions_by_iid.setdefault(key, rec)
+
+        all_ids = list(dict.fromkeys([*pool_map.keys(), *sessions_by_iid.keys()]))
+        out: List[Dict[str, Any]] = []
+        for iid in all_ids:
+            item = self._session_to_instance_dict(sessions_by_iid.get(iid), pool_map.get(iid))
+            if not include_released and item["status"] == "released":
+                continue
+            if norm_agent and item["agent_id"] != norm_agent:
+                continue
+            if norm_status and item["status"] != norm_status:
+                continue
+            out.append(item)
+        out.sort(key=lambda x: x["updated_at"], reverse=True)
+        return out[: max(1, int(limit))]
+
+    def _find_instance_records(self, instance_id: str) -> Tuple[Optional[WorkerInstance], Optional[SessionRecord]]:
+        pool_inst = self.worker_pool.get_instance(instance_id)
+        rec: Optional[SessionRecord] = None
+        with self._dispatch_lock:
+            for s in self._active_sessions.values():
+                if s.instance_id == instance_id or s.task_id == instance_id:
+                    rec = s
+                    break
+            if rec is None:
+                for entry in self._pending_dispatches:
+                    s = entry["session"]
+                    if s.instance_id == instance_id or s.task_id == instance_id:
+                        rec = s
+                        break
+        if rec is None:
+            rec = self.store.get_session_by_instance(instance_id) or self.store.get_session(instance_id)
+        if pool_inst is None and rec is not None and rec.instance_id:
+            pool_inst = self.worker_pool.get_instance(rec.instance_id)
+        return pool_inst, rec
+
+    def read_instance(self, instance_id: str, *, since: int = 0) -> Dict[str, Any]:
+        pool_inst, rec = self._find_instance_records(instance_id)
+        if pool_inst is None and rec is None:
+            raise KeyError(f"Unknown worker instance: {instance_id}")
+        if pool_inst is not None:
+            data = self.worker_pool.read(pool_inst.instance_id, since=since)
+            merged = self._session_to_instance_dict(rec, pool_inst)
+            data["instance"] = merged
+            data["status"] = merged["status"]
+            return data
+        assert rec is not None
+        events = self.store.list_stream_events(task_id=rec.task_id, limit=200)
+        start = max(0, int(since))
+        merged = self._session_to_instance_dict(rec, None)
+        return {
+            "instance": merged,
+            "status": merged["status"],
+            "turn_count": merged["turn_count"],
+            "last_result": merged["last_result"],
+            "last_error": merged["last_error"],
+            "pending_permissions": 0,
+            "events": events[start:],
+            "next_offset": len(events),
+        }
+
+    def stop_instance(self, instance_id: str) -> Dict[str, Any]:
+        pool_inst, rec = self._find_instance_records(instance_id)
+        if pool_inst is None and rec is None:
+            raise KeyError(f"Unknown worker instance: {instance_id}")
+
+        target_iid = pool_inst.instance_id if pool_inst is not None else (rec.instance_id if rec else instance_id)
+        goal_id = ""
+        with self._dispatch_lock:
+            # Remove from pending dispatch queue if queued
+            if self._pending_dispatches:
+                kept: Deque[Dict[str, Any]] = collections.deque()
+                for entry in self._pending_dispatches:
+                    s = entry["session"]
+                    if s.instance_id == target_iid or s.task_id == instance_id:
+                        s.status = "stopped"
+                        s.last_step = "Stopped by owner"
+                        s.updated_at = time.time()
+                        self.store.upsert_session(s)
+                        rec = s
+                    else:
+                        kept.append(entry)
+                self._pending_dispatches = kept
+
+            if rec is not None and rec.source_adapter == "kernel" and rec.channel_id and self.is_session_active(rec):
+                goal_id = rec.channel_id
+
+        if goal_id:
+            try:
+                self.goals.pause(goal_id)
+            except ValueError:
+                pass
+
+        if rec is not None:
+            self.tool_permissions.expire_for_task(rec.task_id)
+            if rec.instance_id:
+                self.tool_permissions.expire_for_dispatch(rec.instance_id)
+            with self._launch_locks[rec.execution_slot]:
+                with self._dispatch_lock:
+                    if self.is_session_active(rec):
+                        freed_queues = self._release_session_tracking_locked(rec)
+                        for qkey in freed_queues:
+                            self._start_next_queued(qkey)
+                    if rec.status != "released":
+                        rec.status = "stopped"
+                        rec.last_step = "Stopped by owner"
+                        rec.updated_at = time.time()
+                        self.store.upsert_session(rec)
+                self.runtime.stop_seat(rec.execution_slot)
+
+        if target_iid:
+            self.worker_pool.stop(target_iid)
+
+        self._drain_pending_dispatches()
+        self.goals.wake.set()
+        pool_after, rec_after = self._find_instance_records(target_iid or instance_id)
+        item = self._session_to_instance_dict(rec_after, pool_after)
+        self.event_bus.publish("instance.updated", item)
+        self.event_bus.publish("fleet.updated", self.fleet_snapshot())
+        return item
+
+    def release_instance(self, instance_id: str) -> Dict[str, Any]:
+        pool_inst, rec = self._find_instance_records(instance_id)
+        if pool_inst is None and rec is None:
+            raise KeyError(f"Unknown worker instance: {instance_id}")
+
+        target_iid = pool_inst.instance_id if pool_inst is not None else (rec.instance_id if rec else instance_id)
+        # First stop any active turn/subprocess
+        self.stop_instance(target_iid or instance_id)
+        if target_iid:
+            self.worker_pool.release(target_iid)
+        with self._dispatch_lock:
+            pool_after, rec_after = self._find_instance_records(target_iid or instance_id)
+            if rec_after is not None:
+                rec_after.keep_open = False
+                rec_after.sticky_closed = True
+                rec_after.status = "released"
+                rec_after.last_step = "Released by owner"
+                rec_after.updated_at = time.time()
+                self.store.upsert_session(rec_after)
+        self._drain_pending_dispatches()
+        self.goals.wake.set()
+        item = self._session_to_instance_dict(rec_after, pool_after)
+        self.event_bus.publish("instance.updated", item)
+        self.event_bus.publish("fleet.updated", self.fleet_snapshot())
+        return item
+
+    def set_instance_keep_open(self, instance_id: str, enabled: bool = True) -> Dict[str, Any]:
+        pool_inst, rec = self._find_instance_records(instance_id)
+        if pool_inst is None and rec is None:
+            raise KeyError(f"Unknown worker instance: {instance_id}")
+        current_status = pool_inst.status if pool_inst is not None else (rec.status if rec is not None else "")
+        if current_status == "released":
+            raise ValueError(f"Cannot modify keep_open on released instance: {instance_id}")
+        if pool_inst is not None:
+            self.worker_pool.keep_open(pool_inst.instance_id, enabled=bool(enabled))
+        if rec is not None:
+            with self._dispatch_lock:
+                rec.keep_open = bool(enabled)
+                rec.updated_at = time.time()
+                self.store.upsert_session(rec)
+        item = self._session_to_instance_dict(rec, pool_inst)
+        self.event_bus.publish("instance.updated", item)
+        self.event_bus.publish("fleet.updated", self.fleet_snapshot())
+        return item
+
     def fleet_snapshot(self, preflight: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         pf = preflight if preflight is not None else self.preflight()
         counts = self.store.goal_counts(active_only=True)
@@ -1618,7 +1970,10 @@ class FulcrumKernel:
             "ready": pf["ready"],
             "missing": pf["missing"],
             "seats": [self.seat_snapshot(s.id) for s in self.config.all_seats()],
-            "instances": [inst.to_dict() for inst in self.worker_pool.list_instances()],
+            "agents": self.list_agents(probe=False),
+            "profiles": {pid: pc.to_dict() for pid, pc in (self.config.profiles or {}).items()},
+            "execution": self.config.execution.to_dict() if getattr(self.config, "execution", None) else {},
+            "instances": self.list_instances(include_released=False, limit=50),
             "max_concurrent_workers": self.max_concurrent_workers(),
             "active_worker_count": self.active_worker_count(),
             "queued_dispatches_count": queued_dispatches,

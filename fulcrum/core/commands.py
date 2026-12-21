@@ -25,31 +25,101 @@ def format_goals_markdown(kernel: Any, limit: int = 10) -> str:
     return "\n".join(lines)
 
 
+_INSTANCE_STATUS_LABELS = {
+    "starting": "启动中",
+    "running": "执行中",
+    "warm_standby": "会话待命",
+    "idle": "待命",
+    "queued": "排队中",
+    "done": "已完成",
+    "failed": "失败",
+    "stopped": "已停止",
+    "interrupted": "已中断",
+    "released": "已释放",
+}
+
+
+def format_agents_markdown(kernel: Any, *, probe: bool = False) -> str:
+    agents = kernel.list_agents(probe=probe)
+    lines = ["**已注册 Agent CLI**"]
+    if not agents:
+        lines.append("- （无已注册适配器）")
+        return "\n".join(lines)
+    for ag in agents:
+        p = ag.get("probe")
+        if not ag.get("enabled", True):
+            st = "已禁用"
+        elif p is not None:
+            st = f"探活正常 ({p.get('latency_ms', 0)}ms)" if p.get("ok") else f"探活失败: {p.get('detail', '')}"
+        elif ag.get("installed"):
+            st = "已安装"
+        else:
+            st = "未检测到二进制"
+        tags = []
+        if ag.get("is_default"):
+            tags.append("默认")
+        if ag.get("default_model"):
+            tags.append(f"model={ag['default_model']}")
+        if ag.get("gateway_protocols"):
+            tags.append("proto=" + ",".join(ag["gateway_protocols"]))
+        extra = f" · {' / '.join(tags)}" if tags else ""
+        lines.append(f"- **`{ag['id']}`** ({ag.get('display_name') or ag['id']}): {st}{extra}")
+    return "\n".join(lines)
+
+
 def format_fleet_markdown(kernel: Any) -> str:
     snap = kernel.fleet_snapshot()
-    lines = [f"**席位状态** (`{snap['node_name']}`)"]
-    for s in snap["seats"]:
-        st = s["state"]
-        badge = "执行中" if st == "running" else ("会话待命" if st == "warm_standby" else "空闲")
-        lt = s.get("latest_task")
-        extra = f" — `{lt['task_id']}`（{lt['turn_count']} 轮）· {lt['last_step']}" if lt else ""
-        lines.append(f"- **{s['name']}** (`{s['id']}`): {badge}{extra}")
+    active_n = snap.get("active_worker_count", 0)
+    max_n = snap.get("max_concurrent_workers", 1)
+    queued_n = snap.get("queued_dispatches_count", 0)
+    budget = f"`{active_n}/{max_n}`" + (f" · 排队 `{queued_n}`" if queued_n else "")
+    lines = [
+        f"**动态实例与 Agent CLI** (`{snap['node_name']}`)",
+        f"- **并发预算**　{budget}",
+        "",
+        format_agents_markdown(kernel),
+        "",
+        "**当前活跃动态实例**",
+    ]
+    instances = snap.get("instances") or []
+    active_instances = [
+        inst for inst in instances
+        if inst.get("status") in ("starting", "running", "warm_standby", "idle", "queued") or inst.get("keep_open")
+    ]
+    if not active_instances:
+        lines.append("- 当前无活跃动态实例。")
+    else:
+        for inst in active_instances[:12]:
+            st = inst.get("status", "idle")
+            badge = _INSTANCE_STATUS_LABELS.get(st, st)
+            model_part = f" · `{inst['model']}`" if inst.get("model") else ""
+            ko_part = " · `keep_open`" if inst.get("keep_open") else ""
+            step_part = f" — {inst['last_step']}" if inst.get("last_step") else ""
+            lines.append(
+                f"- **`{inst['instance_id']}`** [`{inst.get('agent_id', '')}`{model_part}] "
+                f"`{st}` ({badge}){ko_part}{step_part}"
+            )
     return "\n".join(lines)
 
 
 def format_status_markdown(kernel: Any) -> str:
     snap = kernel.fleet_snapshot()
     gw = snap["gateway"]
+    active_n = snap.get("active_worker_count", 0)
+    max_n = snap.get("max_concurrent_workers", 1)
+    queued_n = snap.get("queued_dispatches_count", 0)
+    budget = f"`{active_n}/{max_n}`" + (f"（排队 {queued_n}）" if queued_n else "")
     lines = [
         f"⚡ **Fulcrum Multi-Agent OS** · 节点 `{snap['node_name']}`",
         f"- **渠道**　 `{', '.join(snap['adapters']) or 'none'}`",
         "- **网关**：" + " · ".join(f"{e} → {r['slot']} ({r['mode']})" for e, r in gw["routes"].items()),
+        f"- **并发预算**　 {budget}",
         f"- **委托**　进行中 {snap['active_goals_count']} · 待答复 {snap['waiting_goals_count']}",
         f"- **待决事项**　 `{snap['pending_decisions_count']}`",
         "",
         format_fleet_markdown(kernel),
         "",
-        "可用指令　`/goals` · `/goal <brief>` · `/todo` · `/approve <id>` · `/reject <id>` · `/status` · `/workers` · `/gateway` · `/stop` · `/new`",
+        "可用指令　`/goals` · `/goal <brief>` · `/todo` · `/approve <id>` · `/reject <id>` · `/status` · `/workers` · `/agents` · `/gateway` · `/stop` · `/new`",
     ]
     return "\n".join(lines)
 
@@ -65,6 +135,8 @@ def try_handle_slash_command(
         reply = format_status_markdown(kernel)
     elif cmd in ("/workers", "/fleet", "/eng"):
         reply = format_fleet_markdown(kernel)
+    elif cmd == "/agents":
+        reply = format_agents_markdown(kernel, probe=(rest.lower() == "probe"))
     elif cmd == "/goals":
         reply = format_goals_markdown(kernel)
     elif cmd in ("/goal", "/delegate"):

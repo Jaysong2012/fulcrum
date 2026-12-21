@@ -27,6 +27,7 @@ class GeminiCliAdapter(AgentCliAdapter):
     """Third-party standard CLI adapter demonstrating pluggable non-Claude/Codex support."""
 
     id = "gemini"
+    display_name = "Gemini CLI"
     aliases = ("gemini-cli",)
     default_bin = "gemini"
     gateway_protocols = ()

@@ -281,6 +281,57 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
             probe = (qs.get("probe") or ["0"])[0] in ("1", "true", "yes")
             self._send_json(k.gateway.status_dict(do_live_probe=probe))
             return
+        if path == "/api/agents":
+            probe = (qs.get("probe") or ["0"])[0].lower() in ("1", "true", "yes")
+            agent_id = (qs.get("agent") or [""])[0].strip()
+            try:
+                timeout = min(120.0, max(1.0, float((qs.get("timeout") or ["15"])[0])))
+            except ValueError:
+                self._send_json({"error": "Invalid timeout"}, HTTPStatus.BAD_REQUEST)
+                return
+            try:
+                agents = k.list_agents(probe=probe, agent_id=agent_id, timeout=timeout)
+            except KeyError as exc:
+                self._send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+                return
+            self._send_json({"agents": agents, "default_agent": k.config.execution.default_agent})
+            return
+        if path == "/api/instances":
+            include_released = (qs.get("include_released") or ["1"])[0].lower() in ("1", "true", "yes")
+            agent_id = (qs.get("agent") or [""])[0].strip()
+            status = (qs.get("status") or [""])[0].strip()
+            try:
+                limit = min(200, max(1, int((qs.get("limit") or ["50"])[0])))
+            except ValueError:
+                self._send_json({"error": "Invalid limit"}, HTTPStatus.BAD_REQUEST)
+                return
+            with k._dispatch_lock:
+                queued_n = len(k._pending_dispatches)
+            self._send_json(
+                {
+                    "instances": k.list_instances(
+                        include_released=include_released,
+                        agent_id=agent_id,
+                        status=status,
+                        limit=limit,
+                    ),
+                    "active_worker_count": k.active_worker_count(),
+                    "max_concurrent_workers": k.max_concurrent_workers(),
+                    "queued_dispatches_count": queued_n,
+                }
+            )
+            return
+        if resource == "instances" and action is None:
+            try:
+                since = max(0, int((qs.get("since") or ["0"])[0]))
+            except ValueError:
+                self._send_json({"error": "Invalid since offset"}, HTTPStatus.BAD_REQUEST)
+                return
+            try:
+                self._send_json(k.read_instance(item_id, since=since))
+            except KeyError as exc:
+                self._send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+            return
         if path == "/api/worktrees":
             self._send_json({"worktrees": k.list_worktrees()})
             return
@@ -368,8 +419,13 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                 if not title or not prompt:
                     self._send_json({"error": "title and prompt are required"}, HTTPStatus.BAD_REQUEST)
                     return
+                raw_worker = str(body.get("worker") or "auto").strip()
+                raw_profile = str(body.get("profile") or "").strip()
+                if not raw_profile and raw_worker and raw_worker.lower() != "auto":
+                    if raw_worker in (k.config.profiles or {}):
+                        raw_profile = raw_worker
                 res = k.dispatch_worker_task(
-                    worker=str(body.get("worker") or "auto"),
+                    worker=raw_worker or "auto",
                     title=title,
                     prompt=prompt,
                     task_id=str(body.get("task_id") or ""),
@@ -378,8 +434,35 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                     source_adapter=self.adapter.name,
                     channel_id=str(body.get("channel_id") or f"web:{k.config.chief.id}"),
                     callback_chief=bool(body.get("callback_chief", True)),
+                    agent=str(body.get("agent") or ""),
+                    model=str(body.get("model") or ""),
+                    effort=str(body.get("effort") or ""),
+                    profile=raw_profile,
+                    worktree=str(body.get("worktree") or ""),
+                    workspace=str(body.get("workspace") or ""),
+                    keep_open=bool(body.get("keep_open", False)),
+                    permission_mode=str(body.get("permission_mode") or ""),
+                    system_prompt=str(body.get("system_prompt") or ""),
                 )
                 self._send_json(res)
+                return
+
+            if resource == "instances" and action == "stop":
+                inst = k.stop_instance(item_id)
+                self._send_json({"ok": True, "instance": inst})
+                return
+
+            if resource == "instances" and action == "release":
+                inst = k.release_instance(item_id)
+                self._send_json({"ok": True, "instance": inst})
+                return
+
+            if resource == "instances" and action == "keep-open":
+                raw_enabled = body.get("enabled", body.get("keep_open", True))
+                if not isinstance(raw_enabled, bool):
+                    raise ValueError("enabled must be a boolean")
+                inst = k.set_instance_keep_open(item_id, enabled=raw_enabled)
+                self._send_json({"ok": True, "instance": inst})
                 return
 
             if resource == "seats" and action == "stop":
@@ -470,6 +553,9 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                     idle_warm_sec=body.get("idle_warm_sec"),
                     worker_count=body.get("worker_count"),
                     workers=body.get("workers"),
+                    agents=body.get("agents"),
+                    profiles=body.get("profiles"),
+                    execution=body.get("execution"),
                     chief=body.get("chief"),
                     chief_name=body.get("chief_name"),
                     create_workspace_dir=bool(body.get("create_workspace_dir", False)),

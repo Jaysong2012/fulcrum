@@ -74,6 +74,8 @@ _SAFE_BASH_ALLOWLIST = (
 class ClaudeCodeAdapter(AgentCliAdapter):
     """Adapter for Anthropic Claude Code CLI with stream-json, warm-standby, and L3 PreToolUse hook."""
 
+    display_name = "Claude Code"
+
     id = "claude"
     aliases = ("claude-code",)
     default_bin = "claude"

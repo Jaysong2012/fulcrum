@@ -10,15 +10,26 @@ from typing import Any, Dict, Iterable, List, Optional, Set
 
 from fulcrum.config import (
     DEFAULT_WORKER_ROLE,
+    AgentCliConfig,
     AgentSeatConfig,
+    ExecutionConfig,
     FulcrumConfig,
+    WorkerProfileConfig,
     build_workers_by_count,
     config_from_dict,
+    normalize_agent_id,
     persist_config,
     run_preflight_checks,
     write_json_secure,
 )
-from fulcrum.core.config_changes import config_document, prepare_changes, public_value, revision, validate_ready
+from fulcrum.core.config_changes import (
+    BUILTIN_AGENTS,
+    config_document,
+    prepare_changes,
+    public_value,
+    revision,
+    validate_ready,
+)
 from fulcrum.core.guardrails import VALID_PERMISSION_MODES, check_protected_file_path, collect_protected_paths, normalize_permission_mode
 from fulcrum.core.native_cli import apply_native_clis, discover_native_clis
 from fulcrum.core.runtime import effective_permission_mode, effective_runtime_provider
@@ -238,6 +249,7 @@ class ConfigService:
                 self._close_seat_sessions(s.id for s in k.config.all_seats())
                 cfg.web_adapter = k.config.web_adapter
                 k.config.__dict__.update(cfg.__dict__)
+                self._sync_worker_pool(cfg)
                 k.worktrees = WorktreeManager(cfg.workspace_root, cfg.worktrees_root)
                 if "gateway_mode" in changes:
                     k.gateway.set_mode(changes["gateway_mode"])
@@ -253,6 +265,7 @@ class ConfigService:
                 if removed:
                     for rid in removed:
                         k.runtime.stop_seat(rid)
+                k._drain_pending_dispatches()
                 k.goals.wake.set()
                 self._publish_config_events()
             k.decisions.log_l1(title="更新内核配置", action=summary, reason="负责人在助理对话中提出修改")
@@ -308,6 +321,12 @@ class ConfigService:
                 )
             return result
 
+    def _sync_worker_pool(self, cfg: FulcrumConfig) -> None:
+        pool = getattr(self.kernel, "worker_pool", None)
+        if pool is not None and cfg.execution is not None:
+            pool.idle_warm_sec = max(0, int(cfg.execution.idle_warm_sec))
+            pool.auto_release = bool(cfg.execution.auto_release)
+
     def update_settings(
         self,
         *,
@@ -321,6 +340,9 @@ class ConfigService:
         idle_warm_sec: Optional[int] = None,
         worker_count: Optional[int] = None,
         workers: Optional[List[Dict[str, Any]]] = None,
+        agents: Optional[Dict[str, Any]] = None,
+        profiles: Optional[Dict[str, Any]] = None,
+        execution: Optional[Dict[str, Any]] = None,
         chief: Optional[Dict[str, Any]] = None,
         chief_name: Optional[str] = None,
         create_workspace_dir: bool = False,
@@ -332,6 +354,9 @@ class ConfigService:
             cfg: FulcrumConfig = copy.copy(k.config)
             cfg.chief = copy.copy(cfg.chief)
             cfg.runtime = dict(cfg.runtime)
+            cfg.agents = {aid: copy.copy(ac) for aid, ac in (cfg.agents or {}).items()}
+            cfg.profiles = {pid: copy.copy(pc) for pid, pc in (cfg.profiles or {}).items()}
+            cfg.execution = copy.copy(cfg.execution) if cfg.execution else ExecutionConfig()
             if node_name is not None and node_name.strip():
                 cfg.node_name = node_name.strip()[:64]
             if isinstance(chief, dict):
@@ -373,12 +398,17 @@ class ConfigService:
                 cfg.runtime["l3_guardrails"] = bool(l3_guardrails)
             if claude_bin is not None and claude_bin.strip():
                 cfg.runtime["claude_bin"] = claude_bin.strip()
+                if "claude" in cfg.agents:
+                    cfg.agents["claude"].bin = claude_bin.strip()
             if codex_bin is not None and codex_bin.strip():
                 cfg.runtime["codex_bin"] = codex_bin.strip()
+                if "codex" in cfg.agents:
+                    cfg.agents["codex"].bin = codex_bin.strip()
             if idle_warm_sec is not None:
                 cfg.runtime["idle_warm_sec"] = max(0, int(idle_warm_sec))
+                cfg.execution.idle_warm_sec = max(0, int(idle_warm_sec))
 
-            # Flexible 0..8 heterogeneous worker fleet topology customization
+            # Legacy worker fleet compatibility
             old_worker_ids = {w.id for w in cfg.workers}
             if isinstance(workers, list):
                 new_workers: List[AgentSeatConfig] = []
@@ -419,19 +449,123 @@ class ConfigService:
             removed = old_worker_ids - new_worker_ids
             self._validate_worker_removals(removed)
 
-            if isinstance(workers, list) or worker_count is not None:
-                cfg.profiles = dict(cfg.profiles)
+            if (isinstance(workers, list) or worker_count is not None) and profiles is None:
                 for rid in removed:
                     cfg.profiles.pop(rid, None)
-                cfg.execution = copy.copy(cfg.execution)
-                cfg.execution.max_concurrent_workers = max(1, len(cfg.workers))
-            if idle_warm_sec is not None:
-                cfg.execution = copy.copy(cfg.execution)
-                cfg.execution.idle_warm_sec = max(0, int(idle_warm_sec))
-            if runtime_provider is not None and runtime_provider.strip():
-                from fulcrum.config import normalize_agent_id
-                cfg.execution = copy.copy(cfg.execution)
+                if execution is None:
+                    cfg.execution.max_concurrent_workers = max(1, len(cfg.workers))
+            if runtime_provider is not None and runtime_provider.strip() and (
+                not isinstance(execution, dict) or "default_agent" not in execution
+            ):
                 cfg.execution.default_agent = normalize_agent_id(runtime_provider)
+
+            # Native Phase 3 agents configuration
+            if isinstance(agents, dict):
+                for raw_id, item in agents.items():
+                    aid = normalize_agent_id(str(raw_id))
+                    if not aid or not re.fullmatch(r"[a-z0-9_-]+", aid):
+                        raise ValueError(f"Invalid agent id: {raw_id}")
+                    if item is None:
+                        if aid in BUILTIN_AGENTS:
+                            raise ValueError(f"内置 Agent CLI `{aid}` 不能删除，请将其禁用。")
+                        cfg.agents.pop(aid, None)
+                        continue
+                    if not isinstance(item, dict):
+                        raise ValueError(f"Invalid agent configuration for {aid}")
+                    base = cfg.agents.get(aid) or AgentCliConfig(id=aid, bin=aid)
+                    bin_val = str(item.get("bin") if "bin" in item else base.bin).strip()
+                    if not bin_val:
+                        raise ValueError(f"Agent {aid} binary path cannot be empty")
+                    protos = base.gateway_protocols
+                    if "gateway_protocols" in item:
+                        raw_p = item["gateway_protocols"]
+                        if not isinstance(raw_p, list) or not all(
+                            isinstance(p, str) and re.fullmatch(r"[a-z0-9_-]+", p.strip().lower()) for p in raw_p
+                        ):
+                            raise ValueError(f"Invalid gateway_protocols for agent {aid}")
+                        protos = list(dict.fromkeys(p.strip().lower() for p in raw_p))
+                    extra_args = base.extra_args
+                    if "extra_args" in item:
+                        raw_args = item["extra_args"]
+                        if not isinstance(raw_args, list) or not all(isinstance(a, str) for a in raw_args):
+                            raise ValueError(f"Invalid extra_args for agent {aid}")
+                        extra_args = list(raw_args)
+                    cfg.agents[aid] = AgentCliConfig(
+                        id=aid,
+                        bin=bin_val,
+                        enabled=bool(item.get("enabled", base.enabled)),
+                        default_model=str(item.get("default_model") if "default_model" in item else base.default_model).strip(),
+                        gateway_protocols=protos,
+                        extra_args=extra_args,
+                    )
+                    if aid == "claude":
+                        cfg.runtime["claude_bin"] = bin_val
+                    elif aid == "codex":
+                        cfg.runtime["codex_bin"] = bin_val
+
+            # Native Phase 3 dynamic worker profiles configuration
+            if isinstance(profiles, dict):
+                new_profiles: Dict[str, WorkerProfileConfig] = {}
+                for raw_pid, item in profiles.items():
+                    pid = str(raw_pid or "").strip()
+                    if not pid or not re.fullmatch(r"[\w-]+", pid):
+                        raise ValueError(f"Invalid profile id: {raw_pid}")
+                    if item is None:
+                        continue
+                    if not isinstance(item, dict):
+                        raise ValueError(f"Invalid profile configuration for {pid}")
+                    prev = cfg.profiles.get(pid)
+                    pm = str(item.get("permission_mode", prev.permission_mode if prev else "") or "").strip().lower()
+                    if pm and pm not in VALID_PERMISSION_MODES:
+                        raise ValueError(f"Invalid permission_mode for profile {pid}")
+                    eff = str(item.get("effort", prev.effort if prev else "") or "").strip().lower()
+                    if eff and not re.fullmatch(r"[a-z0-9_-]{1,32}", eff):
+                        raise ValueError(f"Invalid effort for profile {pid}")
+                    ag = normalize_agent_id(str(item.get("agent", prev.agent if prev else "") or ""))
+                    if ag and ag in cfg.agents and not cfg.agents[ag].enabled:
+                        raise ValueError(f"Profile {pid} references disabled agent: {ag}")
+                    new_profiles[pid] = WorkerProfileConfig(
+                        id=pid,
+                        agent=ag,
+                        model=str(item.get("model", prev.model if prev else "") or "").strip(),
+                        effort=eff,
+                        permission_mode=pm,
+                        system_prompt=str(item.get("system_prompt", prev.system_prompt if prev else "") or ""),
+                        name=str(item.get("name", prev.name if prev else "") or "").strip(),
+                        role=str(item.get("role", prev.role if prev else "") or "").strip(),
+                        workspace=str(item.get("workspace", prev.workspace if prev else "") or "").strip(),
+                        system_prompt_file=str(item.get("system_prompt_file", prev.system_prompt_file if prev else "") or "").strip(),
+                        gateway_id=str(item.get("gateway_id", prev.gateway_id if prev else "") or "").strip().lower(),
+                    )
+                cfg.profiles = new_profiles
+
+            # Native Phase 3 dynamic execution budget configuration
+            if isinstance(execution, dict):
+                if "max_concurrent_workers" in execution and execution["max_concurrent_workers"] is not None:
+                    val = execution["max_concurrent_workers"]
+                    if type(val) is bool or not isinstance(val, int) or not (1 <= val <= 32):
+                        raise ValueError("execution.max_concurrent_workers must be an integer between 1 and 32")
+                    cfg.execution.max_concurrent_workers = val
+                if "default_agent" in execution and execution["default_agent"] is not None:
+                    da = normalize_agent_id(str(execution["default_agent"]))
+                    if not da or da not in cfg.agents:
+                        raise ValueError(f"Unknown execution.default_agent: {execution['default_agent']}")
+                    if not cfg.agents[da].enabled:
+                        raise ValueError(f"Disabled execution.default_agent: {da}")
+                    cfg.execution.default_agent = da
+                if "idle_warm_sec" in execution and execution["idle_warm_sec"] is not None:
+                    val = execution["idle_warm_sec"]
+                    if type(val) is bool or not isinstance(val, int) or val < 0:
+                        raise ValueError("execution.idle_warm_sec must be a non-negative integer")
+                    cfg.execution.idle_warm_sec = val
+                    cfg.runtime["idle_warm_sec"] = val
+                if "auto_release" in execution and execution["auto_release"] is not None:
+                    if not isinstance(execution["auto_release"], bool):
+                        raise ValueError("execution.auto_release must be a boolean")
+                    cfg.execution.auto_release = execution["auto_release"]
+
+            if cfg.execution.default_agent in cfg.agents and not cfg.agents[cfg.execution.default_agent].enabled:
+                raise ValueError(f"Default agent '{cfg.execution.default_agent}' cannot be disabled")
 
             protected = collect_protected_paths(cfg) if cfg.runtime.get("l3_guardrails", True) else []
             for seat in cfg.all_seats():
@@ -443,6 +577,17 @@ class ConfigService:
                     if not create_workspace_dir:
                         raise ValueError(f"Workspace does not exist: {seat.workspace}")
                     os.makedirs(cfg.workspace_for(seat), exist_ok=True)
+            for pid, prof in cfg.profiles.items():
+                if prof.system_prompt_file and protected and check_protected_file_path(prof.system_prompt_file, protected):
+                    raise ValueError("受保护的文件不能用作角色预设提示词。")
+                if prof.gateway_id and prof.gateway_id not in cfg.gateways:
+                    raise ValueError(f"角色预设 {pid} 的首选网关不存在：{prof.gateway_id}")
+                if prof.workspace:
+                    pws = os.path.abspath(os.path.expanduser(prof.workspace))
+                    if not os.path.isdir(pws):
+                        if not create_workspace_dir:
+                            raise ValueError(f"Workspace does not exist: {prof.workspace}")
+                        os.makedirs(pws, exist_ok=True)
 
             persist_config(cfg)
             stale_seats = []
@@ -457,15 +602,20 @@ class ConfigService:
                     stale_seats.append(seat.id)
             self._close_seat_sessions(stale_seats)
             k.config.__dict__.update(cfg.__dict__)
+            self._sync_worker_pool(cfg)
             k.worktrees = WorktreeManager(cfg.workspace_root, cfg.worktrees_root)
             self._close_seat_sessions(removed)
             if removed:
                 for rid in removed:
                     k.runtime.stop_seat(rid)
+            k._drain_pending_dispatches()
             k.goals.wake.set()
             k.decisions.log_l1(
                 title="更新内核配置",
-                action=f"runtime={cfg.runtime.get('provider')}, permission={cfg.runtime.get('permission_mode')}, workers={len(cfg.workers)}",
+                action=(
+                    f"default_agent={cfg.execution.default_agent}, max_concurrent={cfg.execution.max_concurrent_workers}, "
+                    f"permission={cfg.runtime.get('permission_mode')}, profiles={len(cfg.profiles)}"
+                ),
                 reason="负责人在设置页面保存配置",
             )
             return self._publish_config_events()

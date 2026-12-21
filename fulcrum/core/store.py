@@ -772,18 +772,28 @@ class StateStore:
                                       (gid, limit)).fetchall()
             return [dict(json.loads(row["document"]), task_id=row["task_id"]) for row in reversed(rows)]
 
-    def list_stream_events(self, seat_id: Optional[str] = None, limit: int = 80) -> List[Dict[str, Any]]:
+    def list_stream_events(
+        self,
+        seat_id: Optional[str] = None,
+        limit: int = 80,
+        *,
+        task_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
         with self._lock:
+            clauses: List[str] = []
+            params: List[Any] = []
             if seat_id:
-                rows = self._conn.execute(
-                    "SELECT * FROM stream_events WHERE seat_id = ? ORDER BY id DESC LIMIT ?",
-                    (seat_id, limit),
-                ).fetchall()
-            else:
-                rows = self._conn.execute(
-                    "SELECT * FROM stream_events ORDER BY id DESC LIMIT ?",
-                    (limit,),
-                ).fetchall()
+                clauses.append("seat_id = ?")
+                params.append(seat_id)
+            if task_id:
+                clauses.append("task_id = ?")
+                params.append(task_id)
+            where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+            params.append(limit)
+            rows = self._conn.execute(
+                f"SELECT * FROM stream_events {where}ORDER BY id DESC LIMIT ?",
+                params,
+            ).fetchall()
             items = [
                 {
                     "id": r["id"],

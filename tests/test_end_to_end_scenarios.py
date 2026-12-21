@@ -825,6 +825,383 @@ for raw in sys.stdin:
         finally:
             kernel.stop()
 
+    def test_third_party_non_claude_codex_cli_full_e2e_lifecycle(self):
+        """
+        Phase 3 end-to-end closed loop for a custom 3rd-party CLI adapter (non-Claude, non-Codex, non-Gemini):
+        register -> probe (API & CLI) -> dynamic dispatch (API, CLI worker spawn, Goal workflow)
+        -> real subprocess output -> SQLite persistence -> keep-open / stop / release / idle reclamation
+        -> config_changes (agents/profiles/execution) with L2 approval & 0600 + ${ENV_VAR} preservation.
+        """
+        from fulcrum.cli import main as cli_main
+        from fulcrum.core.cli_adapters.base import (
+            PROBE_PROMPT,
+            PROBE_REPLY,
+            AgentCapabilities,
+            AgentCliAdapter,
+            LaunchPlan,
+            LaunchSpec,
+            ProbeResult,
+            TurnOutcome,
+            run_probe_subprocess,
+        )
+        from fulcrum.core.config_changes import prepare_changes
+        from fulcrum.core.types import StreamEvent
+
+        acme_script = _write_exec(
+            os.path.join(self._tmp.name, "mock_acme_cli.py"),
+            """#!/usr/bin/env python3
+import json, os, sys, time
+from pathlib import Path
+
+args = sys.argv[1:]
+if "--probe" in args:
+    print(json.dumps({"ok": True, "reply": "FULCRUM_OK", "version": "acme-cli-2.1.0"}), flush=True)
+    sys.exit(0)
+
+model = args[args.index("--model") + 1] if "--model" in args else "acme-default"
+effort = args[args.index("--effort") + 1] if "--effort" in args else ""
+prompt = sys.stdin.read()
+
+if "HOLD_UNTIL:" in prompt:
+    marker = prompt.split("HOLD_UNTIL:", 1)[1].split()[0].strip()
+    Path(marker + ".started").write_text(str(os.getpid()), encoding="utf-8")
+    deadline = time.monotonic() + 10.0
+    while not Path(marker).exists() and time.monotonic() < deadline:
+        time.sleep(0.03)
+
+sid = f"acme-sess-{os.getpid()}"
+print(json.dumps({"event": "session", "session_id": sid}), flush=True)
+print(json.dumps({"event": "delta", "text": f"AcmeOutput model={model} effort={effort} :: {prompt.strip()[:120]}"}), flush=True)
+print(json.dumps({"event": "done", "session_id": sid, "status": "ok"}), flush=True)
+sys.exit(0)
+""",
+        )
+
+        # Planner Claude mock that dynamically dispatches a task to our 3rd-party `acme` CLI
+        goal_claude_script = _write_exec(
+            os.path.join(self._tmp.name, "mock_claude_for_acme_goal.py"),
+            """#!/usr/bin/env python3
+import json, sys
+
+for raw in sys.stdin:
+    if not raw.strip():
+        continue
+    msg = json.loads(raw)
+    txt = (msg.get("message") or {}).get("content") or ""
+    if '"brief":' in txt and '"tasks": []' in txt and "RUN_ACME_GOAL" in txt:
+        reply = json.dumps({
+            "action": "dispatch",
+            "tasks": [
+                {
+                    "agent": "acme",
+                    "model": "acme-goal-v2",
+                    "effort": "high",
+                    "title": "Run Acme Analyzer",
+                    "prompt": "analyze workspace via third-party cli",
+                }
+            ],
+        })
+    elif '"brief":' in txt and "RUN_ACME_GOAL" in txt:
+        doc = json.loads(txt)
+        task_res = doc["tasks"][0].get("result", "") if doc.get("tasks") else ""
+        reply = json.dumps({"action": "complete", "result": "Goal merged: " + task_res})
+    else:
+        reply = "chief-ok"
+    print(json.dumps({"type": "result", "is_error": False, "session_id": "cl-goal-1", "result": reply}), flush=True)
+""",
+        )
+
+        class AcmeCliAdapter(AgentCliAdapter):
+            id = "acme"
+            display_name = "Acme Third-Party CLI"
+            aliases = ("acme-cli",)
+            default_bin = "acme"
+            gateway_protocols = ()
+            capabilities = AgentCapabilities(
+                supports_stream_stdin=False,
+                supports_resume=True,
+                supports_pretool_hook=False,
+                supports_model_override=True,
+                supports_effort=True,
+            )
+
+            def probe(self, binary="", env=None, *, timeout=15.0):
+                resolved = self.resolve_binary(binary)
+                if not resolved:
+                    return ProbeResult(agent_id=self.id, ok=False, detail="acme not found")
+                rc, out, ms, err = run_probe_subprocess(
+                    [resolved, "--probe", PROBE_PROMPT],
+                    env=self.build_native_env(env),
+                    timeout=timeout,
+                )
+                if rc != 0:
+                    return ProbeResult(agent_id=self.id, ok=False, binary=resolved, detail=err or f"exit={rc}", latency_ms=ms)
+                payload = json.loads(out.decode("utf-8").strip())
+                ok = payload.get("reply") == PROBE_REPLY
+                return ProbeResult(
+                    agent_id=self.id,
+                    ok=ok,
+                    binary=resolved,
+                    detail="ready" if ok else "unexpected probe reply",
+                    latency_ms=ms,
+                    version=str(payload.get("version") or ""),
+                )
+
+            def build_launch(self, spec: LaunchSpec, gw=None) -> LaunchPlan:
+                cmd = [spec.binary or self.default_bin]
+                if spec.model:
+                    cmd.extend(["--model", spec.model])
+                if spec.effort:
+                    cmd.extend(["--effort", spec.effort])
+                return LaunchPlan(
+                    cmd=cmd,
+                    env=self.build_native_env(spec.extra_env),
+                    cwd=spec.cwd or spec.work_dir,
+                    stdin_payload=spec.prompt,
+                    stdin_mode="pipe",
+                    model=spec.model,
+                )
+
+            def parse_stream_line(self, line: str, *, seat_id="", seat_name="", task_id=""):
+                s = line.strip()
+                if not s.startswith("{"):
+                    return []
+                ev = json.loads(s)
+                et = ev.get("event")
+                if et == "session":
+                    return [StreamEvent(seat_id, seat_name, task_id, "system", "session started", {"session_id": ev["session_id"]})]
+                if et == "delta":
+                    return [StreamEvent(seat_id, seat_name, task_id, "text", ev["text"], {"text": ev["text"]})]
+                if et == "done":
+                    return [StreamEvent(seat_id, seat_name, task_id, "done", "completed", {"session_id": ev.get("session_id", ""), "raw_event": ev})]
+                return []
+
+            def extract_result(self, events):
+                texts = [e.detail.get("text") or e.summary for e in events if e.kind == "text"]
+                sid = next((str(e.detail["session_id"]) for e in reversed(events) if e.detail.get("session_id")), "")
+                done = any(e.kind == "done" for e in events)
+                return TurnOutcome(text="\n".join(texts), is_error=not done, session_id=sid, turn_completed=done)
+
+        with mock.patch.dict(os.environ, {"ACME_E2E_GW_KEY": "sk-live-acme-secret-value"}):
+            kernel = self._make_kernel(
+                extra_cfg={
+                    "runtime": {
+                        "provider": "claude-code",
+                        "permission_mode": "full_auto",
+                        "claude_bin": goal_claude_script,
+                        "codex_bin": self.mock_codex,
+                        "idle_warm_sec": 0,
+                    },
+                    "fleet": {
+                        "chief": {"id": "chief", "name": "Assistant", "role": "Coordinator"},
+                        "workers": [],
+                    },
+                    "agents": {
+                        "claude": {"bin": goal_claude_script, "enabled": True, "gateway_protocols": ["messages"]},
+                        "codex": {"bin": self.mock_codex, "enabled": True, "gateway_protocols": ["responses"]},
+                        "acme": {"bin": acme_script, "enabled": True, "default_model": "acme-v1", "gateway_protocols": []},
+                    },
+                    "execution": {
+                        "max_concurrent_workers": 3,
+                        "default_agent": "acme",
+                        "idle_warm_sec": 0,
+                        "auto_release": True,
+                    },
+                    "profiles": {
+                        "acme-auditor": {
+                            "agent": "acme",
+                            "model": "acme-pro-2",
+                            "effort": "high",
+                            "role": "Third-party CLI auditor",
+                            "system_prompt": "Audit thoroughly",
+                        }
+                    },
+                    "gateways": {
+                        "pool": [
+                            {
+                                "id": "primary",
+                                "label": "Primary",
+                                "model": "claude-sonnet-4-5",
+                                "base_url": "https://api.example.com",
+                                "api_key": "${ACME_E2E_GW_KEY}",
+                                "protocols": ["messages"],
+                            }
+                        ]
+                    },
+                }
+            )
+            # Step 1: Register 3rd-party adapter into registry
+            kernel.worker_pool.registry.register(AcmeCliAdapter())
+            web = WebCockpitAdapter(kernel, {"enabled": True, "host": "127.0.0.1", "port": 0, "auth_token": ""})
+            kernel.register_adapter(web)
+            kernel.start()
+            try:
+                base = f"http://127.0.0.1:{web.bound_port}"
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                # Update config web adapter on disk so CLI commands hit the live Web daemon
+                cfg_disk = json.loads(Path(kernel.config.config_path).read_text(encoding="utf-8"))
+                cfg_disk.setdefault("adapters", {}).setdefault("web", {}).update(
+                    {"enabled": True, "host": "127.0.0.1", "port": web.bound_port, "auth_token": ""}
+                )
+                write_json_secure(kernel.config.config_path, cfg_disk)
+
+                def api_call(method, path, body=None):
+                    req = urllib.request.Request(
+                        base + path,
+                        data=json.dumps(body).encode("utf-8") if body is not None else None,
+                        headers={"Content-Type": "application/json"},
+                        method=method,
+                    )
+                    with opener.open(req, timeout=10) as resp:
+                        return json.loads(resp.read().decode("utf-8"))
+
+                # Step 2: Live probe via Web API & CLI `fulcrum agents list` / `fulcrum agents probe`
+                probe_res = api_call("GET", "/api/agents?probe=1&agent=acme")
+                self.assertEqual(len(probe_res["agents"]), 1)
+                acme_info = probe_res["agents"][0]
+                self.assertEqual(acme_info["id"], "acme")
+                self.assertTrue(acme_info["probe"]["ok"])
+                self.assertEqual(acme_info["probe"]["version"], "acme-cli-2.1.0")
+
+                import io
+                from contextlib import redirect_stdout
+
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = cli_main(["--config", kernel.config.config_path, "agents", "list", "--json"])
+                self.assertEqual(rc, 0)
+                self.assertIn("acme", {a["id"] for a in json.loads(buf.getvalue())["agents"]})
+
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = cli_main(["--config", kernel.config.config_path, "agents", "probe", "--agent", "acme", "--json"])
+                self.assertEqual(rc, 0)
+                self.assertTrue(json.loads(buf.getvalue())["agents"][0]["probe"]["ok"])
+
+                # Step 3: API dynamic dispatch -> real subprocess -> SQLite persistence -> keep-open -> reap/release
+                disp = api_call(
+                    "POST",
+                    "/api/dispatch",
+                    {
+                        "profile": "acme-auditor",
+                        "title": "Acme API Audit",
+                        "prompt": "inspect security boundaries",
+                        "keep_open": True,
+                        "callback_chief": False,
+                    },
+                )
+                self.assertTrue(disp["ok"])
+                iid = disp["instance_id"]
+                self.assertEqual(disp["agent_id"], "acme")
+                self.assertEqual(disp["model"], "acme-pro-2")
+                self.assertTrue(_wait_until(lambda: kernel.store.get_session_by_instance(iid).status == "done", timeout=6))
+
+                persisted = kernel.store.get_session_by_instance(iid)
+                self.assertEqual(persisted.agent_id, "acme")
+                self.assertEqual(persisted.model, "acme-pro-2")
+                self.assertEqual(persisted.effort, "high")
+                self.assertTrue(persisted.keep_open)
+                self.assertIn("AcmeOutput model=acme-pro-2 effort=high", persisted.last_result_preview)
+
+                # Read via CLI `fulcrum worker read`
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = cli_main(["--config", kernel.config.config_path, "worker", "read", iid, "--json"])
+                self.assertEqual(rc, 0)
+                read_payload = json.loads(buf.getvalue())
+                self.assertIn("AcmeOutput model=acme-pro-2", read_payload["last_result"])
+
+                # While keep_open=True, idle reaper must NOT reclaim it
+                self.assertEqual(kernel.worker_pool.reap_idle(now=time.time() + 9999, max_idle_sec=1), [])
+                # Turn off keep_open via API, then reap_idle reclaims it cleanly
+                api_call("POST", f"/api/instances/{iid}/keep-open", {"enabled": False})
+                reclaimed = kernel.worker_pool.reap_idle(now=time.time() + 9999, max_idle_sec=1)
+                self.assertIn(iid, reclaimed)
+                self.assertEqual(kernel.worker_pool.get_instance(iid).status, "released")
+                # Release endpoint also syncs SQLite persistence
+                api_call("POST", f"/api/instances/{iid}/release", {})
+                self.assertEqual(kernel.store.get_session_by_instance(iid).status, "released")
+
+                # Step 4: CLI `fulcrum worker spawn` -> `list` -> `stop` -> `release` with a real blocking subprocess
+                hold_marker = os.path.join(self._tmp.name, "acme.hold")
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = cli_main([
+                        "--config", kernel.config.config_path,
+                        "worker", "spawn",
+                        "--agent", "acme",
+                        "--model", "acme-live",
+                        "--effort", "low",
+                        "--keep-open",
+                        "--title", "Blocking Acme CLI",
+                        "--prompt", f"HOLD_UNTIL:{hold_marker}",
+                        "--no-callback",
+                        "--json",
+                    ])
+                self.assertEqual(rc, 0)
+                cli_iid = json.loads(buf.getvalue())["instance_id"]
+                self.assertTrue(_wait_until(lambda: os.path.exists(hold_marker + ".started"), timeout=5))
+
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = cli_main(["--config", kernel.config.config_path, "worker", "list", "--agent", "acme", "--json"])
+                self.assertEqual(rc, 0)
+                listed = {x["instance_id"]: x for x in json.loads(buf.getvalue())["instances"]}
+                self.assertIn(cli_iid, listed)
+                self.assertEqual(listed[cli_iid]["status"], "running")
+
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = cli_main(["--config", kernel.config.config_path, "worker", "stop", cli_iid, "--json"])
+                self.assertEqual(rc, 0)
+                self.assertEqual(json.loads(buf.getvalue())["instance"]["status"], "stopped")
+
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = cli_main(["--config", kernel.config.config_path, "worker", "release", cli_iid, "--json"])
+                self.assertEqual(rc, 0)
+                self.assertEqual(json.loads(buf.getvalue())["instance"]["status"], "released")
+
+                # Step 5: Goal workflow dynamically dispatches 3rd-party `acme` CLI end-to-end
+                goal = kernel.goals.create("RUN_ACME_GOAL verify third-party adapter")
+                self.assertTrue(_wait_until(lambda: kernel.store.get_goal(goal["id"])["status"] == "completed", timeout=8))
+                done_goal = kernel.store.get_goal(goal["id"])
+                self.assertIn("AcmeOutput model=acme-goal-v2 effort=high", done_goal["result"])
+
+                # Step 6: config_changes natively supports agents / profiles / execution + L2 auth + 0600 + ${ENV_VAR}
+                _, after_non_sensitive, needs_auth_ns, _, _ = prepare_changes(
+                    kernel.config,
+                    {
+                        "execution.max_concurrent_workers": 6,
+                        "profiles.fast-acme.agent": "acme",
+                        "profiles.fast-acme.model": "acme-fast",
+                        "agents.acme.default_model": "acme-v3",
+                    },
+                )
+                self.assertFalse(needs_auth_ns)
+                self.assertEqual(after_non_sensitive.execution.max_concurrent_workers, 6)
+                self.assertEqual(after_non_sensitive.profiles["fast-acme"].model, "acme-fast")
+                self.assertEqual(after_non_sensitive.agents["acme"].default_model, "acme-v3")
+
+                # Mutating binary path triggers L2 authorization
+                _, _, needs_auth_bin, _, _ = prepare_changes(kernel.config, {"agents.acme.bin": "/tmp/custom-acme"})
+                self.assertTrue(needs_auth_bin)
+
+                # Applying non-sensitive changes preserves ${ACME_E2E_GW_KEY} & 0600 permissions without leaking secret
+                receipt = kernel.apply_config_changes({
+                    "execution.max_concurrent_workers": 6,
+                    "profiles.fast-acme.agent": "acme",
+                    "profiles.fast-acme.model": "acme-fast",
+                })
+                self.assertIn("配置已保存", receipt)
+                self.assertEqual(kernel.max_concurrent_workers(), 6)
+                self.assertEqual(os.stat(kernel.config.config_path).st_mode & 0o777, 0o600)
+                saved_raw = Path(kernel.config.config_path).read_text(encoding="utf-8")
+                self.assertIn("${ACME_E2E_GW_KEY}", saved_raw)
+                self.assertNotIn("sk-live-acme-secret-value", saved_raw)
+            finally:
+                kernel.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

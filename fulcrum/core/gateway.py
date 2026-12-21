@@ -527,8 +527,12 @@ class GatewayManager:
             def unbind(seat):
                 return replace(seat, gateway_id="") if seat.gateway_id == gateway_id else seat
 
+            profiles = {
+                pid: (replace(prof, gateway_id="") if prof.gateway_id == gateway_id else prof)
+                for pid, prof in (self.config.profiles or {}).items()
+            }
             cfg = replace(self.config, gateway_pool=pool, chief=unbind(self.config.chief),
-                          workers=[unbind(s) for s in self.config.workers])
+                          workers=[unbind(s) for s in self.config.workers], profiles=profiles)
             persist_config(cfg)
             self.config.__dict__.update(cfg.__dict__)
             self._state.setdefault("cooldowns", {}).pop(gateway_id, None)

@@ -9,7 +9,10 @@
     settingsDirty: false,
     activeSeatId: "chief",
     preflight: { ready: true, missing: [], checks: [], settings: {} },
-    fleet: { node_name: "", seats: [], gateway: { pool: [] }, pending_decisions_count: 0 },
+    fleet: { node_name: "", seats: [], agents: [], instances: [], profiles: {}, execution: {}, gateway: { pool: [] }, pending_decisions_count: 0 },
+    agents: [],
+    instances: [],
+    instanceFilter: "all",
     messagesBySeat: {},
     decisions: [],
     audits: [],
@@ -123,6 +126,13 @@
       gBadge.classList.toggle("hidden", activeGoals === 0);
     }
 
+    const activeInsts = Number(state.fleet.active_worker_count || 0);
+    const iBadge = $("badge-instances");
+    if (iBadge) {
+      iBadge.textContent = String(activeInsts);
+      iBadge.classList.toggle("hidden", activeInsts === 0);
+    }
+
     const filterEl = $("telemetry-filter");
     const prevFilter = filterEl.value;
     filterEl.innerHTML = '<option value="">全部席位</option>';
@@ -150,6 +160,11 @@
     } else if (state.view === "goals") {
       $("view-title").textContent = "执行记录";
       $("view-subtitle").textContent = "";
+    } else if (state.view === "instances") {
+      $("view-title").textContent = "动态实例";
+      const act = state.fleet.active_worker_count || 0;
+      const cap = state.fleet.max_concurrent_workers || 1;
+      $("view-subtitle").textContent = `并发占用 ${act}/${cap}`;
     } else if (state.view === "decisions") {
       $("view-title").textContent = "决策与授权";
       $("view-subtitle").textContent = "";
@@ -557,72 +572,236 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
     });
   }
 
-  function renderHeteroWorkersEditor(count, existingWorkers) {
-    const box = $("hetero-workers-box");
-    if (!box) return;
-    const n = Math.max(0, Math.min(8, Number(count) || 0));
-    if (n === 0) {
-      box.innerHTML = "";
-      return;
-    }
-    const labels = ["A", "B", "C", "D", "E", "F", "G", "H"];
-    const gwPool = (state.fleet.gateway && state.fleet.gateway.pool) || [];
-    const gwOpts = (sel) =>
-      `<option value="">Auto Pool</option>` +
-      gwPool.map((g) => `<option value="${escapeHtml(g.id)}" ${sel === g.id ? "selected" : ""}>${escapeHtml(g.label)}</option>`).join("");
+  const instanceStates = {
+    starting: "启动中", running: "执行中", warm_standby: "会话待命", idle: "待命",
+    queued: "排队中", done: "已完成", failed: "失败", stopped: "已停止",
+    interrupted: "已中断", released: "已释放",
+  };
 
-    const rows = [];
-    for (let i = 0; i < n; i++) {
-      const cur = (existingWorkers && existingWorkers[i]) || {
-        id: labels[i] || `W${i + 1}`,
-        name: `Worker ${labels[i] || i + 1}`,
-        role: "Complete the assigned task using the tools available on this computer",
-        runtime_provider: "",
-        permission_mode: "",
-        gateway_id: "",
-      };
-      rows.push(`
-        <div class="worker-row" data-wid="${escapeHtml(cur.id)}">
-          <span class="pill" style="text-align:center;">${escapeHtml(cur.id)}</span>
-          <input type="text" class="w-name" value="${escapeHtml(cur.name)}" placeholder="Name" />
-          <input type="text" class="w-role" value="${escapeHtml(cur.role)}" placeholder="Specialization / Role" />
-          <select class="w-rt">
-            <option value="" ${!cur.runtime_provider ? "selected" : ""}>Engine: Default</option>
-            <option value="claude-code" ${cur.runtime_provider === "claude-code" ? "selected" : ""}>Claude Code</option>
-            <option value="codex" ${cur.runtime_provider === "codex" ? "selected" : ""}>Codex CLI</option>
-          </select>
-          <select class="w-perm">
-            <option value="" ${!cur.permission_mode ? "selected" : ""}>Perm: Default</option>
-            <option value="managed" ${cur.permission_mode === "managed" ? "selected" : ""}>受管委托（CLI 原生权限）</option>
-            <option value="safe" ${cur.permission_mode === "safe" ? "selected" : ""}>🛡️ Safe</option>
-            <option value="read_only" ${cur.permission_mode === "read_only" ? "selected" : ""}>👀 Read-Only</option>
-            <option value="full_auto" ${cur.permission_mode === "full_auto" ? "selected" : ""}>⚠️ Full-Auto</option>
-          </select>
-          <select class="w-gw">${gwOpts(cur.gateway_id || "")}</select>
-          <label class="worker-field"><span>工作目录</span><input class="w-workspace" value="${escapeHtml(cur.workspace)}" placeholder="继承全局工作目录" /></label>
-          <label class="worker-field"><span>提示词文件</span><input class="w-file" value="${escapeHtml(cur.system_prompt_file)}" placeholder="~/prompts/worker.md" /></label>
-          <label class="worker-prompt"><span>席位补充提示词</span><textarea class="w-prompt" rows="2" placeholder="例如：优先检查兼容性，报告中附上复现步骤。">${escapeHtml(cur.system_prompt)}</textarea></label>
-        </div>`);
+  function renderAgents() {
+    const agents = state.agents.length ? state.agents : (state.fleet.agents || []);
+    const grid = $("agents-grid");
+    if (!grid) return;
+    $("agents-count-pill").textContent = `${agents.filter((a) => a.enabled).length}/${agents.length} 启用`;
+    grid.innerHTML = agents.map((ag) => {
+      const p = ag.probe;
+      const cls = !ag.enabled ? "agent-disabled" : ((p ? p.ok : ag.installed) ? "agent-ok" : "agent-warn");
+      const statusText = !ag.enabled
+        ? "已禁用"
+        : (p ? `${p.ok ? "🟢 探活正常" : "🔴 探活失败"} (${p.latency_ms || 0}ms)${p.version ? " · " + p.version : ""}`
+          : (ag.installed ? "🟢 已检测到二进制" : "🟡 未检测到二进制"));
+      const caps = Object.entries(ag.capabilities || {})
+        .filter(([, v]) => Boolean(v))
+        .map(([k]) => `<span class="pill">${escapeHtml(k.replace(/^supports_/, ""))}</span>`)
+        .join("");
+      return `
+        <article class="agent-card ${cls}">
+          <div class="card-title" style="margin-bottom:0;">
+            <span><strong>${escapeHtml(ag.display_name || ag.id)}</strong> <code>${escapeHtml(ag.id)}</code></span>
+            ${ag.is_default ? '<span class="pill">默认</span>' : ""}
+          </div>
+          <div class="muted">${escapeHtml(statusText)}</div>
+          <div class="muted">路径 <code>${escapeHtml(ag.resolved_bin || ag.configured_bin || ag.id)}</code></div>
+          <div class="muted">默认模型 <code>${escapeHtml(ag.default_model || "(CLI 默认)")}</code> · 协议 <code>${escapeHtml((ag.gateway_protocols || []).join(",") || "native")}</code></div>
+          ${p && !p.ok && p.detail ? `<div class="muted" style="color:#fca5a5;">${escapeHtml(p.detail)}</div>` : ""}
+          <div class="cap-tags">${caps}</div>
+        </article>`;
+    }).join("") || '<p class="muted">暂无已注册 Agent CLI。</p>';
+
+    const dispAgent = $("disp-agent");
+    if (dispAgent) {
+      const prev = dispAgent.value;
+      const enabled = agents.filter((a) => a.enabled);
+      dispAgent.replaceChildren(
+        new Option(`自动 (${state.fleet.execution?.default_agent || "claude"})`, ""),
+        ...enabled.map((a) => new Option(`${a.display_name || a.id} (${a.id})`, a.id))
+      );
+      if ([...dispAgent.options].some((o) => o.value === prev)) dispAgent.value = prev;
     }
-    box.innerHTML = `<div class="muted" style="margin-bottom:4px;">Per-Seat Heterogeneous Specialization (Name · Role · Engine · Sandbox · Gateway):</div>` + rows.join("");
+
+    const dispProfile = $("disp-profile");
+    if (dispProfile) {
+      const prev = dispProfile.value;
+      const profiles = state.fleet.profiles || state.preflight?.settings?.profiles || {};
+      dispProfile.replaceChildren(
+        new Option("不使用预设", ""),
+        ...Object.entries(profiles).map(([pid, pc]) => new Option(`${pid}${pc.agent ? " · " + pc.agent : ""}`, pid))
+      );
+      if ([...dispProfile.options].some((o) => o.value === prev)) dispProfile.value = prev;
+    }
   }
 
-  function collectHeteroWorkers() {
-    const box = $("hetero-workers-box");
-    if (!box) return [];
-    const out = [];
-    box.querySelectorAll(".worker-row").forEach((row) => {
-      out.push({
-        id: row.dataset.wid,
-        name: row.querySelector(".w-name").value.trim(),
-        role: row.querySelector(".w-role").value.trim(),
-        runtime_provider: row.querySelector(".w-rt").value,
-        permission_mode: row.querySelector(".w-perm").value,
-        workspace: row.querySelector(".w-workspace").value.trim(),
-        system_prompt_file: row.querySelector(".w-file").value.trim(),
-        system_prompt: row.querySelector(".w-prompt").value.trim(),
-        gateway_id: row.querySelector(".w-gw").value,
-      });
+  function renderInstances() {
+    const summaryEl = $("instances-budget-summary");
+    if (summaryEl) {
+      const act = state.fleet.active_worker_count || 0;
+      const cap = state.fleet.max_concurrent_workers || 1;
+      const q = state.fleet.queued_dispatches_count || 0;
+      summaryEl.textContent = `并发预算占用：${act} / ${cap}` + (q ? ` · 排队中 ${q}` : "") + ` · 默认 Agent：${state.fleet.execution?.default_agent || "claude"}`;
+    }
+    const list = $("instances-list");
+    if (!list) return;
+    const all = state.instances.length ? state.instances : (state.fleet.instances || []);
+    const filter = state.instanceFilter || "all";
+    const activeSet = new Set(["starting", "running", "warm_standby", "idle", "queued"]);
+    const filtered = all.filter((inst) => {
+      if (filter === "active") return activeSet.has(inst.status) || Boolean(inst.keep_open);
+      if (filter === "done") return ["done", "failed", "stopped", "interrupted"].includes(inst.status);
+      if (filter === "released") return inst.status === "released";
+      return true;
+    });
+    if (!filtered.length) {
+      list.innerHTML = '<div class="card muted">当前筛选条件下暂无动态实例。可在上方手动派发或向助理委托任务。</div>';
+      return;
+    }
+    list.innerHTML = filtered.map((inst) => {
+      const st = inst.status || "idle";
+      const cls = st === "running" || st === "starting" ? "pending" : st === "failed" ? "check-err" : st === "released" ? "resolved" : "check-ok";
+      const isReleased = st === "released";
+      const canStop = activeSet.has(st);
+      const metaParts = [
+        `agent=${inst.agent_id || "?"}`,
+        inst.model ? `model=${inst.model}` : "",
+        inst.effort ? `effort=${inst.effort}` : "",
+        inst.profile_id ? `profile=${inst.profile_id}` : "",
+        `turns=${inst.turn_count || 0}`,
+      ].filter(Boolean);
+      return `
+        <article class="card ${cls}" data-instance="${escapeHtml(inst.instance_id)}">
+          <div class="card-title">
+            <span><code>${escapeHtml(inst.instance_id)}</code> · <strong>${escapeHtml(inst.title || inst.seat_name || inst.agent_id)}</strong></span>
+            <span>
+              ${inst.keep_open ? '<span class="pill" style="color:#fde68a;">keep_open</span> ' : ""}
+              <span class="pill">${escapeHtml(instanceStates[st] || st)} (${escapeHtml(st)})</span>
+            </span>
+          </div>
+          <div class="muted" style="margin-bottom:6px;">${escapeHtml(metaParts.join(" · "))} · ${fmtTime(inst.updated_at)}</div>
+          ${inst.last_step ? `<div class="goal-text" style="margin-block:4px;">${escapeHtml(inst.last_step)}</div>` : ""}
+          ${inst.last_result ? `<div class="goal-text muted" style="margin-block:4px;">${escapeHtml(String(inst.last_result).slice(0, 260))}</div>` : ""}
+          <div class="card-actions" style="margin-top:8px;">
+            <button type="button" class="btn-sm" data-inst-action="read">📄 查看输出</button>
+            ${!isReleased ? `<button type="button" class="btn-sm ${inst.keep_open ? "btn-warn" : ""}" data-inst-action="keep-open" data-keep-next="${inst.keep_open ? "0" : "1"}">${inst.keep_open ? "🔓 取消 Keep-Open" : "🔒 保持开启"}</button>` : ""}
+            ${canStop ? '<button type="button" class="btn-sm btn-danger" data-inst-action="stop">⏹️ 停止</button>' : ""}
+            ${!isReleased ? '<button type="button" class="btn-sm btn-danger" data-inst-action="release">🗑️ 释放实例</button>' : ""}
+          </div>
+        </article>`;
+    }).join("");
+  }
+
+  async function refreshAgents(probe = false) {
+    const data = await api(`/api/agents?probe=${probe ? "1" : "0"}`);
+    state.agents = data.agents || [];
+    state.fleet.agents = state.agents;
+    renderAgents();
+  }
+
+  async function refreshInstances() {
+    const data = await api("/api/instances?include_released=1&limit=80");
+    state.instances = data.instances || [];
+    state.fleet.instances = state.instances;
+    state.fleet.active_worker_count = data.active_worker_count;
+    state.fleet.max_concurrent_workers = data.max_concurrent_workers;
+    state.fleet.queued_dispatches_count = data.queued_dispatches_count;
+    renderSidebar();
+    renderTopbar();
+    renderInstances();
+  }
+
+  function renderAgentsConfigEditor(agentsMap) {
+    const box = $("agents-config-box");
+    if (!box) return;
+    const entries = Object.entries(agentsMap || {});
+    if (!entries.length) {
+      box.innerHTML = '<div class="muted">暂无 Agent 配置</div>';
+      return;
+    }
+    box.innerHTML = entries.map(([aid, ac]) => `
+      <div class="agent-cfg-row" data-aid="${escapeHtml(aid)}">
+        <span class="pill" style="text-align:center;">${escapeHtml(aid)}</span>
+        <label class="checkbox-row"><input type="checkbox" class="ag-enabled" ${ac.enabled !== false ? "checked" : ""} /><span>启用</span></label>
+        <input type="text" class="ag-bin" value="${escapeHtml(ac.bin || aid)}" placeholder="CLI 路径" />
+        <input type="text" class="ag-model" value="${escapeHtml(ac.default_model || "")}" placeholder="默认模型" />
+        <input type="text" class="ag-protos" value="${escapeHtml((ac.gateway_protocols || []).join(","))}" placeholder="协议 (如 messages)" />
+      </div>`).join("");
+  }
+
+  function collectAgentsConfig() {
+    const box = $("agents-config-box");
+    if (!box) return {};
+    const out = {};
+    box.querySelectorAll(".agent-cfg-row").forEach((row) => {
+      const aid = row.dataset.aid;
+      const protos = row.querySelector(".ag-protos").value.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
+      out[aid] = {
+        enabled: row.querySelector(".ag-enabled").checked,
+        bin: row.querySelector(".ag-bin").value.trim() || aid,
+        default_model: row.querySelector(".ag-model").value.trim(),
+        gateway_protocols: protos,
+      };
+    });
+    return out;
+  }
+
+  function renderProfilesEditor(profilesMap, agentsMap) {
+    const box = $("profiles-config-box");
+    if (!box) return;
+    const agentIds = Object.keys(agentsMap || state.preflight?.settings?.agents || { claude: {}, codex: {}, gemini: {} });
+    const entries = Object.entries(profilesMap || {});
+    if (!entries.length) {
+      box.innerHTML = '<div class="muted">尚未定义角色预设（可直接按 Agent 动态派发，或点击「新增角色预设」添加复用模板）。</div>';
+      return;
+    }
+    const agentOpts = (sel) =>
+      '<option value="">继承默认 Agent</option>' +
+      agentIds.map((id) => `<option value="${escapeHtml(id)}" ${sel === id ? "selected" : ""}>${escapeHtml(id)}</option>`).join("");
+    box.innerHTML = entries.map(([pid, pc]) => `
+      <div class="profile-row" data-pid="${escapeHtml(pid)}">
+        <input type="text" class="p-id" value="${escapeHtml(pid)}" placeholder="预设 ID" />
+        <select class="p-agent">${agentOpts(pc.agent || "")}</select>
+        <input type="text" class="p-model" value="${escapeHtml(pc.model || "")}" placeholder="模型覆盖" />
+        <select class="p-effort">
+          <option value="" ${!pc.effort ? "selected" : ""}>Effort: 默认</option>
+          <option value="low" ${pc.effort === "low" ? "selected" : ""}>low</option>
+          <option value="medium" ${pc.effort === "medium" ? "selected" : ""}>medium</option>
+          <option value="high" ${pc.effort === "high" ? "selected" : ""}>high</option>
+          <option value="max" ${pc.effort === "max" ? "selected" : ""}>max</option>
+        </select>
+        <select class="p-perm">
+          <option value="" ${!pc.permission_mode ? "selected" : ""}>权限: 默认</option>
+          <option value="managed" ${pc.permission_mode === "managed" ? "selected" : ""}>managed</option>
+          <option value="safe" ${pc.permission_mode === "safe" ? "selected" : ""}>safe</option>
+          <option value="read_only" ${pc.permission_mode === "read_only" ? "selected" : ""}>read_only</option>
+          <option value="full_auto" ${pc.permission_mode === "full_auto" ? "selected" : ""}>full_auto</option>
+        </select>
+        <button type="button" class="btn-sm btn-danger p-remove">删除</button>
+        <input type="text" class="p-role worker-field" value="${escapeHtml(pc.role || "")}" placeholder="角色定位说明" />
+        <input type="text" class="p-workspace worker-field" value="${escapeHtml(pc.workspace || "")}" placeholder="工作目录（留空继承全局）" />
+        <textarea class="p-prompt worker-prompt" rows="2" placeholder="预设补充提示词…">${escapeHtml(pc.system_prompt || "")}</textarea>
+      </div>`).join("");
+    box.querySelectorAll(".p-remove").forEach((btn) => {
+      btn.onclick = () => {
+        state.settingsDirty = true;
+        btn.closest(".profile-row").remove();
+      };
+    });
+  }
+
+  function collectProfilesConfig() {
+    const box = $("profiles-config-box");
+    if (!box) return {};
+    const out = {};
+    box.querySelectorAll(".profile-row").forEach((row) => {
+      const pid = row.querySelector(".p-id").value.trim();
+      if (!pid) return;
+      out[pid] = {
+        agent: row.querySelector(".p-agent").value,
+        model: row.querySelector(".p-model").value.trim(),
+        effort: row.querySelector(".p-effort").value,
+        permission_mode: row.querySelector(".p-perm").value,
+        role: row.querySelector(".p-role").value.trim(),
+        workspace: row.querySelector(".p-workspace").value.trim(),
+        system_prompt: row.querySelector(".p-prompt").value.trim(),
+      };
     });
     return out;
   }
@@ -682,20 +861,20 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
     }
   }
 
-  function updateWorkerHint(count) {
-    const n = Math.max(0, Math.min(8, Number(count) || 0));
-    const el = $("worker-mode-hint");
-    if (!el) return;
-    if (n === 0) {
-      el.textContent = "由个人助理执行任务。";
-    } else {
-      el.textContent = `个人助理和 ${n} 个工作席位`;
-    }
-  }
-
   function renderSettingsFields(s) {
     $("set-node-name").value = s.node_name || "";
-    $("set-runtime-provider").value = s.runtime_provider || "claude-code";
+    const exec = s.execution || {};
+    const agentsMap = s.agents || {};
+    const defAgentEl = $("set-default-agent");
+    if (defAgentEl) {
+      defAgentEl.replaceChildren(
+        ...Object.keys(agentsMap).map((aid) => new Option(aid, aid))
+      );
+      defAgentEl.value = exec.default_agent || "claude";
+    }
+    $("set-max-concurrent").value = String(exec.max_concurrent_workers ?? 3);
+    $("set-warm-sec").value = String(exec.idle_warm_sec ?? s.idle_warm_sec ?? 300);
+    $("set-auto-release").checked = exec.auto_release !== false;
     $("set-permission-mode").value = s.permission_mode || "full_auto";
     $("set-l3-guardrails").checked = s.l3_guardrails !== false;
     const chief = s.chief || {};
@@ -710,12 +889,8 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
     $("set-chief-prompt").value = chief.system_prompt || "";
     $("set-chief-file").value = chief.system_prompt_file || "";
     $("set-workspace").value = s.workspace_root || "";
-    $("set-claude-bin").value = s.claude_bin || "";
-    $("set-codex-bin").value = s.codex_bin || "";
-    $("set-warm-sec").value = String(s.idle_warm_sec ?? 300);
-    $("set-worker-count").value = String(s.worker_count ?? 3);
-    updateWorkerHint(s.worker_count ?? 3);
-    renderHeteroWorkersEditor(s.worker_count ?? 3, s.workers || []);
+    renderAgentsConfigEditor(agentsMap);
+    renderProfilesEditor(s.profiles || {}, agentsMap);
   }
 
   function renderSetup() {
@@ -723,7 +898,11 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
     $("btn-enter-cockpit").classList.toggle("hidden", !pf.ready);
 
     const s = pf.settings || {};
-    $("quick-fleet").textContent = `1 名助理 · ${s.worker_count ?? 3} 个工作席位 · 当前默认执行器 ${s.runtime_provider === "codex" ? "Codex" : "Claude Code"} · ${s.permission_mode || "full_auto"} 权限`;
+    const exec = s.execution || {};
+    const enabledAgents = Object.entries(s.agents || {}).filter(([, a]) => a.enabled !== false).map(([id]) => id);
+    $("quick-fleet").textContent =
+      `1 名助理 · 并发上限 ${exec.max_concurrent_workers ?? 3} · 默认 Agent ${exec.default_agent || "claude"} · ` +
+      `已启用 CLI [${enabledAgents.join(", ") || "claude"}] · ${s.permission_mode || "full_auto"} 权限`;
     $("detect-native").classList.toggle("hidden", !s.can_detect_native);
     if (s.native_cli?.length) $("quick-fleet").textContent += " · 正在使用本机 CLI 的登录和默认模型";
     $("settings-chat-hint").classList.toggle("hidden", !pf.ready);
@@ -732,11 +911,13 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
     if (!$("quick-url").matches(":focus") && !$("quick-url").dataset.edited) $("quick-url").value = gateway.base_url || "";
     if (!$("quick-model").matches(":focus") && !$("quick-model").dataset.edited) $("quick-model").value = gateway.configured ? gateway.model : "";
     updateQuickKey();
-    $("seat-inventory").innerHTML = (state.fleet.seats || []).map((seat) => `
-      <div><strong>${escapeHtml(seat.name)}</strong> · ${escapeHtml(seat.role)}
-      <br>运行时 ${escapeHtml(seat.runtime_provider)} · 权限 ${escapeHtml(seat.permission_mode)} · 网关 ${escapeHtml(seat.gateway_id || "自动选择")}
-      <br>工作目录 <code>${escapeHtml(seat.workspace)}</code>
-      <br>提示词：内核规则${seat.prompt_source === "built-in" ? "" : " + " + escapeHtml(seat.prompt_source === "inline" ? "内联补充" : seat.prompt_source)}</div>`).join("");
+    const agentsInv = (state.fleet.agents || []).map((ag) => `
+      <div><strong>Agent ${escapeHtml(ag.display_name || ag.id)}</strong> (<code>${escapeHtml(ag.id)}</code>) · ${ag.enabled ? "启用" : "禁用"} · ${ag.installed ? "已安装" : "未检测到"}
+      <br>路径 <code>${escapeHtml(ag.resolved_bin || ag.configured_bin)}</code> · 默认模型 <code>${escapeHtml(ag.default_model || "(CLI 默认)")}</code> · 协议 <code>${escapeHtml((ag.gateway_protocols || []).join(", ") || "native")}</code></div>`).join("");
+    const profInv = Object.entries(s.profiles || {}).map(([pid, pc]) => `
+      <div><strong>预设 ${escapeHtml(pid)}</strong> · Agent <code>${escapeHtml(pc.agent || "默认")}</code> · 模型 <code>${escapeHtml(pc.model || "默认")}</code> · 权限 <code>${escapeHtml(pc.permission_mode || "默认")}</code>
+      ${pc.role ? `<br>${escapeHtml(pc.role)}` : ""}</div>`).join("");
+    $("seat-inventory").innerHTML = agentsInv + profInv;
     $("setup-config-path").textContent = s.config_path || "~/.fulcrum/config.json";
     if (!state.settingsDirty) renderSettingsFields(s);
     renderWorktrees();
@@ -811,6 +992,9 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
     renderTopbar();
     if (viewName === "chat") await refreshChat();
     if (viewName === "goals") await refreshGoals();
+    if (viewName === "instances") {
+      await Promise.all([refreshAgents(false), refreshInstances()]);
+    }
     if (viewName === "decisions") renderDecisions();
     if (viewName === "audits") renderAudits();
     if (viewName === "gateway") renderGateway(await api("/api/gateway?probe=0"));
@@ -834,6 +1018,8 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
     if (request !== overviewRequest) return;
     state.preflight = data.preflight || state.preflight;
     state.fleet = data.fleet;
+    if (Array.isArray(data.fleet?.agents)) state.agents = data.fleet.agents;
+    if (Array.isArray(data.fleet?.instances)) state.instances = data.fleet.instances;
     state.activeSeatId = state.preflight.settings.chief.id;
     $("chat-input").disabled = !state.preflight.ready;
     $("chat-send").disabled = !state.preflight.ready || sending;
@@ -844,6 +1030,7 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
       state.moreGoals = data.has_more;
     }
     if (state.view === "goals") renderGoals();
+    if (state.view === "instances") { renderAgents(); renderInstances(); }
     state.audits = data.audits || [];
     state.stream = data.stream || [];
     renderSidebar();
@@ -869,6 +1056,9 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
   }
   const scheduleGoalRefresh = batchRefresh(async () => {
     if (state.view === "goals") await refreshGoals();
+  });
+  const scheduleInstancesRefresh = batchRefresh(async () => {
+    if (state.view === "instances") await refreshInstances();
   });
   const scheduleOverview = batchRefresh(loadOverview);
 
@@ -914,6 +1104,12 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
           }
         }
         if (state.view === "chat" && state.activeSeatId === sid) renderMessages();
+      } else if (topic === "instance.updated" && data) {
+        const idx = state.instances.findIndex((x) => x.instance_id === data.instance_id);
+        if (idx >= 0) state.instances[idx] = data;
+        else state.instances.unshift(data);
+        if (state.view === "instances") scheduleInstancesRefresh();
+        scheduleOverview();
       } else if (topic === "seat.updated" && data) {
         const idx = (state.fleet.seats || []).findIndex((s) => s.id === data.id);
         if (idx >= 0) state.fleet.seats[idx] = data;
@@ -1133,17 +1329,113 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
     renderSetupBanner();
   };
 
-  $("set-worker-count").addEventListener("input", (e) => {
-    updateWorkerHint(e.target.value);
-    renderHeteroWorkersEditor(e.target.value, collectHeteroWorkers());
-  });
-  document.querySelectorAll("[data-wcount]").forEach((btn) => {
-    btn.onclick = () => {
-      $("set-worker-count").value = btn.dataset.wcount;
-      updateWorkerHint(btn.dataset.wcount);
-      renderHeteroWorkersEditor(btn.dataset.wcount, collectHeteroWorkers());
-    };
-  });
+  $("btn-agents-probe-all").onclick = async () => {
+    const btn = $("btn-agents-probe-all");
+    btn.disabled = true;
+    const orig = btn.textContent;
+    btn.textContent = "⏳ 探活中…";
+    try {
+      await refreshAgents(true);
+    } catch (err) {
+      $("instances-feedback").textContent = err.message;
+      $("instances-feedback").className = "form-status err";
+    } finally {
+      btn.disabled = false;
+      btn.textContent = orig;
+    }
+  };
+  $("btn-instances-refresh").onclick = () => Promise.all([refreshAgents(false), refreshInstances()]).catch(console.error);
+  $("instances-filter").onchange = (e) => {
+    state.instanceFilter = e.target.value;
+    renderInstances();
+  };
+  $("dispatch-form").onsubmit = async (e) => {
+    e.preventDefault();
+    const st = $("dispatch-status");
+    const btn = $("btn-dispatch-submit");
+    btn.disabled = true;
+    st.textContent = "派发中…";
+    st.className = "form-status";
+    try {
+      const payload = {
+        agent: $("disp-agent").value,
+        profile: $("disp-profile").value,
+        model: $("disp-model").value.trim(),
+        effort: $("disp-effort").value,
+        worktree: $("disp-worktree").value,
+        repo: $("disp-repo").value.trim(),
+        keep_open: $("disp-keep-open").checked,
+        title: $("disp-title").value.trim(),
+        prompt: $("disp-prompt").value.trim(),
+      };
+      const res = await api("/api/dispatch", { method: "POST", body: JSON.stringify(payload) });
+      if (!res.ok) throw new Error(res.error || "派发失败");
+      st.textContent = `✅ 已派发实例 ${res.instance_id} (${res.agent_id} · ${res.mode})`;
+      st.className = "form-status ok";
+      $("disp-title").value = "";
+      $("disp-prompt").value = "";
+      await refreshInstances();
+    } catch (err) {
+      st.textContent = `❌ ${err.message}`;
+      st.className = "form-status err";
+    } finally {
+      btn.disabled = false;
+    }
+  };
+  $("instances-list").onclick = async (e) => {
+    const btn = e.target.closest("[data-inst-action]");
+    if (!btn || btn.disabled) return;
+    const card = btn.closest("[data-instance]");
+    if (!card) return;
+    const iid = card.dataset.instance;
+    const action = btn.dataset.instAction;
+    const fb = $("instances-feedback");
+    fb.textContent = "";
+    btn.disabled = true;
+    try {
+      if (action === "read") {
+        const data = await api(`/api/instances/${encodeURIComponent(iid)}`);
+        const inst = data.instance || {};
+        $("instance-output-title").textContent = `实例输出 · ${inst.instance_id || iid}`;
+        $("instance-output-meta").textContent = `Agent: ${inst.agent_id || ""} · 状态: ${data.status} · 轮次: ${data.turn_count || 0}`;
+        $("instance-output-text").textContent = data.last_result || data.last_error || "(尚无输出)";
+        $("instance-output-events").innerHTML = (data.events || []).map((ev) => `
+          <div class="tel-item ${escapeHtml(ev.kind)}">
+            <div class="tel-meta">[${fmtTime(ev.timestamp)}] ${escapeHtml(ev.kind)}</div>
+            <div>${escapeHtml(ev.summary)}</div>
+          </div>`).join("") || '<div class="muted">暂无事件记录</div>';
+        $("instance-output-dialog").showModal();
+        btn.disabled = false;
+        return;
+      }
+      if (action === "keep-open") {
+        const enabled = btn.dataset.keepNext === "1";
+        await api(`/api/instances/${encodeURIComponent(iid)}/keep-open`, {
+          method: "POST",
+          body: JSON.stringify({ enabled }),
+        });
+      } else if (action === "stop" || action === "release") {
+        await api(`/api/instances/${encodeURIComponent(iid)}/${action}`, {
+          method: "POST",
+          body: "{}",
+        });
+      }
+      await refreshInstances();
+    } catch (err) {
+      fb.textContent = `❌ ${err.message}`;
+      fb.className = "form-status err";
+      btn.disabled = false;
+    }
+  };
+
+  $("btn-add-profile").onclick = () => {
+    state.settingsDirty = true;
+    const cur = collectProfilesConfig();
+    let idx = Object.keys(cur).length + 1;
+    while (cur[`profile-${idx}`]) idx++;
+    cur[`profile-${idx}`] = { agent: "", model: "", effort: "", permission_mode: "", role: "", workspace: "", system_prompt: "" };
+    renderProfilesEditor(cur, collectAgentsConfig());
+  };
   $("btn-refresh-worktrees").onclick = renderWorktrees;
 
   $("settings-form").oninput = () => { state.settingsDirty = true; };
@@ -1153,12 +1445,13 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
     stEl.textContent = "Saving...";
     stEl.className = "form-status";
     try {
-      const workerCount = Number($("set-worker-count").value || 0);
+      const agentsCfg = collectAgentsConfig();
+      const profilesCfg = collectProfilesConfig();
+      const defaultAgent = $("set-default-agent").value || "claude";
       const res = await api("/api/settings", {
         method: "POST",
         body: JSON.stringify({
           node_name: $("set-node-name").value.trim(),
-          runtime_provider: $("set-runtime-provider").value,
           permission_mode: $("set-permission-mode").value,
           l3_guardrails: $("set-l3-guardrails").checked,
           chief: {
@@ -1171,18 +1464,24 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
             system_prompt: $("set-chief-prompt").value.trim(),
             system_prompt_file: $("set-chief-file").value.trim(),
           },
-          worker_count: workerCount,
-          workers: workerCount === 0 ? [] : collectHeteroWorkers(),
+          agents: agentsCfg,
+          profiles: profilesCfg,
+          execution: {
+            max_concurrent_workers: Number($("set-max-concurrent").value || 3),
+            default_agent: defaultAgent,
+            idle_warm_sec: Number($("set-warm-sec").value || 300),
+            auto_release: $("set-auto-release").checked,
+          },
           workspace_root: $("set-workspace").value.trim(),
-          claude_bin: $("set-claude-bin").value.trim(),
-          codex_bin: $("set-codex-bin").value.trim(),
-          idle_warm_sec: Number($("set-warm-sec").value || 300),
           create_workspace_dir: $("set-create-ws").checked,
         }),
       });
       state.preflight = res.preflight;
-      if (res.fleet) state.fleet = res.fleet;
-      // If active seat was removed (e.g. switched to 0 workers), fall back to chief
+      if (res.fleet) {
+        state.fleet = res.fleet;
+        if (Array.isArray(res.fleet.agents)) state.agents = res.fleet.agents;
+        if (Array.isArray(res.fleet.instances)) state.instances = res.fleet.instances;
+      }
       if (!(state.fleet.seats || []).some((s) => s.id === state.activeSeatId)) {
         state.activeSeatId = "chief";
       }

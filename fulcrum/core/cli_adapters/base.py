@@ -159,6 +159,7 @@ class AgentCliAdapter(abc.ABC):
     """Abstract SPI for pluggable local/remote coding CLI runtimes."""
 
     id: str = ""
+    display_name: str = ""
     aliases: Tuple[str, ...] = ()
     default_bin: str = ""
     gateway_protocols: Tuple[str, ...] = ()

@@ -43,6 +43,7 @@ class CodexAdapter(AgentCliAdapter):
     """Adapter for OpenAI Codex CLI with OS sandbox, thread resume, and JSONL telemetry."""
 
     id = "codex"
+    display_name = "OpenAI Codex"
     aliases = ("openai-codex",)
     default_bin = "codex"
     gateway_protocols = ("responses",)
