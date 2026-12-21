@@ -344,6 +344,48 @@ class MobileFlow(unittest.TestCase):
         self.start()
         self.wait(lambda: self.sent["feishu"] == [msg.text])
 
+    def test_mobile_status_and_workers_show_agents_budget_and_dynamic_instances(self):
+        # Bind WeChat owner channel (handling core-only environments without optional qrcode package)
+        try:
+            import qrcode  # noqa: F401
+        except ImportError:
+            self._enter(patch.object(WeChatAdapter, "prepare", return_value=(
+                {"qr": "ticket", "base": "https://ilinkai.weixin.qq.com", "expires": time.monotonic() + 300},
+                {"qr_image": "data:image/svg+xml;base64,test"},
+            )))
+        self.web("/wechat/bind", {})
+        self.wait(lambda: self.wx.status()["bound"])
+
+        # Spawn a real keep_open dynamic instance via WorkerPool.spawn() to verify /workers and /status
+        inst = self.kernel.worker_pool.spawn(
+            agent_id="gemini",
+            model="gemini-2.5-pro",
+            keep_open=True,
+            instance_id="wrk_mobile_demo1",
+            task_id="task-mobile-1",
+            workspace=self.kernel.config.workspace_root,
+            prompt="",
+        )
+        self.assertEqual(inst.instance_id, "wrk_mobile_demo1")
+
+        self.message("wechat", "w-cmd-1", "/workers")
+        self.wait(lambda: any("wrk_mobile_demo1" in text for text in self.sent["wechat"]))
+        workers_reply = next(text for text in self.sent["wechat"] if "wrk_mobile_demo1" in text)
+        self.assertIn("并发预算", workers_reply)
+        self.assertIn("gemini", workers_reply)
+        self.assertIn("gemini-2.5-pro", workers_reply)
+        self.assertIn("idle", workers_reply)
+        self.assertIn("keep_open", workers_reply)
+        self.assertIn("claude", workers_reply)
+        self.assertIn("codex", workers_reply)
+
+        self.message("wechat", "w-cmd-2", "/status")
+        self.wait(lambda: any("Fulcrum Multi-Agent OS" in text for text in self.sent["wechat"]))
+        status_reply = next(text for text in self.sent["wechat"] if "Fulcrum Multi-Agent OS" in text)
+        self.assertIn("并发预算", status_reply)
+        self.assertIn("wrk_mobile_demo1", status_reply)
+        self.assertIn("/agents", status_reply)
+
 
 @unittest.skipUnless(importlib.util.find_spec("lark_oapi"), "requires the feishu extra")
 class FeishuSDK(unittest.TestCase):

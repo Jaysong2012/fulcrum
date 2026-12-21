@@ -4,7 +4,7 @@ English · [简体中文](README.zh-CN.md)
 
 > “Give me a fulcrum, and I shall move the world.”
 
-Fulcrum lets you delegate work on your computer to a personal assistant. You provide a goal, the material it can use and the decisions you want to keep. The assistant coordinates the work using the tools available to your local Claude Code or Codex, follows up across turns and returns the result to the original conversation. A deliverable can be a written answer, a file or an action completed on your behalf.
+Fulcrum lets you delegate work on your computer to a personal assistant backed by a dynamic multi-Agent CLI worker pool. You provide a goal, the material it can use and the decisions you want to keep. The assistant dynamically spawns and orchestrates local CLI instances (Claude Code, Codex, Gemini CLI, or custom `AgentCliAdapter` plugins) within your concurrency budget, follows up across turns and returns the result to the original conversation. A deliverable can be a written answer, a file or an action completed on your behalf.
 
 For example, “Compare these three supplier quotes. I need delivery by Monday. Give me a recommendation and ask me before placing an order.” If only one supplier meets the deadline, the assistant recommends it directly. If meeting the deadline would exceed your budget, it explains the price and delivery trade-off and asks you to choose. The assistant must stop any action you have forbidden.
 
@@ -65,25 +65,29 @@ Existing root-owned installations with all seats explicitly using or inheriting 
 
 ### Configure the kernel in natural language
 
-Ask the assistant in chat, for example “Keep two workers and put A in charge of tests”, “Change the primary model to my-model”, or “Set the planning budget to 20 turns”. The kernel validates, persists and reports the change. You can also ask about the current configuration.
+Ask the assistant in chat, for example “Set max concurrent workers to 4”, “Add a reviewer profile using Codex”, “Change the primary model to my-model”, or “Set the planning budget to 20 turns”. The kernel validates, persists and reports the change. You can also ask about the current configuration.
 
-This covers seat prompts and workspaces, runtime limits, gateway profiles, Web, plugins and storage paths. To rotate a key, ask in chat and enter its value in the private field on the authorization card. Changing a gateway’s Base URL or proxy also requires its credentials. Gateway-specific environment settings, including custom authentication headers, apply to their original destination. Specify any overrides needed for the new destination. Sensitive changes show the proposed fields for approval. The service reloads approved startup changes and restores the preceding configuration on startup failure. Changing the data directory switches the active state database. The advanced forms remain available.
+This covers `agents` (enable/disable, binary path, default model, gateway protocols), reusable `profiles` (role/agent/model/effort/prompt presets), `execution` (`max_concurrent_workers`, `default_agent`, `idle_warm_sec`, `auto_release`), gateway profiles, Web, plugins and storage paths. Legacy `fleet.workers` configurations are automatically migrated into `profiles` and `execution.max_concurrent_workers`. To rotate a key, ask in chat and enter its value in the private field on the authorization card. Changing a gateway’s Base URL or proxy also requires its credentials. Gateway-specific environment settings, including custom authentication headers, apply to their original destination. Specify any overrides needed for the new destination. Sensitive changes show the proposed fields for approval. The service reloads approved startup changes and restores the preceding configuration on startup failure. Changing the data directory switches the active state database. The advanced forms remain available.
 
 For interactive installation, run `bash scripts/bootstrap.sh` from the checkout, or use `python3 -m fulcrum setup`. The script can install the selected CLIs via npm, create the workspace and write the configuration. Run `python3 -m fulcrum doctor` to check readiness. An editable install (`python3 -m pip install -e .`) also makes the `fulcrum` command available from other directories.
 
 The CLI checks `--config` first, followed by `FULCRUM_CONFIG`, an existing `./config.json`, then `~/.fulcrum/config.json`. Fulcrum writes the configuration with mode `0600` and supports environment references such as `${ANTHROPIC_API_KEY}` for gateway keys. [Example configuration](config.example.json)
 
-### Customize the assistant
+### Customize agents and dynamic profiles
 
-Configure each seat in Web settings or under `fleet.chief` and `fleet.workers[]`. Use `system_prompt` to add a specialty, working preferences or a reporting format. An empty inline field selects `system_prompt_file`. Leaving both empty uses the built-in prompt alone. Both sources accept `{seat_name}` and `{task_id}`. Every composed prompt retains the seat identity, effective workspace and full rules for that mode, including assistant delegation and authorization, work-order reporting or instructions for direct conversations with a worker. Kernel rules take precedence when instructions conflict.
+Configure the assistant in `fleet.chief`, registered CLI adapters in `agents.<id>`, pool budget in `execution`, and reusable worker presets in `profiles.<id>` (either via Web **设置** or natural language). Use `system_prompt` to add a specialty, working preferences or a reporting format. An empty inline field selects `system_prompt_file`. Leaving both empty uses the built-in prompt alone. Both sources accept `{seat_name}` and `{task_id}`. Kernel rules take precedence when instructions conflict.
 
-Set `workspace` on a seat to override the global `workspace_root`. Work orders accept a repository name under the seat or global workspace, or an absolute Git checkout path. The service account needs permission to create branches and worktrees in that repository. Seats can use different CLIs. [Assistant kernel design and capability inventory (Chinese)](docs/ASSISTANT_KERNEL.zh-CN.md)
+Set `workspace` on a profile or the assistant to override the global `workspace_root`. Work orders accept a repository name under the workspace or an absolute Git checkout path. The service account needs permission to create branches and worktrees in that repository. Different tasks in the same goal can run concurrently on different CLIs (e.g. Claude Code, Codex, Gemini CLI, or custom registered adapters). [Assistant kernel design and capability inventory (Chinese)](docs/ASSISTANT_KERNEL.zh-CN.md)
 
-## Delegate a goal or work order from the CLI
+## Delegate a goal or manage dynamic CLI instances from the CLI
 
-With the server running (`python3 -m fulcrum serve`), you can delegate a durable multi-step goal to the assistant or dispatch a single standalone work order:
+With the server running (`python3 -m fulcrum serve`), you can delegate a durable multi-step goal, inspect/probe registered Agent CLIs, or spawn and control dynamic worker instances directly:
 
 ```sh
+# Inspect and live-probe registered Agent CLI adapters
+python3 -m fulcrum agents list
+python3 -m fulcrum agents probe
+
 # Recommended: delegate a durable goal managed end-to-end by your personal assistant
 python3 -m fulcrum goal create \
   --brief "Compare the supplier quotes in my workspace and write a recommendation" \
@@ -91,10 +95,14 @@ python3 -m fulcrum goal create \
 
 python3 -m fulcrum goal list
 
-# Or: dispatch one standalone work order directly to an idle worker
-python3 -m fulcrum dispatch --worker auto --task-id review-tests \
+# Or: spawn and manage a dynamic worker CLI instance directly
+python3 -m fulcrum worker spawn --agent codex --model gpt-5-codex --effort high \
   --repo my-repo --title "Review test coverage" \
   --prompt "Inspect the tests and report one important untested behavior."
+python3 -m fulcrum worker list
+python3 -m fulcrum worker read <instance_id>
+python3 -m fulcrum worker stop <instance_id>
+python3 -m fulcrum worker release <instance_id>
 ```
 
 Within a delegated goal, sequential tasks targeting the same repository automatically reuse the goal's feature branch and worktree, while concurrent tasks on the same repository isolate onto separate worktrees. Before the next batch the kernel applies each child’s file changes to the goal worktree. Conflicts require a verified integration work order before delivery. After reviewing changes, run `python3 -m fulcrum worktree-clean --task-id <task_id>` to remove a completed worktree.
@@ -130,8 +138,9 @@ The kernel handles these commands directly for messages marked as coming from th
 | `/goals` | List recent delegated goals, task progress and pending request IDs. |
 | `/todo` | List pending L2 decisions and authorizations. |
 | `/approve <id> [note]`, `/reject <id> [reason]` | Sign off (defaults to recommendation) or reject a pending L2 item directly in chat. |
-| `/status` | Show seats, goal counts, loaded adapters, active gateway and pending decision count. |
-| `/workers` | Show each seat's activity and latest task. |
+| `/status` | Show concurrency budget, registered Agent CLIs, active dynamic instances, goal counts, adapters, active gateway and pending decision count. |
+| `/workers` | Show concurrency budget, registered Agent CLIs and active dynamic instances (`instance_id`, `agent_id`, `model`, `status`, `keep_open`). |
+| `/agents` | Show registered Agent CLI adapters (`/agents probe` runs live probes). |
 | `/gateway`, `/gateway auto`, `/gateway <id>` | Probe gateways, restore automatic selection, or pin compatible protocols to a configured gateway. Other protocols continue automatic selection. |
 | `/stop` | Stop the selected seat (pausing any active goal turn) and clear its queued messages. |
 | `/new` | Stop the selected seat, clear its queue and start fresh in the current channel. |

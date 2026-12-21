@@ -20,6 +20,7 @@ from fulcrum.config import (
     GatewayProfile,
     expand_env_vars,
     gateway_base_url,
+    legacy_provider_name,
     mask_secret,
     persist_config,
     provider_for_protocols,
@@ -246,7 +247,19 @@ class GatewayManager:
         write_json_secure(self._state_path, self._state)
 
     def configured_pool(self, provider: str = "") -> List[GatewayProfile]:
-        return [g for g in self.config.gateway_pool if g.configured and (not provider or g.supports(provider))]
+        norm = legacy_provider_name(provider) if provider else ""
+        return [g for g in self.config.gateway_pool if g.configured and (not norm or g.supports(norm))]
+
+    def configured_pool_for_protocols(self, protocols: List[str]) -> List[GatewayProfile]:
+        wanted = {str(p).strip().lower() for p in (protocols or []) if str(p).strip()}
+        if not wanted:
+            return []
+        return [g for g in self.config.gateway_pool if g.configured and any(p in wanted for p in g.protocols)]
+
+    def is_cooling_down(self, gateway_id: str) -> bool:
+        with self._lock:
+            cd = float((self._state.get("cooldowns") or {}).get(gateway_id) or 0.0)
+        return time.time() < cd
 
     def has_failover_peer(self) -> bool:
         return len(self.configured_pool()) >= 2
@@ -267,6 +280,7 @@ class GatewayManager:
         return None
 
     def select_active(self, allow_probe: bool = True, *, provider: str = "") -> Tuple[str, GatewayProfile, Optional[str]]:
+        provider = legacy_provider_name(provider) if provider else ""
         pool = self.configured_pool(provider)
         if not pool:
             if provider:
@@ -331,6 +345,7 @@ class GatewayManager:
         return self.select_active(allow_probe=False, provider=provider)
 
     def record_failure(self, failed_id: str, reason: str, *, provider: str = "") -> Tuple[str, GatewayProfile, bool]:
+        provider = legacy_provider_name(provider) if provider else ""
         pool = self.configured_pool(provider)
         if len(pool) < 2:
             fb = pool[0] if pool else self.config.gateway_pool[0]
@@ -512,8 +527,12 @@ class GatewayManager:
             def unbind(seat):
                 return replace(seat, gateway_id="") if seat.gateway_id == gateway_id else seat
 
+            profiles = {
+                pid: (replace(prof, gateway_id="") if prof.gateway_id == gateway_id else prof)
+                for pid, prof in (self.config.profiles or {}).items()
+            }
             cfg = replace(self.config, gateway_pool=pool, chief=unbind(self.config.chief),
-                          workers=[unbind(s) for s in self.config.workers])
+                          workers=[unbind(s) for s in self.config.workers], profiles=profiles)
             persist_config(cfg)
             self.config.__dict__.update(cfg.__dict__)
             self._state.setdefault("cooldowns", {}).pop(gateway_id, None)
@@ -561,6 +580,7 @@ class GatewayManager:
         self, run_dir: str, slot: Optional[str] = None, preferred_slot: str = "",
         *, provider: str = "claude-code", permission_mode: str = DEFAULT_PERMISSION_MODE, readable_reports: str = "",
     ) -> Tuple[str, str, str, Dict[str, str]]:
+        provider = legacy_provider_name(provider) or "claude-code"
         prof: Optional[GatewayProfile] = None
         if slot:
             prof = self.config.gateways.get(slot)

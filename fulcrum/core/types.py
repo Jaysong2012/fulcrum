@@ -84,6 +84,8 @@ class DecisionItem:
     resolution: str = ""
     source_seat: str = "chief"
     links: List[Dict[str, str]] = field(default_factory=list)
+    scope: str = "goal"  # task | goal | tool
+    dispatch_id: str = ""
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
 
@@ -111,7 +113,7 @@ class AuditLogEntry:
 
 @dataclass
 class SessionRecord:
-    """Durable state for an engineer or chief session (supports 4-state sticky lifecycle)."""
+    """Durable state for an assistant conversation or dynamic worker dispatch session."""
 
     task_id: str
     seat_id: str
@@ -130,14 +132,18 @@ class SessionRecord:
     last_step: str = ""
     last_result_preview: str = ""
     gateway_slot: str = "primary"
+    instance_id: str = ""
+    agent_id: str = ""
+    model: str = ""
+    effort: str = ""
+    keep_open: bool = False
+    profile_id: str = ""
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
 
     @property
     def execution_slot(self) -> str:
-        if self.source_adapter == "kernel" and self.task_id == "assistant-" + self.channel_id:
-            return "planner:" + self.channel_id
-        return self.seat_id
+        return self.instance_id or self.task_id
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

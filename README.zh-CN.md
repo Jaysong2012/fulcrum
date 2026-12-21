@@ -4,7 +4,7 @@
 
 > “给我一个支点，我就能撬动地球。”
 
-Fulcrum 让你把电脑上的工作委托给同一个个人助理。你交代目标、可用的资料和哪些事要由你决定。助理按需分工，调用本机 Claude Code 或 Codex 可用的工具，跟进进度，把结果送回原对话。工作可以是一段文字、一份整理好的文件，也可以是一项需要多次协调的操作。
+Fulcrum 让你把电脑上的工作委托给由动态多 Agent CLI 实例池驱动的个人助理。你交代目标、可用的资料和哪些事要由你决定。助理在并发预算内按需拉起并编排本机多类 CLI 实例（Claude Code、Codex、Gemini CLI 或自定义 `AgentCliAdapter` 插件），跟进进度，把结果送回原对话。工作可以是一段文字、一份整理好的文件，也可以是一项需要多次协调的操作。
 
 例如，你可以说：“比较这三份供应商报价，周一前到货最重要，给我一段采购建议。下单前问我。”如果只有一家能按期到货，助理直接给出建议。如果按期到货会超出你的预算，它会列出差价和交期，请你取舍。你明确禁止的操作，助理必须停止。
 
@@ -65,25 +65,29 @@ python3 -m fulcrum serve
 
 ### 用自然语言调整配置
 
-在助理对话中直接提出修改。例如「保留两个工作席位，让 A 负责测试」「把主网关的模型换成 my-model」「将每份委托的规划上限调到 20 轮」。内核检查配置，持久化实际变更并返回结果。也可以请助理查询当前设置。
+在助理对话中直接提出修改。例如「把最大并发实例调到 4」「新增一个使用 Codex 的 reviewer 角色预设」「把主网关的模型换成 my-model」「将每份委托的规划上限调到 20 轮」。内核检查配置，持久化实际变更并返回结果。也可以请助理查询当前设置。
 
-通过同一入口可管理席位提示词和目录、运行时与会话限制、网关池、Web、插件及存储路径。要轮换密钥，可以说「更换主网关密钥」，在原对话的授权卡中私密填写。更换网关地址或代理时也要填写对应的密钥。此前的网关专属环境变量（如自定义认证头）仅适用于原地址和代理，需要时可在新配置中单独指定。敏感变更会列出待授权字段。服务自动重载已批准的启动配置，启动失败时恢复上一份配置。更改数据目录会切换所使用的状态库。高级表单可随时展开。
+通过同一入口可管理 `agents`（启用/禁用、二进制路径、默认模型、网关协议）、可复用角色预设 `profiles`（Agent/模型/Effort/权限/提示词模板）、动态池预算 `execution`（`max_concurrent_workers`、`default_agent`、`idle_warm_sec`、`auto_release`）、网关池、Web、插件及存储路径。旧版 `fleet.workers` 配置会自动兼容迁移至 `profiles` 与并发预算。要轮换密钥，可以说「更换主网关密钥」，在原对话的授权卡中私密填写。更换网关地址或代理时也要填写对应的密钥。此前的网关专属环境变量（如自定义认证头）仅适用于原地址和代理，需要时可在新配置中单独指定。敏感变更会列出待授权字段。服务自动重载已批准的启动配置，启动失败时恢复上一份配置。更改数据目录会切换所使用的状态库。高级表单可随时展开。
 
 需要交互式安装时，在仓库根目录运行 `bash scripts/bootstrap.sh` 或 `python3 -m fulcrum setup`。脚本可以通过 npm 安装所选 CLI、创建工作目录并写入配置。运行 `python3 -m fulcrum doctor` 可检查本机是否就绪。通过 `python3 -m pip install -e .` 以可编辑方式安装后，也可以在其他目录使用 `fulcrum` 命令。
 
 CLI 按 `--config`、`FULCRUM_CONFIG`、已有的 `./config.json`、`~/.fulcrum/config.json` 的顺序选择配置文件。Fulcrum 以 `0600` 权限保存配置，网关密钥支持 `${ANTHROPIC_API_KEY}` 这样的环境变量引用。[配置示例](config.example.json)
 
-### 自定义助理
+### 自定义 Agent CLI 与动态角色预设
 
-在 Web 设置或配置文件的 `fleet.chief`、`fleet.workers[]` 中设置各席位。`system_prompt` 用于补充专业分工、工作习惯和交付格式。留空时读取 `system_prompt_file`，两者都留空时直接使用内置提示词。两种写法都支持 `{seat_name}` 和 `{task_id}`。每次生成提示词都会保留席位身份、实际工作目录和当前场景的完整内核规则，包括助理的委托与授权协议、工作席位的工单回报或独立对话的工作要求。发生冲突时，内核规则优先。
+在 Web 设置或配置文件的 `fleet.chief`、`agents.<id>`、`execution` 和 `profiles.<id>` 中配置助理、CLI 适配器、并发预算与可复用角色预设。`system_prompt` 用于补充专业分工、工作习惯和交付格式。留空时读取 `system_prompt_file`，两者都留空时直接使用内置提示词。两种写法都支持 `{seat_name}` 和 `{task_id}`。发生冲突时，内核规则优先。
 
-席位的 `workspace` 指定其工作目录，留空继承全局 `workspace_root`。工单指定仓库时，内核按席位工作区、全局工作区解析仓库名，也接受已有 Git 仓库的绝对路径，并在生成的工作树中运行工单。该账号需要具备创建 Git 工作树和分支的写权限。助理和工作席位可分别选择 Claude Code 或 Codex。完整职责、能力与状态转换见[助理内核设计与能力盘点](docs/ASSISTANT_KERNEL.zh-CN.md)。
+角色预设或助理的 `workspace` 指定其工作目录，留空继承全局 `workspace_root`。工单指定仓库时，内核解析仓库名或已有 Git 仓库绝对路径，并在隔离的工作树中运行工单。同一委托内的不同任务可并发派发至不同的 CLI 适配器（Claude Code、Codex、Gemini CLI 或第三方自定义 CLI）。完整职责、能力与状态转换见[助理内核设计与能力盘点](docs/ASSISTANT_KERNEL.zh-CN.md)。
 
-## 从命令行提交委托或分派工单
+## 从命令行提交委托或管理动态实例
 
-先启动服务（`python3 -m fulcrum serve`）。可以直接在终端把完整目标交给助理协调，也可以单独派发单个工单：
+先启动服务（`python3 -m fulcrum serve`）。可以直接在终端探活 Agent CLI、提交完整目标，或直接拉起与管理动态 CLI 实例：
 
 ```sh
+# 查看与探活已注册的 Agent CLI 适配器
+python3 -m fulcrum agents list
+python3 -m fulcrum agents probe
+
 # 推荐：创建一份持久化委托，由助理全权拆解、跨批次跟进并汇总验收
 python3 -m fulcrum goal create \
   --brief "比较工作目录里的供应商报价，写一段采购建议" \
@@ -91,10 +95,14 @@ python3 -m fulcrum goal create \
 
 python3 -m fulcrum goal list
 
-# 或：单独向空闲工作席位分派一个独立工单
-python3 -m fulcrum dispatch --worker auto --task-id review-tests \
+# 或：直接拉起与控制动态 Worker CLI 实例
+python3 -m fulcrum worker spawn --agent codex --model gpt-5-codex --effort high \
   --repo my-repo --title "检查测试覆盖" \
   --prompt "阅读现有测试，指出一个重要但尚未覆盖的行为。"
+python3 -m fulcrum worker list
+python3 -m fulcrum worker read <instance_id>
+python3 -m fulcrum worker stop <instance_id>
+python3 -m fulcrum worker release <instance_id>
 ```
 
 同一委托内针对同一仓库的串行批次工单会自动复用委托的特性分支与工作树，并行工单在独立工作树执行。下一批联调前，内核会汇合各工单的文件改动；遇到冲突，助理须安排整合和验证才能交付。检查改动后，可运行 `python3 -m fulcrum worktree-clean --task-id <task_id>` 移除已完成任务的工作树。
@@ -130,8 +138,9 @@ Claude 的 `safe` 模式预先放行常用核验命令，包括 `git status`、`
 | `/goals` | 查看近期委托的状态、工单完成数及待答复请求 ID。 |
 | `/todo` | 列出尚未处理的 L2 决策与授权请求。 |
 | `/approve <id> [说明]`、`/reject <id> [原因]` | 在对话中直接批准（默认采用建议）或拒绝待决项，自动推进或终止关联委托。 |
-| `/status` | 查看席位、委托概览、已加载适配器、当前网关和待决事项数量。 |
-| `/workers` | 查看各席位的活动状态和最近任务。 |
+| `/status` | 查看并发预算、已注册 Agent CLI、活跃动态实例、委托概览、已加载适配器、当前网关和待决事项数量。 |
+| `/workers` | 查看并发预算占用、已注册 Agent CLI 及当前活跃动态实例（`instance_id` / `agent_id` / `model` / `status` / `keep_open`）。 |
+| `/agents` | 查看已注册 Agent CLI 状态（`/agents probe` 触发实时探活）。 |
 | `/gateway`、`/gateway auto`、`/gateway <id>` | 分别用于探测网关、恢复自动选择、对兼容协议固定网关。其他协议保持自动选择。 |
 | `/stop` | 停止所选席位（若正在执行委托则安全暂停）并清空该席位队列。 |
 | `/new` | 停止所选席位、清空其队列，下次在当前渠道中开始新会话。 |

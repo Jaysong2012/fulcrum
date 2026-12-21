@@ -379,6 +379,154 @@ class TestWebCockpitAPI(unittest.TestCase):
         self.kernel.update_settings(permission_mode="safe")
         self.assertEqual(load_config(self.cfg.config_path).runtime["permission_mode"], "safe")
 
+    def test_phase3_agents_instances_dynamic_dispatch_and_settings_convergence(self):
+        # 1. Static HTML exposes dynamic instances cockpit view and controls
+        with self.opener.open(f"{self.base}/", timeout=5) as resp:
+            html = resp.read().decode("utf-8")
+            self.assertIn('id="view-instances"', html)
+            self.assertIn('id="agents-grid"', html)
+            self.assertIn('id="dispatch-form"', html)
+            self.assertIn('id="instances-list"', html)
+
+        # 2. GET /api/agents lists all registered CLI adapters
+        st, agents_res = self._req("GET", "/api/agents")
+        self.assertEqual(st, 200)
+        agent_ids = {a["id"] for a in agents_res["agents"]}
+        self.assertTrue({"claude", "codex", "gemini"}.issubset(agent_ids))
+
+        # 3. POST /api/settings natively updates agents, profiles, and execution while keeping ${ENV_VAR} & 0600
+        write_json_secure(
+            self.cfg.config_path,
+            {
+                **self.cfg.stored_raw,
+                "gateways": {
+                    "pool": [
+                        {
+                            "id": "primary",
+                            "label": "Primary",
+                            "model": "claude-sonnet-4-5",
+                            "base_url": "https://api.example.com",
+                            "api_key": "${TEST_PHASE3_SECRET}",
+                            "protocols": ["messages", "responses"],
+                        }
+                    ]
+                },
+            },
+        )
+        reloaded = load_config(self.cfg.config_path)
+        self.kernel.config.__dict__.update(reloaded.__dict__)
+
+        st, set_res = self._req(
+            "POST",
+            "/api/settings",
+            {
+                "agents": {
+                    "gemini": {"enabled": True, "default_model": "gemini-2.5-pro", "gateway_protocols": []},
+                },
+                "profiles": {
+                    "reviewer": {
+                        "agent": "codex",
+                        "model": "gpt-5-codex",
+                        "effort": "high",
+                        "permission_mode": "read_only",
+                        "role": "Code reviewer",
+                        "system_prompt": "Always cite ${KEEP_LITERAL}",
+                    }
+                },
+                "execution": {
+                    "max_concurrent_workers": 5,
+                    "default_agent": "claude",
+                    "idle_warm_sec": 120,
+                    "auto_release": False,
+                },
+            },
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(set_res["fleet"]["max_concurrent_workers"], 5)
+        self.assertEqual(set_res["preflight"]["settings"]["execution"]["idle_warm_sec"], 120)
+        self.assertFalse(set_res["preflight"]["settings"]["execution"]["auto_release"])
+        self.assertFalse(self.kernel.worker_pool.auto_release)
+        self.assertEqual(self.kernel.worker_pool.idle_warm_sec, 120)
+        self.assertEqual(os.stat(self.cfg.config_path).st_mode & 0o777, 0o600)
+        with open(self.cfg.config_path, "r", encoding="utf-8") as fh:
+            raw_cfg = fh.read()
+        self.assertIn("${TEST_PHASE3_SECRET}", raw_cfg)
+        self.assertIn("${KEEP_LITERAL}", raw_cfg)
+
+        # 4. POST /api/dispatch supports dynamic fields & legacy worker->profile mapping
+        st, d1 = self._req(
+            "POST",
+            "/api/dispatch",
+            {
+                "agent": "gemini",
+                "model": "gemini-2.5-flash",
+                "effort": "medium",
+                "worktree": "none",
+                "keep_open": True,
+                "title": "Dynamic Gemini Audit",
+                "prompt": "Check docs",
+                "callback_chief": False,
+            },
+        )
+        self.assertEqual(st, 200)
+        self.assertTrue(d1["ok"])
+        iid1 = d1["instance_id"]
+        self.assertEqual(d1["agent_id"], "gemini")
+        self.assertEqual(d1["model"], "gemini-2.5-flash")
+        self.assertEqual(d1["effort"], "medium")
+        self.assertTrue(d1["keep_open"])
+
+        st, d2 = self._req(
+            "POST",
+            "/api/dispatch",
+            {
+                "worker": "reviewer",
+                "title": "Legacy Worker Compat",
+                "prompt": "Review patch",
+                "callback_chief": False,
+            },
+        )
+        self.assertEqual(st, 200)
+        self.assertTrue(d2["ok"])
+        self.assertEqual(d2["agent_id"], "codex")
+        self.assertEqual(d2["profile_id"], "reviewer")
+        self.assertEqual(d2["model"], "gpt-5-codex")
+
+        # 5. GET /api/instances, GET /api/instances/<id>, keep-open, stop, release
+        st, inst_list = self._req("GET", "/api/instances?include_released=1")
+        self.assertEqual(st, 200)
+        by_id = {x["instance_id"]: x for x in inst_list["instances"]}
+        self.assertIn(iid1, by_id)
+        self.assertEqual(by_id[iid1]["agent_id"], "gemini")
+        self.assertTrue(by_id[iid1]["keep_open"])
+
+        st, read_res = self._req("GET", f"/api/instances/{iid1}")
+        self.assertEqual(st, 200)
+        self.assertIn("Echo: Check docs", read_res["last_result"])
+
+        st, ko_off = self._req("POST", f"/api/instances/{iid1}/keep-open", {"enabled": False})
+        self.assertEqual(st, 200)
+        self.assertFalse(ko_off["instance"]["keep_open"])
+
+        st, stopped = self._req("POST", f"/api/instances/{iid1}/stop", {})
+        self.assertEqual(st, 200)
+        self.assertEqual(stopped["instance"]["status"], "stopped")
+
+        st, released = self._req("POST", f"/api/instances/{iid1}/release", {})
+        self.assertEqual(st, 200)
+        self.assertEqual(released["instance"]["status"], "released")
+        self.assertFalse(released["instance"]["keep_open"])
+
+        # Released instance cannot re-enable keep-open
+        with self.assertRaises(urllib.error.HTTPError) as err_ko:
+            self._req("POST", f"/api/instances/{iid1}/keep-open", {"enabled": True})
+        self.assertEqual(err_ko.exception.code, 400)
+
+        # Unknown instance returns 404
+        with self.assertRaises(urllib.error.HTTPError) as err_404:
+            self._req("POST", "/api/instances/wrk_nonexistent/stop", {})
+        self.assertEqual(err_404.exception.code, 404)
+
 
 if __name__ == "__main__":
     unittest.main()

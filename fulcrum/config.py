@@ -98,6 +98,41 @@ def detect_codex_binary(configured: str = "codex") -> Optional[str]:
     return detect_cli_binary("codex", configured)
 
 
+def detect_gemini_binary(configured: str = "gemini") -> Optional[str]:
+    return detect_cli_binary("gemini", configured)
+
+
+_AGENT_ID_ALIASES = {
+    "claude-code": "claude",
+    "claude": "claude",
+    "codex": "codex",
+    "openai-codex": "codex",
+    "gemini": "gemini",
+    "gemini-cli": "gemini",
+}
+
+_LEGACY_PROVIDER_NAMES = {
+    "claude": "claude-code",
+    "claude-code": "claude-code",
+    "codex": "codex",
+    "openai-codex": "codex",
+}
+
+
+def normalize_agent_id(value: str) -> str:
+    raw = (value or "").strip().lower()
+    if not raw:
+        return ""
+    return _AGENT_ID_ALIASES.get(raw, raw)
+
+
+def legacy_provider_name(agent_id: str) -> str:
+    raw = (agent_id or "").strip().lower()
+    if not raw:
+        return ""
+    return _LEGACY_PROVIDER_NAMES.get(raw, raw)
+
+
 def build_workers_by_count(
     count: int, existing: Optional[List["AgentSeatConfig"]] = None
 ) -> List["AgentSeatConfig"]:
@@ -225,6 +260,82 @@ class AgentSeatConfig:
         }
 
 
+@dataclass
+class AgentCliConfig:
+    """Per-CLI agent engine configuration (binary, defaults, gateway protocols, extra args)."""
+
+    id: str
+    bin: str = ""
+    enabled: bool = True
+    default_model: str = ""
+    gateway_protocols: List[str] = field(default_factory=list)
+    extra_args: List[str] = field(default_factory=list)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "bin": self.bin,
+            "enabled": self.enabled,
+            "default_model": self.default_model,
+            "gateway_protocols": list(self.gateway_protocols),
+            "extra_args": list(self.extra_args),
+        }
+
+
+@dataclass
+class ExecutionConfig:
+    """Dynamic worker pool execution budget & lifecycle configuration."""
+
+    max_concurrent_workers: int = 3
+    default_agent: str = "claude"
+    idle_warm_sec: int = 300
+    auto_release: bool = True
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "max_concurrent_workers": self.max_concurrent_workers,
+            "default_agent": self.default_agent,
+            "idle_warm_sec": self.idle_warm_sec,
+            "auto_release": self.auto_release,
+        }
+
+
+@dataclass
+class WorkerProfileConfig:
+    """Reusable role/model/prompt preset for dynamically spawned workers."""
+
+    id: str
+    agent: str = ""
+    model: str = ""
+    effort: str = ""
+    permission_mode: str = ""
+    system_prompt: str = ""
+    name: str = ""
+    role: str = ""
+    workspace: str = ""
+    system_prompt_file: str = ""
+    gateway_id: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {
+            "agent": self.agent,
+            "model": self.model,
+            "effort": self.effort,
+            "permission_mode": self.permission_mode,
+            "system_prompt": self.system_prompt,
+        }
+        if self.name:
+            out["name"] = self.name
+        if self.role:
+            out["role"] = self.role
+        if self.workspace:
+            out["workspace"] = self.workspace
+        if self.system_prompt_file:
+            out["system_prompt_file"] = self.system_prompt_file
+        if self.gateway_id:
+            out["gateway_id"] = self.gateway_id
+        return out
+
+
 PROTOCOL_RUNTIMES = {"messages": "claude-code", "responses": "codex"}
 
 
@@ -259,7 +370,8 @@ class GatewayProfile:
     provider: str = "claude-code"
 
     def supports(self, engine: str) -> bool:
-        return self.provider in (engine, "both")
+        norm = legacy_provider_name(engine)
+        return self.provider in (norm, "both")
 
     def matches_destination(self, base_url: str, proxy: str) -> bool:
         return self.base_url.rstrip("/") == base_url.strip().rstrip("/") and self.proxy == proxy.strip()
@@ -271,7 +383,7 @@ class GatewayProfile:
     def api_base_for(self, engine: str) -> str:
         # Messages appends /v1/messages; Codex appends /responses to its API prefix.
         root = self.base_url.rstrip("/").removesuffix("/v1")
-        if engine == "claude-code":
+        if legacy_provider_name(engine) == "claude-code":
             return root
         if self.provider == "both":
             return root + "/v1"
@@ -317,6 +429,10 @@ class FulcrumConfig:
     gateway_timings: Dict[str, int]
     web_adapter: Dict[str, Any]
     plugins: List[Dict[str, Any]]
+    agents: Dict[str, AgentCliConfig] = field(default_factory=dict)
+    execution: ExecutionConfig = field(default_factory=ExecutionConfig)
+    profiles: Dict[str, WorkerProfileConfig] = field(default_factory=dict)
+    solo_mode: bool = False
 
     @property
     def can_detect_native(self) -> bool:
@@ -504,10 +620,185 @@ def _parse_gateway_pool(
     return result
 
 
-def clear_gateway_bindings(fleet: dict, removed_ids: set) -> None:
+def _parse_agents(
+    agents_raw: Any,
+    runtime_expanded: Dict[str, Any],
+    user_raw: Dict[str, Any],
+) -> Dict[str, AgentCliConfig]:
+    """Parses `agents` section and derives defaults from legacy `runtime.claude_bin` / `codex_bin`."""
+    user_runtime = user_raw.get("runtime") if isinstance(user_raw.get("runtime"), dict) else {}
+    user_agents = user_raw.get("agents") if isinstance(user_raw.get("agents"), dict) else {}
+    agents: Dict[str, AgentCliConfig] = {
+        "claude": AgentCliConfig(
+            id="claude",
+            bin=str(runtime_expanded.get("claude_bin") or "claude"),
+            enabled=True,
+            default_model="",
+            gateway_protocols=["messages"],
+            extra_args=[],
+        ),
+        "codex": AgentCliConfig(
+            id="codex",
+            bin=str(runtime_expanded.get("codex_bin") or "codex"),
+            enabled=True,
+            default_model="",
+            gateway_protocols=["responses"],
+            extra_args=[],
+        ),
+        "gemini": AgentCliConfig(
+            id="gemini",
+            bin=str(runtime_expanded.get("gemini_bin") or detect_gemini_binary() or "gemini"),
+            enabled=True,
+            default_model="",
+            gateway_protocols=[],
+            extra_args=[],
+        ),
+    }
+
+    if isinstance(agents_raw, dict):
+        for raw_key, item in agents_raw.items():
+            if not isinstance(item, dict):
+                continue
+            aid = normalize_agent_id(str(raw_key))
+            if not aid:
+                continue
+            base = agents.get(aid) or AgentCliConfig(id=aid, bin=aid)
+            bin_val = str(item.get("bin") or base.bin or aid).strip()
+            protocols = (
+                [str(p).strip().lower() for p in item["gateway_protocols"] if str(p).strip()]
+                if isinstance(item.get("gateway_protocols"), list)
+                else list(base.gateway_protocols)
+            )
+            extra_args = (
+                [str(a) for a in item["extra_args"]]
+                if isinstance(item.get("extra_args"), list)
+                else list(base.extra_args)
+            )
+            agents[aid] = AgentCliConfig(
+                id=aid,
+                bin=bin_val,
+                enabled=bool(item.get("enabled", base.enabled)),
+                default_model=str(item.get("default_model") if "default_model" in item else base.default_model).strip(),
+                gateway_protocols=protocols,
+                extra_args=extra_args,
+            )
+
+    # Sync back explicit agents.<id>.bin when legacy runtime.*_bin was not explicitly set
+    if user_agents:
+        if "claude_bin" not in user_runtime and "claude" in agents:
+            runtime_expanded["claude_bin"] = agents["claude"].bin
+        if "codex_bin" not in user_runtime and "codex" in agents:
+            runtime_expanded["codex_bin"] = agents["codex"].bin
+
+    return agents
+
+
+def _parse_execution(
+    exec_raw: Any,
+    runtime_expanded: Dict[str, Any],
+    workers: List[AgentSeatConfig],
+    user_raw: Dict[str, Any],
+) -> ExecutionConfig:
+    """Parses `execution` section and migrates legacy `fleet.workers` count & `runtime` settings."""
+    data = exec_raw if isinstance(exec_raw, dict) else {}
+    user_runtime = user_raw.get("runtime") if isinstance(user_raw.get("runtime"), dict) else {}
+
+    if "max_concurrent_workers" in data and data["max_concurrent_workers"] is not None:
+        max_workers = max(1, int(data["max_concurrent_workers"]))
+    else:
+        max_workers = max(1, len(workers))
+
+    raw_default_agent = data.get("default_agent")
+    if isinstance(raw_default_agent, str) and raw_default_agent.strip():
+        default_agent = normalize_agent_id(raw_default_agent)
+    else:
+        default_agent = normalize_agent_id(str(runtime_expanded.get("provider") or "claude-code")) or "claude"
+
+    if "idle_warm_sec" in data and data["idle_warm_sec"] is not None:
+        idle_warm_sec = max(0, int(data["idle_warm_sec"]))
+        if "idle_warm_sec" not in user_runtime:
+            runtime_expanded["idle_warm_sec"] = idle_warm_sec
+    else:
+        idle_warm_sec = max(0, int(runtime_expanded.get("idle_warm_sec", 300)))
+
+    auto_release = bool(data.get("auto_release", True))
+    return ExecutionConfig(
+        max_concurrent_workers=max_workers,
+        default_agent=default_agent,
+        idle_warm_sec=idle_warm_sec,
+        auto_release=auto_release,
+    )
+
+
+def _parse_profiles(
+    profiles_raw: Any,
+    unexpanded_profiles_raw: Any,
+    workers: List[AgentSeatConfig],
+    *,
+    explicit_profiles: bool = False,
+) -> Dict[str, WorkerProfileConfig]:
+    """Derives worker profiles from legacy `fleet.workers` when `profiles` is absent, or parses explicit `profiles`."""
+    profiles: Dict[str, WorkerProfileConfig] = {}
+    if not explicit_profiles:
+        for w in workers:
+            profiles[w.id] = WorkerProfileConfig(
+                id=w.id,
+                agent=normalize_agent_id(w.runtime_provider),
+                model="",
+                effort="",
+                permission_mode=w.permission_mode,
+                system_prompt=w.system_prompt,
+                name=w.name,
+                role=w.role,
+                workspace=w.workspace,
+                system_prompt_file=w.system_prompt_file,
+                gateway_id=w.gateway_id,
+            )
+
+    raw_map = unexpanded_profiles_raw if isinstance(unexpanded_profiles_raw, dict) else {}
+    if isinstance(profiles_raw, dict):
+        for raw_id, item in profiles_raw.items():
+            if not isinstance(item, dict):
+                continue
+            pid = str(raw_id).strip()
+            if not pid:
+                continue
+            raw_item = raw_map.get(raw_id) if isinstance(raw_map.get(raw_id), dict) else {}
+            sys_prompt = raw_item.get("system_prompt") if "system_prompt" in raw_item else item.get("system_prompt")
+            existing = profiles.get(pid)
+            profiles[pid] = WorkerProfileConfig(
+                id=pid,
+                agent=normalize_agent_id(str(item.get("agent") if "agent" in item else (existing.agent if existing else ""))),
+                model=str(item.get("model") if "model" in item else (existing.model if existing else "")).strip(),
+                effort=str(item.get("effort") if "effort" in item else (existing.effort if existing else "")).strip().lower(),
+                permission_mode=str(
+                    item.get("permission_mode") if "permission_mode" in item else (existing.permission_mode if existing else "")
+                ).strip().lower(),
+                system_prompt=str(sys_prompt if sys_prompt is not None else (existing.system_prompt if existing else "")),
+                name=str(item.get("name") if "name" in item else (existing.name if existing else "")),
+                role=str(item.get("role") if "role" in item else (existing.role if existing else "")),
+                workspace=str(item.get("workspace") if "workspace" in item else (existing.workspace if existing else "")),
+                system_prompt_file=str(
+                    item.get("system_prompt_file")
+                    if "system_prompt_file" in item
+                    else (existing.system_prompt_file if existing else "")
+                ),
+                gateway_id=str(
+                    item.get("gateway_id") if "gateway_id" in item else (existing.gateway_id if existing else "")
+                ).strip().lower(),
+            )
+
+    return profiles
+
+
+def clear_gateway_bindings(fleet: dict, removed_ids: set, profiles: Optional[dict] = None) -> None:
     for seat in [fleet.get("chief"), *(fleet.get("workers") or [])]:
         if isinstance(seat, dict) and str(expand_env_vars(seat.get("gateway_id") or "")).strip().lower() in removed_ids:
             seat["gateway_id"] = ""
+    if isinstance(profiles, dict):
+        for prof in profiles.values():
+            if isinstance(prof, dict) and str(expand_env_vars(prof.get("gateway_id") or "")).strip().lower() in removed_ids:
+                prof["gateway_id"] = ""
 
 
 def load_config(explicit_path: Optional[str] = None) -> FulcrumConfig:
@@ -520,10 +811,13 @@ def load_config(explicit_path: Optional[str] = None) -> FulcrumConfig:
                 user_raw = loaded
 
     cfg = config_from_dict(path, user_raw, prepare_dirs=True)
-    # Older versions could leave deleted gateway IDs on seats. Repair on the next normal save.
-    missing = {s.gateway_id for s in cfg.all_seats() if s.gateway_id} - cfg.gateways.keys()
+    # Older versions could leave deleted gateway IDs on seats or profiles. Repair on the next normal save.
+    missing = (
+        {s.gateway_id for s in cfg.all_seats() if s.gateway_id}
+        | {p.gateway_id for p in cfg.profiles.values() if p.gateway_id}
+    ) - cfg.gateways.keys()
     if missing:
-        clear_gateway_bindings(cfg.stored_raw["fleet"], missing)
+        clear_gateway_bindings(cfg.stored_raw["fleet"], missing, cfg.stored_raw.get("profiles"))
         cfg = config_from_dict(path, cfg.stored_raw)
     return cfg
 
@@ -601,6 +895,17 @@ def config_from_dict(path: str, user_raw: Dict[str, Any], *, prepare_dirs: bool 
     web_adapter = dict(adapters_raw.get("web") or {})
     plugins = [p for p in (adapters_raw.get("plugins") or []) if isinstance(p, dict)]
 
+    runtime_dict = dict(expanded.get("runtime") or {})
+    agents = _parse_agents(expanded.get("agents"), runtime_dict, user_raw)
+    execution = _parse_execution(expanded.get("execution"), runtime_dict, workers, user_raw)
+    explicit_profiles = isinstance(user_raw.get("profiles"), dict)
+    profiles = _parse_profiles(
+        expanded.get("profiles"),
+        merged.get("profiles"),
+        workers,
+        explicit_profiles=explicit_profiles,
+    )
+
     return FulcrumConfig(
         config_path=path,
         raw=expanded,
@@ -611,13 +916,16 @@ def config_from_dict(path: str, user_raw: Dict[str, Any], *, prepare_dirs: bool 
         worktrees_root=worktrees_root,
         db_path=os.path.join(data_dir, "fulcrum.db"),
         tasks_dir=os.path.join(data_dir, "tasks"),
-        runtime=dict(expanded.get("runtime") or {}),
+        runtime=runtime_dict,
         chief=chief,
         workers=workers,
         gateway_pool=gateway_pool,
         gateway_timings=gateway_timings,
         web_adapter=web_adapter,
         plugins=plugins,
+        agents=agents,
+        execution=execution,
+        profiles=profiles,
     )
 
 
@@ -641,6 +949,11 @@ def persist_config(config: FulcrumConfig) -> None:
     fleet_section = payload.setdefault("fleet", {})
     fleet_section["chief"] = config.chief.to_dict()
     fleet_section["workers"] = [w.to_dict() for w in config.workers]
+
+    payload["agents"] = {aid: ac.to_dict() for aid, ac in (config.agents or {}).items()}
+    if config.execution:
+        payload["execution"] = config.execution.to_dict()
+    payload["profiles"] = {pid: pc.to_dict() for pid, pc in (config.profiles or {}).items()}
 
     gw_section = payload.setdefault("gateways", {})
     gw_section.pop("primary", None)
@@ -773,5 +1086,8 @@ def run_preflight_checks(config: FulcrumConfig, seat: Optional[AgentSeatConfig] 
             "worker_count": len(config.workers),
             "chief": config.chief.to_dict(),
             "workers": [w.to_dict() for w in config.workers],
+            "agents": {aid: ac.to_dict() for aid, ac in config.agents.items()},
+            "execution": config.execution.to_dict(),
+            "profiles": {pid: pc.to_dict() for pid, pc in config.profiles.items()},
         },
     }
