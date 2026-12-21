@@ -755,7 +755,7 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
       '<option value="">继承默认 Agent</option>' +
       agentIds.map((id) => `<option value="${escapeHtml(id)}" ${sel === id ? "selected" : ""}>${escapeHtml(id)}</option>`).join("");
     box.innerHTML = entries.map(([pid, pc]) => `
-      <div class="profile-row" data-pid="${escapeHtml(pid)}">
+      <div class="profile-row" data-pid="${escapeHtml(pid)}" data-name="${escapeHtml(pc.name || "")}" data-prompt-file="${escapeHtml(pc.system_prompt_file || "")}" data-gateway-id="${escapeHtml(pc.gateway_id || "")}">
         <input type="text" class="p-id" value="${escapeHtml(pid)}" placeholder="预设 ID" />
         <select class="p-agent">${agentOpts(pc.agent || "")}</select>
         <input type="text" class="p-model" value="${escapeHtml(pc.model || "")}" placeholder="模型覆盖" />
@@ -793,7 +793,7 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
     box.querySelectorAll(".profile-row").forEach((row) => {
       const pid = row.querySelector(".p-id").value.trim();
       if (!pid) return;
-      out[pid] = {
+      const item = {
         agent: row.querySelector(".p-agent").value,
         model: row.querySelector(".p-model").value.trim(),
         effort: row.querySelector(".p-effort").value,
@@ -802,6 +802,10 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
         workspace: row.querySelector(".p-workspace").value.trim(),
         system_prompt: row.querySelector(".p-prompt").value.trim(),
       };
+      if (row.dataset.name) item.name = row.dataset.name;
+      if (row.dataset.promptFile) item.system_prompt_file = row.dataset.promptFile;
+      if (row.dataset.gatewayId) item.gateway_id = row.dataset.gatewayId;
+      out[pid] = item;
     });
     return out;
   }

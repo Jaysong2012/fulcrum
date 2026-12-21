@@ -53,6 +53,18 @@ title and prompt to reconcile both worktrees on the primary branch and verify th
 
 VALID_WORKTREE_STRATEGIES = ("inherit_goal", "new_child", "existing_path", "none")
 
+
+def normalize_worktree_strategy(value: str, *, has_repo: bool = False) -> str:
+    """Normalizes worktree strategy aliases (e.g. legacy `new` -> `new_child`) and validates enum membership."""
+    raw = str(value or "").strip().lower()
+    if not raw:
+        return "inherit_goal" if has_repo else "none"
+    if raw == "new":
+        raw = "new_child"
+    if raw not in VALID_WORKTREE_STRATEGIES:
+        raise ValueError(f"Invalid worktree strategy: {value}")
+    return raw
+
 SOLO_CHARTER = _GOAL_RULES + """
 You are the sole executor. Inspect, implement and verify the work yourself.
 Edit repository files only in the goal's isolated worktree. If the target repository is outside
@@ -436,13 +448,24 @@ class GoalEngine:
             return goal
 
     def pause(self, gid):
+        pending_gate_ids: List[str] = []
         with self.lock:
             goal = self.store.get_goal(gid)
             if goal["status"] not in ("queued", "running", "working"):
                 raise ValueError("This goal is not executing")
             goal.update(status="interrupted", result="Paused by owner. Check previous work before continuing.")
             for job in goal["tasks"]:
-                if job["status"] in ("running", "waiting_gate"):
+                if job["status"] == "waiting_gate":
+                    did = str(job.get("gate_decision_id") or "")
+                    if did:
+                        pending_gate_ids.append(did)
+                    if isinstance(job.get("gate"), dict) and job["gate"].get("status") == "pending":
+                        job["gate"].update(status="rejected", resolution="委托已暂停，原任务审批已自动关闭。")
+                    for d in goal.get("decisions", []):
+                        if d.get("id") == did and d.get("status") == "pending":
+                            d.update(status="rejected", resolution="委托已暂停，原任务审批已自动关闭。")
+                    job.update(status="interrupted", result="Paused by owner")
+                elif job["status"] == "running":
                     job.update(status="interrupted", result="Paused by owner")
                 elif job["status"] == "queued":
                     job.update(status="cancelled", result="Paused before dispatch")
@@ -453,6 +476,19 @@ class GoalEngine:
                 self.kernel._goal_callbacks.pop(session.task_id, None)
                 session.status = "interrupted"
                 self.store.upsert_session(session)
+        for did in pending_gate_ids:
+            try:
+                item = self.store.get_decision(did)
+                if item and item.status == "pending":
+                    self.kernel.decisions.resolve_l2(
+                        did,
+                        resolution="委托已暂停，原任务审批已自动关闭。",
+                        status="rejected",
+                        actor="kernel",
+                        notify_chief=False,
+                    )
+            except Exception:
+                pass
         for session in sessions:
             self.kernel.stop_reserved_session(session)
         return goal
@@ -1033,12 +1069,18 @@ class GoalEngine:
             charter = WORKER_CHARTER
             if job_snap is not None:
                 repo = job_snap.get("repo")
-                wt_strategy = str(job_snap.get("worktree") or ("inherit_goal" if repo else "none")).strip().lower()
+                wt_strategy = normalize_worktree_strategy(str(job_snap.get("worktree") or ""), has_repo=bool(repo))
                 use_wt = bool(repo) and wt_strategy in ("inherit_goal", "new_child")
                 if wt_strategy == "existing_path":
                     existing = str(job_snap.get("worktree_path") or job_snap.get("workspace") or "").strip()
                     if existing:
                         work_dir = os.path.abspath(os.path.expanduser(existing))
+                    elif repo:
+                        expanded_repo = os.path.abspath(os.path.expanduser(str(repo)))
+                        if os.path.isdir(expanded_repo):
+                            work_dir = expanded_repo
+                    if not os.path.isdir(work_dir):
+                        raise ValueError(f"Existing worktree path does not exist: {work_dir}")
                 with self.kernel._worktree_lock if use_wt else nullcontext():
                     if use_wt:
                         if wt_strategy == "new_child":
@@ -1065,7 +1107,12 @@ class GoalEngine:
                         self.store.upsert_session(session)
             else:
                 self._integrate_workers(gid, session)
-                solo = not self.kernel.config.workers and not getattr(self.kernel.config, "profiles", None)
+                enabled_agents = self.kernel.worker_pool.registry.list_enabled(self.kernel.config)
+                solo = bool(getattr(self.kernel.config, "solo_mode", False)) or (
+                    not self.kernel.config.workers
+                    and not getattr(self.kernel.config, "profiles", None)
+                    and not enabled_agents
+                )
                 charter = SOLO_CHARTER if solo else CHARTER
                 with self.kernel._worktree_lock if solo else nullcontext():
                     if solo:
@@ -1199,9 +1246,7 @@ class GoalEngine:
                     worker=raw_worker,
                 )
                 repo = str(task.get("repo") or "").strip()
-                worktree_strategy = str(task.get("worktree") or ("inherit_goal" if repo else "none")).strip().lower()
-                if worktree_strategy not in VALID_WORKTREE_STRATEGIES:
-                    raise ValueError(f"Invalid worktree strategy: {worktree_strategy}")
+                worktree_strategy = normalize_worktree_strategy(str(task.get("worktree") or ""), has_repo=bool(repo))
                 prompt_text = required_text(task, "prompt")
                 raw_title = str(task.get("title") or "").strip() or " ".join(prompt_text.split())[:60]
                 branch = str(task.get("branch") or "").strip()

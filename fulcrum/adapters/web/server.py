@@ -443,6 +443,7 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                     keep_open=bool(body.get("keep_open", False)),
                     permission_mode=str(body.get("permission_mode") or ""),
                     system_prompt=str(body.get("system_prompt") or ""),
+                    allow_zero_static_workers=not bool(getattr(k.config, "solo_mode", False)),
                 )
                 self._send_json(res)
                 return

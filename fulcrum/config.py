@@ -432,6 +432,7 @@ class FulcrumConfig:
     agents: Dict[str, AgentCliConfig] = field(default_factory=dict)
     execution: ExecutionConfig = field(default_factory=ExecutionConfig)
     profiles: Dict[str, WorkerProfileConfig] = field(default_factory=dict)
+    solo_mode: bool = False
 
     @property
     def can_detect_native(self) -> bool:

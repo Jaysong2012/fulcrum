@@ -345,8 +345,6 @@ class MobileFlow(unittest.TestCase):
         self.wait(lambda: self.sent["feishu"] == [msg.text])
 
     def test_mobile_status_and_workers_show_agents_budget_and_dynamic_instances(self):
-        from fulcrum.core.runtime import WorkerInstance, _PoolHandle
-
         # Bind WeChat owner channel (handling core-only environments without optional qrcode package)
         try:
             import qrcode  # noqa: F401
@@ -358,20 +356,17 @@ class MobileFlow(unittest.TestCase):
         self.web("/wechat/bind", {})
         self.wait(lambda: self.wx.status()["bound"])
 
-        # Seed a live keep_open dynamic instance in WorkerPool to verify /workers and /status formatting
-        inst = WorkerInstance(
-            instance_id="wrk_mobile_demo1",
+        # Spawn a real keep_open dynamic instance via WorkerPool.spawn() to verify /workers and /status
+        inst = self.kernel.worker_pool.spawn(
             agent_id="gemini",
             model="gemini-2.5-pro",
-            status="running",
             keep_open=True,
+            instance_id="wrk_mobile_demo1",
             task_id="task-mobile-1",
             workspace=self.kernel.config.workspace_root,
+            prompt="",
         )
-        adapter = self.kernel.worker_pool.registry.require("gemini")
-        handle = _PoolHandle(inst, adapter, self.kernel.config.tasks_dir)
-        with self.kernel.worker_pool._lock:
-            self.kernel.worker_pool._handles[inst.instance_id] = handle
+        self.assertEqual(inst.instance_id, "wrk_mobile_demo1")
 
         self.message("wechat", "w-cmd-1", "/workers")
         self.wait(lambda: any("wrk_mobile_demo1" in text for text in self.sent["wechat"]))
@@ -379,7 +374,7 @@ class MobileFlow(unittest.TestCase):
         self.assertIn("并发预算", workers_reply)
         self.assertIn("gemini", workers_reply)
         self.assertIn("gemini-2.5-pro", workers_reply)
-        self.assertIn("running", workers_reply)
+        self.assertIn("idle", workers_reply)
         self.assertIn("keep_open", workers_reply)
         self.assertIn("claude", workers_reply)
         self.assertIn("codex", workers_reply)

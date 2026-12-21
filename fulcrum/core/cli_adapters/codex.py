@@ -141,7 +141,9 @@ class CodexAdapter(AgentCliAdapter):
                 )
             kind = event.get("type")
             if kind in ("turn.failed", "error"):
-                detail = str(event.get("message") or (event.get("error") or {}).get("message") or kind)[:120]
+                err_obj = event.get("error")
+                err_msg = err_obj.get("message") if isinstance(err_obj, dict) else err_obj
+                detail = str(event.get("message") or err_msg or kind)[:120]
                 return ProbeResult(agent_id=self.id, ok=False, binary=resolved, detail=detail, latency_ms=elapsed_ms)
             if kind == "item.completed":
                 item = event.get("item") or {}
@@ -278,7 +280,9 @@ class CodexAdapter(AgentCliAdapter):
             return events
 
         if etype in ("error", "turn.failed"):
-            msg = str(ev.get("message") or (ev.get("error") or {}).get("message") or ev)[:400]
+            err_obj = ev.get("error")
+            err_msg = err_obj.get("message") if isinstance(err_obj, dict) else err_obj
+            msg = str(ev.get("message") or err_msg or ev)[:400]
             events.append(
                 StreamEvent(
                     seat_id=seat_id,

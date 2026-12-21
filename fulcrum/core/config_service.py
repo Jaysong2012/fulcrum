@@ -17,6 +17,7 @@ from fulcrum.config import (
     WorkerProfileConfig,
     build_workers_by_count,
     config_from_dict,
+    legacy_provider_name,
     normalize_agent_id,
     persist_config,
     run_preflight_checks,
@@ -262,14 +263,15 @@ class ConfigService:
                         else "auto"
                     )
                 self._close_seat_sessions(removed)
-                if removed:
-                    for rid in removed:
-                        k.runtime.stop_seat(rid)
                 k._drain_pending_dispatches()
                 k.goals.wake.set()
                 self._publish_config_events()
             k.decisions.log_l1(title="更新内核配置", action=summary, reason="负责人在助理对话中提出修改")
-            return ("配置已保存，正在重新加载服务：" if restart else "配置已保存，新任务将使用以下设置：") + "\n" + summary
+            result_msg = ("配置已保存，正在重新加载服务：" if restart else "配置已保存，新任务将使用以下设置：") + "\n" + summary
+        if not restart and removed:
+            for rid in removed:
+                k.runtime.stop_seat(rid)
+        return result_msg
 
     def resolve_config_decision(self, item, change, *, private=None, **answer):
         k = self.kernel
@@ -454,6 +456,16 @@ class ConfigService:
                     cfg.profiles.pop(rid, None)
                 if execution is None:
                     cfg.execution.max_concurrent_workers = max(1, len(cfg.workers))
+            if worker_count is not None and int(worker_count) == 0 and execution is None and agents is None and profiles is None:
+                cfg.solo_mode = True
+            elif (
+                (worker_count is not None and int(worker_count) > 0)
+                or (isinstance(workers, list) and len(cfg.workers) > 0)
+                or isinstance(execution, dict)
+                or isinstance(agents, dict)
+                or (isinstance(profiles, dict) and len(profiles) > 0)
+            ):
+                cfg.solo_mode = False
             if runtime_provider is not None and runtime_provider.strip() and (
                 not isinstance(execution, dict) or "default_agent" not in execution
             ):
@@ -522,8 +534,11 @@ class ConfigService:
                     if eff and not re.fullmatch(r"[a-z0-9_-]{1,32}", eff):
                         raise ValueError(f"Invalid effort for profile {pid}")
                     ag = normalize_agent_id(str(item.get("agent", prev.agent if prev else "") or ""))
-                    if ag and ag in cfg.agents and not cfg.agents[ag].enabled:
-                        raise ValueError(f"Profile {pid} references disabled agent: {ag}")
+                    if ag:
+                        if ag not in cfg.agents:
+                            raise ValueError(f"Profile {pid} references unknown agent: {ag}")
+                        if not cfg.agents[ag].enabled:
+                            raise ValueError(f"Profile {pid} references disabled agent: {ag}")
                     new_profiles[pid] = WorkerProfileConfig(
                         id=pid,
                         agent=ag,
@@ -553,6 +568,8 @@ class ConfigService:
                     if not cfg.agents[da].enabled:
                         raise ValueError(f"Disabled execution.default_agent: {da}")
                     cfg.execution.default_agent = da
+                    if da in ("claude", "codex") and not (runtime_provider and runtime_provider.strip()):
+                        cfg.runtime["provider"] = legacy_provider_name(da)
                 if "idle_warm_sec" in execution and execution["idle_warm_sec"] is not None:
                     val = execution["idle_warm_sec"]
                     if type(val) is bool or not isinstance(val, int) or val < 0:
@@ -605,11 +622,6 @@ class ConfigService:
             self._sync_worker_pool(cfg)
             k.worktrees = WorktreeManager(cfg.workspace_root, cfg.worktrees_root)
             self._close_seat_sessions(removed)
-            if removed:
-                for rid in removed:
-                    k.runtime.stop_seat(rid)
-            k._drain_pending_dispatches()
-            k.goals.wake.set()
             k.decisions.log_l1(
                 title="更新内核配置",
                 action=(
@@ -618,4 +630,10 @@ class ConfigService:
                 ),
                 reason="负责人在设置页面保存配置",
             )
-            return self._publish_config_events()
+            pf = self._publish_config_events()
+        if removed:
+            for rid in removed:
+                k.runtime.stop_seat(rid)
+        k._drain_pending_dispatches()
+        k.goals.wake.set()
+        return pf

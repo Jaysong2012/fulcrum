@@ -101,11 +101,13 @@ class GeminiCliAdapter(AgentCliAdapter):
             obj = json.loads(text_out)
             if isinstance(obj, dict):
                 if obj.get("error") or obj.get("is_error"):
+                    err_obj = obj.get("error")
+                    err_msg = err_obj.get("message") if isinstance(err_obj, dict) else err_obj
                     return ProbeResult(
                         agent_id=self.id,
                         ok=False,
                         binary=resolved,
-                        detail=str(obj.get("error") or obj.get("result") or "probe error")[:120],
+                        detail=str(err_msg or obj.get("result") or "probe error")[:120],
                         latency_ms=elapsed_ms,
                     )
                 reply = str(obj.get("response") or obj.get("result") or obj.get("text") or "")
@@ -218,7 +220,9 @@ class GeminiCliAdapter(AgentCliAdapter):
         if not etype and ("response" in ev or "result" in ev):
             sid = str(ev.get("session_id") or "")
             if ev.get("error") or ev.get("is_error"):
-                msg = str(ev.get("error") or ev.get("result") or "Gemini error")
+                err_obj = ev.get("error")
+                err_msg = err_obj.get("message") if isinstance(err_obj, dict) else err_obj
+                msg = str(err_msg or ev.get("result") or "Gemini error")
                 return [
                     StreamEvent(
                         seat_id=seat_id,
@@ -323,7 +327,9 @@ class GeminiCliAdapter(AgentCliAdapter):
         if etype == "result":
             status = str(ev.get("status") or "success").lower()
             is_err = status not in ("success", "ok", "") or bool(ev.get("is_error")) or bool(ev.get("error"))
-            txt = str(ev.get("response") or ev.get("result") or ev.get("error") or "").strip()
+            err_obj = ev.get("error")
+            err_msg = err_obj.get("message") if isinstance(err_obj, dict) else err_obj
+            txt = str(ev.get("response") or ev.get("result") or err_msg or "").strip()
             return [
                 StreamEvent(
                     seat_id=seat_id,
@@ -341,7 +347,9 @@ class GeminiCliAdapter(AgentCliAdapter):
             ]
 
         if etype == "error":
-            msg = str(ev.get("message") or (ev.get("error") or {}).get("message") or ev.get("error") or ev)[:400]
+            err_obj = ev.get("error")
+            err_msg = err_obj.get("message") if isinstance(err_obj, dict) else err_obj
+            msg = str(ev.get("message") or err_msg or ev)[:400]
             return [
                 StreamEvent(
                     seat_id=seat_id,
@@ -397,13 +405,16 @@ class GeminiCliAdapter(AgentCliAdapter):
         elif full_texts:
             assembled = "\n".join(full_texts) if plain_text_only else "\n\n".join(full_texts)
 
-        is_error = bool(failures)
         turn_completed = has_done or (plain_text_only and bool(assembled))
+        if not plain_text_only and not turn_completed and not failures:
+            failures.append("Gemini stream ended before result event")
+        is_error = bool(failures) or (not plain_text_only and not turn_completed)
+        err_detail = "\n".join(failures) if is_error else ""
         return TurnOutcome(
-            text=assembled if not is_error else (assembled or "\n".join(failures)),
+            text=assembled if not is_error else (assembled or err_detail),
             is_error=is_error,
             session_id=session_id,
-            error_detail="\n".join(failures) if is_error else "",
+            error_detail=err_detail,
             used_tool=used_tool,
             turn_completed=turn_completed,
         )

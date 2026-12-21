@@ -18,6 +18,7 @@ from fulcrum.config import (
     config_from_dict,
     default_config_dict,
     gateway_base_url,
+    legacy_provider_name,
     local_web_host,
     normalize_agent_id,
     provider_for_protocols,
@@ -320,7 +321,11 @@ def prepare_changes(cfg, changes, private=None):
                 if path == "execution.default_agent" and isinstance(value, str):
                     value = normalize_agent_id(value)
                 current[name] = value
-                if path == "execution.idle_warm_sec" and "runtime.idle_warm_sec" not in changes:
+                if path == "execution.default_agent" and "runtime.provider" not in changes and value in ("claude", "codex"):
+                    doc["runtime"]["provider"] = legacy_provider_name(value)
+                elif path == "runtime.provider" and "execution.default_agent" not in changes and isinstance(value, str):
+                    doc["execution"]["default_agent"] = normalize_agent_id(value)
+                elif path == "execution.idle_warm_sec" and "runtime.idle_warm_sec" not in changes:
                     doc["runtime"]["idle_warm_sec"] = value
                 elif path == "runtime.idle_warm_sec" and "execution.idle_warm_sec" not in changes:
                     doc["execution"]["idle_warm_sec"] = value
@@ -388,8 +393,11 @@ def prepare_changes(cfg, changes, private=None):
             raise ValueError(f"角色预设 {pid} 的权限模式无效：{prof.permission_mode}")
         if prof.effort and not re.fullmatch(r"[a-z0-9_-]{1,32}", prof.effort):
             raise ValueError(f"角色预设 {pid} 的 effort 无效：{prof.effort}")
-        if prof.agent and prof.agent in after.agents and not after.agents[prof.agent].enabled:
-            raise ValueError(f"角色预设 {pid} 引用的 Agent 已禁用：{prof.agent}")
+        if prof.agent:
+            if prof.agent not in after.agents:
+                raise ValueError(f"角色预设 {pid} 引用了未知 Agent：{prof.agent}")
+            if not after.agents[prof.agent].enabled:
+                raise ValueError(f"角色预设 {pid} 引用的 Agent 已禁用：{prof.agent}")
         if prof.system_prompt_file and protected_paths and check_protected_file_path(prof.system_prompt_file, protected_paths):
             raise ValueError("受保护的文件不能用作角色预设提示词。")
         if prof.gateway_id and prof.gateway_id not in after.gateways:

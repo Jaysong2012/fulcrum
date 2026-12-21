@@ -44,7 +44,11 @@ class ToolPermissions:
     def request(self, did, session, cwd, tool, inputs, respond):
         k = self.kernel
         with k._dispatch_lock:
-            if k._closing or not k.is_session_active(session):
+            active = k.is_session_active(session)
+            if not active and session.instance_id and hasattr(k, "worker_pool"):
+                pool_inst = k.worker_pool.get_instance(session.instance_id)
+                active = bool(pool_inst and pool_inst.status in ("starting", "running"))
+            if k._closing or not active:
                 respond(False)
                 return
             source, channel = session.source_adapter, session.channel_id

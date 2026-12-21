@@ -286,6 +286,16 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
                     return True
         return False
 
+    def _stop_live_handle(self, h: _LiveHandle) -> None:
+        self._cancel_permissions(h)
+        proc: Optional[subprocess.Popen] = None
+        with h.lock:
+            h.aborted = True
+            h.done_ev.set()
+            proc = h.proc
+        if proc:
+            kill_process_group(proc.pid)
+
     def stop_seat(self, seat_id: str) -> bool:
         with self._lock:
             matches = self._matching_handles_locked(seat_id)
@@ -295,13 +305,23 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
             if not h:
                 continue
             stopped = True
-            self._cancel_permissions(h)
-            with h.lock:
-                h.aborted = True
-                h.done_ev.set()
-                if h.proc:
-                    kill_process_group(h.proc.pid)
+            self._stop_live_handle(h)
         return stopped
+
+    def set_keep_open(self, key: str, enabled: bool) -> bool:
+        with self._lock:
+            handles = [h for _, h in self._matching_handles_locked(key)]
+        updated = False
+        idle_warm_sec = int(self.config.runtime.get("idle_warm_sec", 300))
+        for h in handles:
+            with h.lock:
+                h.session.keep_open = bool(enabled)
+                if not enabled:
+                    h.idle_since = awake_clock()
+                    if h.inflight_turns == 0 and idle_warm_sec <= 0:
+                        self._close_stdin_unlocked(h)
+                updated = True
+        return updated
 
     def shutdown(self) -> None:
         with self._lock:
@@ -321,19 +341,25 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
         on_complete: Callable[[SessionRecord, str, bool], None],
     ) -> str:
         slot = session.execution_slot
+        handles_to_stop: List[_LiveHandle] = []
+        reused_mode = ""
         with self._lock:
             if session.source_adapter == "kernel" and seat.is_chief and slot not in self._handles:
                 planners = [h for h in self._handles.values() if h.session.source_adapter == "kernel" and h.seat.is_chief]
                 idle = [h for h in planners if h.session.status == "warm_standby" and not h.inflight_turns]
                 if len(planners) >= 4 and idle:
-                    self.stop_seat(min(idle, key=lambda h: h.idle_since).session.execution_slot)
+                    victim_slot = min(idle, key=lambda h: h.idle_since).session.execution_slot
+                    victim = self._handles.pop(victim_slot, None)
+                    if victim:
+                        handles_to_stop.append(victim)
             existing = self._handles.get(slot)
+            existing_key = slot
             if existing is None and session.conversational:
                 # Reuse warm process for the same conversation task_id even if instance_id rotated
                 for k, h in list(self._handles.items()):
                     if h.session.task_id == session.task_id and h.session.session_id == session.session_id:
                         existing = h
-                        slot = k
+                        existing_key = k
                         break
             if existing and existing.proc and existing.proc.poll() is None:
                 if (existing.session.task_id == session.task_id and existing.session.session_id == session.session_id
@@ -349,12 +375,22 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
                             mode = "live_inject"
                         if not existing.done_ev.is_set() and self._write_stdin_unlocked(existing, payload_txt):
                             existing.session = session
+                            if existing_key != slot:
+                                self._handles[slot] = self._handles.pop(existing_key)
                             existing.on_event = on_event
                             existing.on_complete = on_complete
                             existing.last_user_prompt = prompt
                             existing.inflight_turns += 1
-                            return mode
-                self.stop_seat(slot)
+                            reused_mode = mode
+                if not reused_mode:
+                    popped = self._handles.pop(existing_key, None)
+                    if popped:
+                        handles_to_stop.append(popped)
+
+        for h in handles_to_stop:
+            self._stop_live_handle(h)
+        if reused_mode:
+            return reused_mode
 
         run_dir = os.path.join(self.config.tasks_dir, session.task_id)
         os.makedirs(run_dir, mode=0o700, exist_ok=True)
@@ -523,7 +559,7 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
                         kill_process_group(h.proc.pid)
                         break
                     continue
-                if now - h.idle_since >= idle_warm_sec:
+                if h.session.keep_open is not True and (idle_warm_sec <= 0 or now - h.idle_since >= idle_warm_sec):
                     self._close_stdin_unlocked(h)
                     break
             if now - last_gw_check >= 5.0 and not h.seat.gateway_id:
@@ -616,7 +652,11 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
         finally:
             with self._lock:
                 if self._handles.get(h.session.execution_slot) is h:
-                    self._handles.pop(h.session.execution_slot)
+                    self._handles.pop(h.session.execution_slot, None)
+                else:
+                    for k, v in list(self._handles.items()):
+                        if v is h:
+                            self._handles.pop(k, None)
 
     def _read_handle(self, h: _LiveHandle, stderr_reader: threading.Thread, stderr_path: str) -> None:
         transcript_path = os.path.join(h.run_dir, "stream.jsonl")
@@ -741,9 +781,13 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
                             max_mb = float(self.config.runtime.get("max_session_mb", 4.0))
                             max_turns = int(self.config.runtime.get("max_turns", 35))
                             can_warm = (
-                                (h.session.conversational or (h.seat.is_chief and h.session.source_adapter == "kernel"))
+                                (
+                                    h.session.keep_open
+                                    or h.session.conversational
+                                    or (h.seat.is_chief and h.session.source_adapter == "kernel")
+                                )
                                 and not is_err
-                                and int(self.config.runtime.get("idle_warm_sec", 300)) > 0
+                                and (h.session.keep_open or int(self.config.runtime.get("idle_warm_sec", 300)) > 0)
                                 and claude_session_size_mb(h.cwd, h.session.session_id) < max_mb
                                 and h.session.turn_count < max_turns
                             )
@@ -925,6 +969,7 @@ class CodexRuntime(BaseAgentRuntime):
             for s in slots:
                 self._aborted[s] = True
                 self._queues[s].clear()
+                self._last_charter.pop(s, None)
                 p = self._procs.pop(s, None)
                 if p:
                     procs.append(p)
@@ -1027,7 +1072,7 @@ class CodexRuntime(BaseAgentRuntime):
         configured_bin = str(self.config.runtime.get("codex_bin") or "codex")
         codex_bin = detect_codex_binary(configured_bin) or configured_bin
         # A resumed thread may predate this daemon or an edit to the seat's prompt file.
-        previous = self._last_charter.pop(seat.id, None)
+        previous = self._last_charter.pop(session.execution_slot, None)
         include_charter = (not use_resume) or (previous != (session.session_id, system_prompt))
         agent_cfg = (getattr(self.config, "agents", None) or {}).get("codex")
         plan = self.adapter.build_launch(
@@ -1174,7 +1219,9 @@ class CodexRuntime(BaseAgentRuntime):
                             )
                     elif etype in ("error", "turn.failed"):
                         had_failure_event = True
-                        msg = str(ev.get("message") or (ev.get("error") or {}).get("message") or ev)[:400]
+                        err_obj = ev.get("error")
+                        err_msg = err_obj.get("message") if isinstance(err_obj, dict) else err_obj
+                        msg = str(ev.get("message") or err_msg or ev)[:400]
                         failure_messages.append(self._scrub(msg))
             try:
                 rc = proc.wait(timeout=int(self.config.runtime.get("timeout_sec", 1800)))
@@ -1262,7 +1309,7 @@ class CodexRuntime(BaseAgentRuntime):
 
         session.turn_count += 1
         session.status = "done"
-        self._last_charter[seat.id] = (session.session_id, system_prompt)
+        self._last_charter[session.execution_slot] = (session.session_id, system_prompt)
         final_text = "\n\n".join(agent_messages) if agent_messages else "(completed with no text output)"
         if seat.is_chief and agent_messages:
             final_text = agent_messages[-1]
@@ -1314,6 +1361,7 @@ class _PoolHandle:
         preferred_gateway: str = "",
         is_chief: bool = False,
         seat_name: str = "",
+        session: Optional[SessionRecord] = None,
     ) -> None:
         self.instance = instance
         self.adapter = adapter
@@ -1323,6 +1371,8 @@ class _PoolHandle:
         self.preferred_gateway = preferred_gateway
         self.is_chief = is_chief
         self.seat_name = seat_name or instance.profile_id or instance.agent_id
+        self.session = session
+        self.cwd = instance.workspace
         self.lock = threading.RLock()
         self.proc: Optional[subprocess.Popen] = None
         self.settings_dir: Optional[tempfile.TemporaryDirectory] = None
@@ -1376,11 +1426,13 @@ class WorkerPool:
         max_concurrent_workers: Optional[int] = None,
         idle_warm_sec: Optional[int] = None,
         auto_release: Optional[bool] = None,
+        on_slot_freed: Optional[Callable[[], None]] = None,
     ) -> None:
         self.config = config
         self.gateway = gateway_manager
         self.registry = registry or create_default_registry()
         self.tool_permissions = tool_permissions
+        self.on_slot_freed = on_slot_freed
         exec_cfg = getattr(config, "execution", None)
         self._max_concurrent_override = (
             max(1, int(max_concurrent_workers)) if max_concurrent_workers is not None else None
@@ -1398,6 +1450,24 @@ class WorkerPool:
         )
         self._handles: Dict[str, _PoolHandle] = {}
         self._lock = threading.RLock()
+
+    def _notify_slot_freed(self) -> None:
+        cb = self.on_slot_freed
+        if callable(cb):
+            try:
+                cb()
+            except Exception:
+                pass
+
+    def _has_external_pending_permissions(self, instance_id: str) -> bool:
+        if self.tool_permissions:
+            checker = getattr(self.tool_permissions, "has_pending_for_dispatch", None)
+            if callable(checker) and checker(instance_id):
+                return True
+        return False
+
+    def _active_count_unlocked(self) -> int:
+        return sum(1 for h in self._handles.values() if self._is_handle_active_unlocked(h))
 
     @property
     def max_concurrent_workers(self) -> int:
@@ -1491,10 +1561,56 @@ class WorkerPool:
             out.append(inst)
         return out
 
-    def _evict_one_reclaimable_unlocked(self) -> bool:
-        """Reclaims the oldest non-keep_open, permission-free idle/warm_standby slot when at capacity."""
-        candidates: List[_PoolHandle] = []
+    def _try_claim_reclaimable_handle(
+        self,
+        h: _PoolHandle,
+        *,
+        final_status: str,
+        now_ts: Optional[float] = None,
+        min_idle_sec: Optional[float] = None,
+        allowed_statuses: Tuple[str, ...] = ("warm_standby", "idle"),
+    ) -> Tuple[bool, Optional[subprocess.Popen]]:
+        """
+        Atomically verifies reclaim eligibility and transitions the handle to `final_status`
+        under `h.lock`, returning `(claimed, proc)` so blocking termination and external
+        permission callbacks always run outside `WorkerPool._lock` and `h.lock`.
+        """
+        if self._has_external_pending_permissions(h.instance.instance_id):
+            return False, None
+        with h.lock:
+            st = h.instance.status
+            if st not in allowed_statuses:
+                return False, None
+            if h.inflight_turns > 0:
+                return False, None
+            if h.instance.keep_open or h.pending_permissions:
+                return False, None
+            if min_idle_sec is not None:
+                check_now = time.time() if now_ts is None else float(now_ts)
+                if check_now - h.instance.last_active_at < float(min_idle_sec):
+                    return False, None
+            h.aborted = True
+            h.queue.clear()
+            h.done_ev.set()
+            h.inflight_turns = 0
+            h.instance.status = final_status
+            h.instance.last_active_at = time.time()
+            proc = h.proc
+            h.turn_done_ev.set()
+            return True, proc
+
+    def _finalize_terminated_handle(self, h: _PoolHandle, proc: Optional[subprocess.Popen]) -> None:
+        """Executes external permission expiry and process termination outside all pool/handle locks."""
+        self._cancel_handle_permissions(h)
+        if proc is not None and proc.poll() is None:
+            kill_process_group(proc.pid)
+        h.cleanup_settings_dir()
+
+    def _collect_eviction_candidates_locked(self, *, exclude_id: str = "") -> List[_PoolHandle]:
+        candidates: List[Tuple[float, _PoolHandle]] = []
         for h in self._handles.values():
+            if exclude_id and h.instance.instance_id == exclude_id:
+                continue
             with h.lock:
                 if (
                     h.instance.status in ("warm_standby", "idle")
@@ -1502,12 +1618,25 @@ class WorkerPool:
                     and not h.instance.keep_open
                     and not h.pending_permissions
                 ):
-                    candidates.append(h)
-        if not candidates:
-            return False
-        victim = min(candidates, key=lambda h: h.instance.last_active_at)
-        self._terminate_handle(victim, final_status="released" if self.auto_release else "done")
-        return True
+                    candidates.append((h.instance.last_active_at, h))
+        candidates.sort(key=lambda item: item[0])
+        return [h for _, h in candidates]
+
+    def reclaim_one_idle(self, *, exclude_id: str = "") -> bool:
+        """Reclaims the oldest non-keep_open, permission-free idle/warm_standby slot outside `self._lock`."""
+        with self._lock:
+            candidates = self._collect_eviction_candidates_locked(exclude_id=exclude_id)
+        final_status = "released" if self.auto_release else "done"
+        for victim in candidates:
+            claimed, proc = self._try_claim_reclaimable_handle(
+                victim,
+                final_status=final_status,
+                allowed_statuses=("warm_standby", "idle"),
+            )
+            if claimed:
+                self._finalize_terminated_handle(victim, proc)
+                return True
+        return False
 
     def spawn(
         self,
@@ -1529,6 +1658,7 @@ class WorkerPool:
         extra_env: Optional[Dict[str, str]] = None,
         is_chief: bool = False,
         seat_name: str = "",
+        session: Optional[SessionRecord] = None,
         on_event: Optional[Callable[[StreamEvent], None]] = None,
         on_complete: Optional[Callable[[WorkerInstance, TurnOutcome], None]] = None,
     ) -> WorkerInstance:
@@ -1591,17 +1721,38 @@ class WorkerPool:
             preferred_gateway=eff_gateway,
             is_chief=is_chief,
             seat_name=seat_name or (profile.name if profile and profile.name else ""),
+            session=session,
         )
 
-        with self._lock:
-            if iid in self._handles and self._is_handle_active_unlocked(self._handles[iid]):
-                raise ValueError(f"Worker instance already active: {iid}")
-            while self.active_count() >= self.max_concurrent_workers:
-                if not self._evict_one_reclaimable_unlocked():
-                    raise WorkerCapacityError(
-                        f"WorkerPool capacity reached ({self.max_concurrent_workers} active workers)"
-                    )
-            self._handles[iid] = handle
+        while True:
+            with self._lock:
+                if iid in self._handles and self._is_handle_active_unlocked(self._handles[iid]):
+                    raise ValueError(f"Worker instance already active: {iid}")
+                if self._active_count_unlocked() < self.max_concurrent_workers:
+                    self._handles[iid] = handle
+                    break
+                candidates = self._collect_eviction_candidates_locked(exclude_id=iid)
+
+            if not candidates:
+                raise WorkerCapacityError(
+                    f"WorkerPool capacity reached ({self.max_concurrent_workers} active workers)"
+                )
+            evicted = False
+            final_status = "released" if self.auto_release else "done"
+            for victim in candidates:
+                claimed, proc = self._try_claim_reclaimable_handle(
+                    victim,
+                    final_status=final_status,
+                    allowed_statuses=("warm_standby", "idle"),
+                )
+                if claimed:
+                    self._finalize_terminated_handle(victim, proc)
+                    evicted = True
+                    break
+            if not evicted:
+                raise WorkerCapacityError(
+                    f"WorkerPool capacity reached ({self.max_concurrent_workers} active workers)"
+                )
 
         if prompt:
             try:
@@ -1611,6 +1762,7 @@ class WorkerPool:
                     handle.instance.status = "failed"
                     handle.inflight_turns = 0
                     handle.turn_done_ev.set()
+                self._notify_slot_freed()
                 raise
         return instance
 
@@ -1622,36 +1774,74 @@ class WorkerPool:
         on_event: Optional[Callable[[StreamEvent], None]] = None,
         on_complete: Optional[Callable[[WorkerInstance, TurnOutcome], None]] = None,
     ) -> str:
-        with self._lock:
-            h = self._handles.get(instance_id)
-        if not h:
-            raise KeyError(f"Unknown worker instance: {instance_id}")
-        with h.lock:
-            if h.instance.status in ("released", "stopped"):
-                raise ValueError(f"Cannot send to {h.instance.status} worker instance: {instance_id}")
-            h.instance.last_active_at = time.time()
-            # Persistent stdin streaming adapter (e.g., Claude Code)
-            if h.adapter.capabilities.supports_stream_stdin and h.proc and h.proc.poll() is None and not h.done_ev.is_set():
-                was_idle = h.inflight_turns == 0
-                payload = prompt if was_idle else f"[Live follow-up injected during active turn]:\n{prompt}"
-                if self._write_handle_stdin_unlocked(h, payload):
-                    if on_event is not None:
-                        h.on_event = on_event
-                    if on_complete is not None:
-                        h.on_complete = on_complete
-                    if was_idle:
-                        h.batch_start = awake_clock()
-                    h.inflight_turns += 1
-                    h.turn_done_ev.clear()
-                    h.instance.status = "running"
-                    return "warm_wakeup" if was_idle else "live_inject"
+        while True:
+            with self._lock:
+                h = self._handles.get(instance_id)
+                if not h:
+                    raise KeyError(f"Unknown worker instance: {instance_id}")
+                with h.lock:
+                    if h.instance.status in ("released", "stopped"):
+                        raise ValueError(f"Cannot send to {h.instance.status} worker instance: {instance_id}")
+                    h.instance.last_active_at = time.time()
+                    # Persistent stdin streaming adapter (e.g., Claude Code)
+                    if h.adapter.capabilities.supports_stream_stdin and h.proc and h.proc.poll() is None and not h.done_ev.is_set():
+                        was_idle = h.inflight_turns == 0
+                        payload = prompt if was_idle else f"[Live follow-up injected during active turn]:\n{prompt}"
+                        if self._write_handle_stdin_unlocked(h, payload):
+                            if on_event is not None:
+                                h.on_event = on_event
+                            if on_complete is not None:
+                                h.on_complete = on_complete
+                            if was_idle:
+                                h.batch_start = awake_clock()
+                            h.inflight_turns += 1
+                            h.turn_done_ev.clear()
+                            h.instance.status = "running"
+                            return "warm_wakeup" if was_idle else "live_inject"
 
-            # Single-turn adapter: serialize turns on the same instance via FIFO queue
-            if not h.adapter.capabilities.supports_stream_stdin and h.inflight_turns > 0:
-                h.queue.append((prompt, on_event, on_complete))
-                return "queued"
+                    # Single-turn adapter: serialize turns on the same instance via FIFO queue
+                    if not h.adapter.capabilities.supports_stream_stdin and h.inflight_turns > 0:
+                        h.queue.append((prompt, on_event, on_complete))
+                        return "queued"
 
-        return self._dispatch_turn(h, prompt, on_event=on_event, on_complete=on_complete)
+                    already_active = self._is_handle_active_unlocked(h)
+                    if already_active or self._active_count_unlocked() < self.max_concurrent_workers:
+                        h.instance.status = "starting"
+                        h.instance.last_active_at = time.time()
+                        break
+
+                candidates = self._collect_eviction_candidates_locked(exclude_id=instance_id)
+
+            if not candidates:
+                raise WorkerCapacityError(
+                    f"WorkerPool capacity reached ({self.max_concurrent_workers} active workers)"
+                )
+            evicted = False
+            final_status = "released" if self.auto_release else "done"
+            for victim in candidates:
+                claimed, proc = self._try_claim_reclaimable_handle(
+                    victim,
+                    final_status=final_status,
+                    allowed_statuses=("warm_standby", "idle"),
+                )
+                if claimed:
+                    self._finalize_terminated_handle(victim, proc)
+                    evicted = True
+                    break
+            if not evicted:
+                raise WorkerCapacityError(
+                    f"WorkerPool capacity reached ({self.max_concurrent_workers} active workers)"
+                )
+
+        try:
+            return self._dispatch_turn(h, prompt, on_event=on_event, on_complete=on_complete)
+        except Exception:
+            with h.lock:
+                h.instance.status = "failed"
+                h.inflight_turns = 0
+                h.turn_done_ev.set()
+            self._notify_slot_freed()
+            raise
 
     def read(self, instance_id: str, *, since: int = 0, include_events: bool = True) -> Dict[str, Any]:
         with self._lock:
@@ -1685,6 +1875,7 @@ class WorkerPool:
             h = self._handles.get(instance_id)
         if not h:
             raise KeyError(f"Unknown worker instance: {instance_id}")
+        notify = False
         with h.lock:
             if h.instance.status == "released":
                 raise ValueError(f"Cannot modify keep_open on released instance: {instance_id}")
@@ -1692,7 +1883,26 @@ class WorkerPool:
             h.instance.last_active_at = time.time()
             if not enabled:
                 h.idle_since = awake_clock()
-            return h.instance
+                if h.inflight_turns == 0 and not h.pending_permissions:
+                    if h.instance.status == "idle" and h.instance.turn_count > 0 and (h.proc is None or h.proc.poll() is not None):
+                        h.instance.status = "done"
+                    elif (
+                        h.instance.status == "warm_standby"
+                        and self.idle_warm_sec <= 0
+                        and h.proc is not None
+                        and h.proc.stdin
+                        and not h.proc.stdin.closed
+                    ):
+                        h.done_ev.set()
+                        try:
+                            h.proc.stdin.close()
+                        except Exception:
+                            pass
+                notify = True
+            inst = h.instance
+        if notify:
+            self._notify_slot_freed()
+        return inst
 
     def stop(self, instance_id: str) -> bool:
         with self._lock:
@@ -1700,6 +1910,7 @@ class WorkerPool:
         if not h:
             return False
         self._terminate_handle(h, final_status="stopped")
+        self._notify_slot_freed()
         return True
 
     def release(self, instance_id: str) -> bool:
@@ -1710,6 +1921,7 @@ class WorkerPool:
         with h.lock:
             h.instance.keep_open = False
         self._terminate_handle(h, final_status="released")
+        self._notify_slot_freed()
         return True
 
     def reap_idle(
@@ -1724,23 +1936,20 @@ class WorkerPool:
         reclaimed: List[str] = []
         with self._lock:
             handles = list(self._handles.values())
+        final_status = "released" if self.auto_release else "stopped"
         for h in handles:
-            if self.has_pending_permissions(h.instance.instance_id):
-                continue
-            should_reap = False
-            with h.lock:
-                st = h.instance.status
-                if st in ("released", "stopped", "starting", "running"):
-                    continue
-                if h.inflight_turns > 0:
-                    continue
-                if h.instance.keep_open or h.pending_permissions:
-                    continue
-                if now_ts - h.instance.last_active_at >= threshold:
-                    should_reap = True
-            if should_reap:
-                self._terminate_handle(h, final_status="released" if self.auto_release else "stopped")
+            claimed, proc = self._try_claim_reclaimable_handle(
+                h,
+                final_status=final_status,
+                now_ts=now_ts,
+                min_idle_sec=threshold,
+                allowed_statuses=("warm_standby", "idle", "done", "failed"),
+            )
+            if claimed:
+                self._finalize_terminated_handle(h, proc)
                 reclaimed.append(h.instance.instance_id)
+        if reclaimed:
+            self._notify_slot_freed()
         return reclaimed
 
     def shutdown(self) -> None:
@@ -1765,7 +1974,6 @@ class WorkerPool:
                 expire_task(h.instance.task_id)
 
     def _terminate_handle(self, h: _PoolHandle, *, final_status: str) -> None:
-        self._cancel_handle_permissions(h)
         proc: Optional[subprocess.Popen] = None
         with h.lock:
             h.aborted = True
@@ -1776,9 +1984,7 @@ class WorkerPool:
             h.instance.last_active_at = time.time()
             proc = h.proc
             h.turn_done_ev.set()
-        if proc is not None and proc.poll() is None:
-            kill_process_group(proc.pid)
-        h.cleanup_settings_dir()
+        self._finalize_terminated_handle(h, proc)
 
     def _write_handle_stdin_unlocked(self, h: _PoolHandle, content: str) -> bool:
         if not h.proc or not h.proc.stdin or h.proc.stdin.closed or h.proc.poll() is not None:
@@ -1840,6 +2046,18 @@ class WorkerPool:
                 if gw_profile:
                     gw_slot = gw_profile.id
                     gw_model = gw_profile.model
+
+        # Always materialize Claude settings (including L3 PreToolUse hook & safe allowlist) even without GatewayManager
+        if adapter.id == "claude" and not settings_path:
+            h.cleanup_settings_dir()
+            h.settings_dir = tempfile.TemporaryDirectory(prefix="pool-settings-", dir=h.run_dir)
+            settings_path = ClaudeCodeAdapter().materialize_settings(
+                h.settings_dir.name,
+                config=self.config,
+                permission_mode=inst.permission_mode,
+                l3_guardrails=bool(self.config.runtime.get("l3_guardrails", True)),
+                readable_reports=self.config.reports_dir if h.is_chief else "",
+            )
 
         binary = self.registry.configured_binary(adapter.id, config=self.config)
         merged_extra_env = dict(self.config.runtime.get("extra_env") or {})
@@ -1935,6 +2153,7 @@ class WorkerPool:
 
         with h.lock:
             h.proc = proc
+            h.cwd = plan.cwd
         stderr_reader = capture_stderr(proc, stderr_path, self._scrub)
         if plan.stdin_payload is not None:
             with h.lock:
@@ -2001,6 +2220,93 @@ class WorkerPool:
         if cb:
             cb(scrubbed)
 
+    def _session_for_handle(self, h: _PoolHandle) -> SessionRecord:
+        if h.session is not None:
+            return h.session
+        inst = h.instance
+        chief_id = self.config.chief.id if getattr(self.config, "chief", None) else "chief"
+        return SessionRecord(
+            task_id=inst.task_id or inst.instance_id,
+            seat_id=inst.profile_id or inst.agent_id,
+            seat_name=h.seat_name or inst.profile_id or inst.agent_id,
+            session_id=inst.session_id,
+            title=inst.profile_id or f"{inst.agent_id} instance",
+            source_adapter="web",
+            channel_id=f"web:{chief_id}",
+            status=inst.status,
+            conversational=False,
+            instance_id=inst.instance_id,
+            agent_id=inst.agent_id,
+            model=inst.model,
+            effort=inst.effort,
+            keep_open=inst.keep_open,
+            profile_id=inst.profile_id,
+        )
+
+    def _handle_control_request(self, h: _PoolHandle, proc: subprocess.Popen, event: Dict[str, Any]) -> None:
+        req = event.get("request") or {}
+        rid = event.get("request_id")
+        if not isinstance(rid, str) or not isinstance(req, dict):
+            return
+        inputs = req.get("input")
+        tool = req.get("tool_name")
+        did = new_id("tool")
+        with h.lock:
+            if rid in h.pending_permissions:
+                return
+            if not h.pending_permissions:
+                h.permission_wait_start = awake_clock()
+            h.pending_permissions[rid] = did
+
+        def respond(allow: bool, message: str = "负责人拒绝了这一次工具调用。") -> bool:
+            with h.lock:
+                if h.finish_permission(rid) != did:
+                    return False
+                if h.aborted or h.done_ev.is_set() or proc.poll() is not None or not proc.stdin or proc.stdin.closed:
+                    return False
+                answer = (
+                    {"behavior": "allow", "updatedInput": inputs}
+                    if allow
+                    else {"behavior": "deny", "message": message}
+                )
+                frame = {
+                    "type": "control_response",
+                    "response": {
+                        "subtype": "success",
+                        "request_id": rid,
+                        "response": answer,
+                    },
+                }
+                try:
+                    proc.stdin.write(json.dumps(frame, ensure_ascii=False) + "\n")
+                    proc.stdin.flush()
+                    return True
+                except (OSError, ValueError):
+                    return False
+
+        if (
+            req.get("subtype") != "can_use_tool"
+            or not isinstance(inputs, dict)
+            or not isinstance(tool, str)
+            or not self.tool_permissions
+            or h.instance.permission_mode not in ("safe", "managed")
+        ):
+            respond(False, "当前席位不支持此工具请求。")
+            return
+        cwd = h.cwd or h.instance.workspace
+        if self.config.runtime.get("l3_guardrails", True):
+            hit = check_tool_invocation(
+                tool,
+                inputs,
+                collect_protected_paths(self.config),
+                cwd=cwd,
+                readable_reports=self.config.reports_dir if h.is_chief else "",
+            )
+            if hit:
+                respond(False, f"L3 guardrail blocked: {hit[0]}")
+                return
+        self.tool_permissions.request(did, self._session_for_handle(h), cwd, tool, inputs, respond)
+
     def _persistent_reader_loop(
         self,
         h: _PoolHandle,
@@ -2009,7 +2315,11 @@ class WorkerPool:
         stderr_path: str,
     ) -> None:
         transcript_path = os.path.join(h.run_dir, "stream.jsonl")
+        guard_enabled = bool(self.config.runtime.get("l3_guardrails", True)) and not h.adapter.capabilities.supports_pretool_hook
+        protected_paths = collect_protected_paths(self.config) if guard_enabled else []
         turn_events: List[StreamEvent] = []
+        l3_blocked: Optional[Tuple[str, str]] = None
+        stop_reading = False
         try:
             assert proc.stdout is not None
             with stream_transcript(transcript_path) as append_transcript:
@@ -2025,9 +2335,38 @@ class WorkerPool:
                         detail = ev.detail or {}
                         if detail.get("session_id"):
                             h.instance.session_id = str(detail["session_id"])
+                        if detail.get("control_type") == "control_request":
+                            self._handle_control_request(h, proc, detail.get("raw_event") or {})
+                            continue
                         if detail.get("control_type") == "control_cancel_request" and isinstance(detail.get("request_id"), str):
                             self._cancel_handle_permissions(h, detail["request_id"])
                             continue
+                        if guard_enabled and ev.kind == "tool_use":
+                            tool_name = str(detail.get("tool") or "tool")
+                            tool_input = detail.get("input") or detail.get("item") or {"command": detail.get("command") or ""}
+                            hit = check_tool_invocation(
+                                tool_name,
+                                tool_input if isinstance(tool_input, dict) else {"command": str(tool_input)},
+                                protected_paths=protected_paths,
+                                cwd=h.cwd or h.instance.workspace,
+                                readable_reports=self.config.reports_dir if h.is_chief else "",
+                            )
+                            if hit:
+                                l3_blocked = hit
+                                self._record_event(
+                                    h,
+                                    StreamEvent(
+                                        seat_id=h.instance.instance_id,
+                                        seat_name=h.seat_name,
+                                        task_id=h.instance.task_id,
+                                        kind="l3_blocked",
+                                        summary=f"L3 guardrail blocked `{hit[0]}`: {self._scrub(hit[1])}",
+                                        detail={"rule_id": hit[0], "snippet": self._scrub(hit[1])},
+                                    ),
+                                )
+                                kill_process_group(proc.pid)
+                                stop_reading = True
+                                break
                         turn_events.append(ev)
                         self._record_event(h, ev)
                         if ev.kind in ("done", "error") and "raw_event" in detail:
@@ -2073,7 +2412,10 @@ class WorkerPool:
                                                 proc.stdin.close()
                                             except Exception:
                                                 pass
+                                        stop_reading = True
                                         break
+                    if stop_reading:
+                        break
         finally:
             h.done_ev.set()
             self._cancel_handle_permissions(h)
@@ -2097,25 +2439,50 @@ class WorkerPool:
                 pass
             h.cleanup_settings_dir()
             undelivered = False
+            slot_freed = False
             cb = None
+            outcome_to_send: Optional[TurnOutcome] = None
             with h.lock:
                 if h.proc is proc:
                     h.proc = None
                 if not h.aborted and h.inflight_turns > 0:
                     undelivered = True
                     h.inflight_turns = 0
-                    rc = proc.returncode if proc.returncode is not None else -1
-                    err_tail = self._scrub(stderr_tail(stderr_path, 800)) or f"Agent exited with code {rc}"
-                    h.instance.status = "failed"
-                    h.instance.last_error = err_tail
+                    if l3_blocked:
+                        rule_id, snippet = l3_blocked
+                        msg = (
+                            f"🛑 [L3 Guardrail Blocked: {rule_id}]\n"
+                            f"CLI reported a prohibited operation: `{self._scrub(snippet)}`. Execution stopped."
+                        )
+                        h.instance.status = "failed"
+                        h.instance.last_error = msg
+                        outcome_to_send = TurnOutcome(
+                            text=msg, is_error=True, error_detail=msg, used_tool=True, turn_completed=False
+                        )
+                    else:
+                        rc = proc.returncode if proc.returncode is not None else -1
+                        err_tail = self._scrub(stderr_tail(stderr_path, 800)) or f"Agent exited with code {rc}"
+                        h.instance.status = "failed"
+                        h.instance.last_error = err_tail
+                        outcome_to_send = TurnOutcome(
+                            text=err_tail, is_error=True, error_detail=err_tail, turn_completed=False
+                        )
                     h.instance.last_active_at = time.time()
                     cb = h.on_complete
                     h.turn_done_ev.set()
+                    if not h.instance.keep_open:
+                        slot_freed = True
                 elif not h.aborted and h.instance.status == "warm_standby":
                     h.instance.status = "idle" if h.instance.keep_open else "done"
                     h.turn_done_ev.set()
-            if undelivered and cb:
-                cb(h.instance, TurnOutcome(text=h.instance.last_error, is_error=True, error_detail=h.instance.last_error, turn_completed=False))
+                    if not h.instance.keep_open:
+                        slot_freed = True
+                elif not h.aborted and h.instance.status in ("done", "failed") and not h.instance.keep_open:
+                    slot_freed = True
+            if undelivered and cb and outcome_to_send is not None:
+                cb(h.instance, outcome_to_send)
+            if slot_freed:
+                self._notify_slot_freed()
 
     def _single_turn_drain_loop(self, h: _PoolHandle, prompt: str, use_resume: bool) -> None:
         cur_prompt = prompt
@@ -2267,8 +2634,11 @@ class WorkerPool:
                 h.instance.last_active_at = time.time()
                 cb = h.on_complete
                 h.turn_done_ev.set()
+                freed = not h.instance.keep_open
             if cb and not h.aborted:
                 cb(h.instance, TurnOutcome(text=err_msg, is_error=True, error_detail=err_msg, turn_completed=False))
+            if freed:
+                self._notify_slot_freed()
             return
         finally:
             if watchdog is not None:
@@ -2327,10 +2697,13 @@ class WorkerPool:
                 h.instance.last_error = ""
                 h.instance.status = "idle" if h.instance.keep_open else "done"
             cb = h.on_complete
+            freed = (not h.queue) and (not h.instance.keep_open)
             if not h.queue:
                 h.turn_done_ev.set()
         if cb:
             cb(h.instance, outcome)
+        if freed:
+            self._notify_slot_freed()
 
 
 class CompositeRuntime(BaseAgentRuntime):
@@ -2366,11 +2739,25 @@ class CompositeRuntime(BaseAgentRuntime):
         )
         self.pool = WorkerPool(config, gateway_manager, self.registry)
         self._seat_instances: Dict[str, str] = {}
+        self._slot_meta: Dict[str, Tuple[str, str]] = {}
         self._seat_lock = threading.RLock()
 
     def set_tool_permissions(self, tool_permissions: Any) -> None:
         self.claude.tool_permissions = tool_permissions
         self.pool.tool_permissions = tool_permissions
+
+    def set_keep_open(self, key: str, enabled: bool) -> bool:
+        return self.claude.set_keep_open(key, enabled)
+
+    def _matching_pool_slots_locked(self, key: str) -> List[str]:
+        if key in self._seat_instances:
+            return [key]
+        return [
+            slot
+            for slot, iid in self._seat_instances.items()
+            if iid == key
+            or (slot in self._slot_meta and (self._slot_meta[slot][0] == key or self._slot_meta[slot][1] == key))
+        ]
 
     def _for_seat(self, seat: AgentSeatConfig) -> Optional[BaseAgentRuntime]:
         provider = effective_runtime_provider(self.config, seat)
@@ -2454,6 +2841,7 @@ class CompositeRuntime(BaseAgentRuntime):
             instance_id=session.instance_id or "",
             is_chief=seat.is_chief,
             seat_name=seat.name,
+            session=session,
             on_event=bridge_event,
             on_complete=bridge_complete,
         )
@@ -2461,6 +2849,7 @@ class CompositeRuntime(BaseAgentRuntime):
             session.instance_id = inst.instance_id
         with self._seat_lock:
             self._seat_instances[slot] = inst.instance_id
+            self._slot_meta[slot] = (seat.id, session.task_id)
         return "resume" if session.initialized and session.session_id else "spawn"
 
     def stop_seat(self, seat_id: str) -> bool:
@@ -2468,29 +2857,38 @@ class CompositeRuntime(BaseAgentRuntime):
         b = self.codex.stop_seat(seat_id)
         c = False
         with self._seat_lock:
-            iid = self._seat_instances.pop(seat_id, None)
-        if iid:
-            c = self.pool.stop(iid)
+            slots = self._matching_pool_slots_locked(seat_id)
+            iids: List[str] = []
+            for slot in slots:
+                iid = self._seat_instances.pop(slot, None)
+                self._slot_meta.pop(slot, None)
+                if iid:
+                    iids.append(iid)
+        for iid in iids:
+            if self.pool.stop(iid):
+                c = True
         return a or b or c
 
     def is_seat_busy(self, seat_id: str) -> bool:
         if self.claude.is_seat_busy(seat_id) or self.codex.is_seat_busy(seat_id):
             return True
         with self._seat_lock:
-            iid = self._seat_instances.get(seat_id)
-        if iid:
+            iids = [self._seat_instances[s] for s in self._matching_pool_slots_locked(seat_id)]
+        for iid in iids:
             inst = self.pool.get_instance(iid)
-            return bool(inst and inst.status in ("starting", "running"))
+            if inst and inst.status in ("starting", "running"):
+                return True
         return False
 
     def is_seat_warm(self, seat_id: str) -> bool:
         if self.claude.is_seat_warm(seat_id) or self.codex.is_seat_warm(seat_id):
             return True
         with self._seat_lock:
-            iid = self._seat_instances.get(seat_id)
-        if iid:
+            iids = [self._seat_instances[s] for s in self._matching_pool_slots_locked(seat_id)]
+        for iid in iids:
             inst = self.pool.get_instance(iid)
-            return bool(inst and inst.status == "warm_standby")
+            if inst and inst.status == "warm_standby":
+                return True
         return False
 
     def shutdown(self) -> None:

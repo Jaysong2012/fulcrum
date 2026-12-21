@@ -22,7 +22,7 @@ from fulcrum.core.config_service import ConfigService
 from fulcrum.core.decision import DecisionCenter
 from fulcrum.core.event_bus import EventBus
 from fulcrum.core.gateway import GatewayManager
-from fulcrum.core.goals import GoalEngine, parse_chief_chat_action
+from fulcrum.core.goals import GoalEngine, normalize_worktree_strategy, parse_chief_chat_action
 from fulcrum.core.guardrails import (
     check_protected_file_path,
     collect_protected_paths,
@@ -116,6 +116,7 @@ class FulcrumKernel:
         elif isinstance(self.runtime, ClaudeCodeRuntime):
             self.runtime.tool_permissions = self.tool_permissions
         self.worker_pool.tool_permissions = self.tool_permissions
+        self.worker_pool.on_slot_freed = self._on_worker_slot_freed
         self.config_service = ConfigService(self)
         self.goals = GoalEngine(self)
 
@@ -123,6 +124,12 @@ class FulcrumKernel:
         self.event_bus.subscribe_callback("decision.created", self._broadcast_decision)
         self.event_bus.subscribe_callback("decision.resolved", self._broadcast_decision)
         self.event_bus.subscribe_callback("audit.created", self._broadcast_audit)
+
+    def _on_worker_slot_freed(self) -> None:
+        if self._closing:
+            return
+        self._drain_pending_dispatches()
+        self.goals.wake.set()
 
     # ── Adapter Lifecycle ─────────────────────────────────────────────────────
 
@@ -629,8 +636,18 @@ class FulcrumKernel:
         allow_zero_static_workers: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """Dispatches an isolated non-conversational worker task, queuing smoothly at concurrency budget."""
+        wt_strategy = normalize_worktree_strategy(worktree, has_repo=bool(repo))
         has_dynamic_args = bool(agent or model or effort or profile or worktree or workspace or keep_open)
-        allow_zero = bool(allow_zero_static_workers) or has_dynamic_args or bool(self.config.profiles)
+        has_enabled_agents = bool(self.worker_pool.registry.list_enabled(self.config))
+        is_solo = bool(getattr(self.config, "solo_mode", False))
+        if allow_zero_static_workers is None:
+            allow_zero = has_dynamic_args or bool(self.config.profiles) or (has_enabled_agents and not is_solo)
+        else:
+            allow_zero = bool(allow_zero_static_workers) or has_dynamic_args or bool(self.config.profiles)
+
+        # Reclaim an idle non-keep_open pool slot outside _dispatch_lock if currently at budget
+        if self.active_worker_count() >= self.max_concurrent_workers():
+            self.worker_pool.reclaim_one_idle()
 
         with self._dispatch_lock:
             if self._closing:
@@ -648,6 +665,14 @@ class FulcrumKernel:
                 permission_mode=permission_mode,
                 system_prompt=system_prompt,
             )
+            if wt_strategy == "existing_path":
+                existing_dir = spec["workspace"]
+                if repo and not workspace:
+                    expanded_repo = os.path.abspath(os.path.expanduser(repo))
+                    if os.path.isdir(expanded_repo):
+                        existing_dir = expanded_repo
+                if not os.path.isdir(existing_dir):
+                    raise ValueError(f"Existing worktree path does not exist: {existing_dir}")
             tid = _slugify(task_id) if task_id else f"{_slugify(title)[:22]}-{uuid.uuid4().hex[:10]}"
             if self.store.get_session(tid):
                 return {"ok": False, "error": "task_id_already_exists", "task_id": tid}
@@ -696,7 +721,8 @@ class FulcrumKernel:
                     "prompt": prompt,
                     "repo": repo,
                     "branch": branch,
-                    "worktree": worktree,
+                    "worktree": wt_strategy,
+                    "workspace_explicit": bool(workspace),
                     "seat_qkey": seat_qkey,
                 }
                 self._pending_dispatches.append(entry)
@@ -723,7 +749,16 @@ class FulcrumKernel:
             if seat_qkey:
                 self._active_by_queue[seat_qkey] = rec
 
-        return self._launch_dispatched_task(seat, spec, rec, prompt, repo=repo, branch=branch, worktree=worktree)
+        return self._launch_dispatched_task(
+            seat,
+            spec,
+            rec,
+            prompt,
+            repo=repo,
+            branch=branch,
+            worktree=wt_strategy,
+            workspace_explicit=bool(workspace),
+        )
 
     def _launch_dispatched_task(
         self,
@@ -735,10 +770,20 @@ class FulcrumKernel:
         repo: str = "",
         branch: str = "",
         worktree: str = "",
+        workspace_explicit: bool = False,
     ) -> Dict[str, Any]:
         work_dir = spec["workspace"]
-        wt_strategy = (worktree or ("inherit_goal" if repo else "none")).strip().lower()
-        if repo and wt_strategy != "none":
+        wt_strategy = normalize_worktree_strategy(worktree, has_repo=bool(repo))
+        if wt_strategy == "existing_path":
+            if repo and not workspace_explicit:
+                expanded_repo = os.path.abspath(os.path.expanduser(repo))
+                if os.path.isdir(expanded_repo):
+                    work_dir = expanded_repo
+            if not os.path.isdir(work_dir):
+                err_msg = f"Existing worktree path does not exist: {work_dir}"
+                self.abort_reserved_goal_turn(seat.id, rec, err_msg)
+                raise ValueError(err_msg)
+        elif repo and wt_strategy in ("inherit_goal", "new_child"):
             try:
                 with self._worktree_lock:
                     rpath, wt_path, br = self.worktrees_for(seat, work_dir).prepare(rec.task_id, repo, branch)
@@ -756,6 +801,14 @@ class FulcrumKernel:
         return self._run_session(seat, rec, prompt, work_dir=work_dir)
 
     def _drain_pending_dispatches(self) -> None:
+        while not self._closing:
+            with self._dispatch_lock:
+                need_slot = bool(self._pending_dispatches) and self.active_worker_count() >= self.max_concurrent_workers()
+            if not need_slot:
+                break
+            if not self.worker_pool.reclaim_one_idle():
+                break
+
         to_launch: List[Dict[str, Any]] = []
         with self._dispatch_lock:
             if self._closing or not self._pending_dispatches:
@@ -798,6 +851,7 @@ class FulcrumKernel:
                 repo=entry.get("repo") or "",
                 branch=entry.get("branch") or "",
                 worktree=entry.get("worktree") or "",
+                workspace_explicit=bool(entry.get("workspace_explicit", False)),
             )
         except Exception as exc:
             self.abort_reserved_goal_turn(entry["seat"].id, entry["session"], str(exc))
@@ -1078,7 +1132,8 @@ class FulcrumKernel:
             goal_cb = self._goal_callbacks.pop(session.task_id, None)
         self._drain_pending_dispatches()
         self.goals.wake.set()
-        self.event_bus.publish("seat.updated", self.seat_snapshot(seat_id))
+        if self.config.get_seat(seat_id):
+            self.event_bus.publish("seat.updated", self.seat_snapshot(seat_id))
         if goal_cb:
             goal_cb(error_text, True)
 
@@ -1859,7 +1914,8 @@ class FulcrumKernel:
             raise KeyError(f"Unknown worker instance: {instance_id}")
 
         target_iid = pool_inst.instance_id if pool_inst is not None else (rec.instance_id if rec else instance_id)
-        goal_id = ""
+        planner_goal_id = ""
+        worker_goal_cb = None
         with self._dispatch_lock:
             # Remove from pending dispatch queue if queued
             if self._pending_dispatches:
@@ -1877,11 +1933,14 @@ class FulcrumKernel:
                 self._pending_dispatches = kept
 
             if rec is not None and rec.source_adapter == "kernel" and rec.channel_id and self.is_session_active(rec):
-                goal_id = rec.channel_id
+                if rec.task_id == "assistant-" + rec.channel_id:
+                    planner_goal_id = rec.channel_id
+                else:
+                    worker_goal_cb = self._goal_callbacks.pop(rec.task_id, None)
 
-        if goal_id:
+        if planner_goal_id:
             try:
-                self.goals.pause(goal_id)
+                self.goals.pause(planner_goal_id)
             except ValueError:
                 pass
 
@@ -1905,6 +1964,9 @@ class FulcrumKernel:
         if target_iid:
             self.worker_pool.stop(target_iid)
 
+        if worker_goal_cb is not None:
+            worker_goal_cb("Stopped by owner", True)
+
         self._drain_pending_dispatches()
         self.goals.wake.set()
         pool_after, rec_after = self._find_instance_records(target_iid or instance_id)
@@ -1923,8 +1985,8 @@ class FulcrumKernel:
         self.stop_instance(target_iid or instance_id)
         if target_iid:
             self.worker_pool.release(target_iid)
+        pool_after, rec_after = self._find_instance_records(target_iid or instance_id)
         with self._dispatch_lock:
-            pool_after, rec_after = self._find_instance_records(target_iid or instance_id)
             if rec_after is not None:
                 rec_after.keep_open = False
                 rec_after.sticky_closed = True
@@ -1953,6 +2015,12 @@ class FulcrumKernel:
                 rec.keep_open = bool(enabled)
                 rec.updated_at = time.time()
                 self.store.upsert_session(rec)
+            setter = getattr(self.runtime, "set_keep_open", None)
+            if callable(setter):
+                setter(rec.execution_slot, bool(enabled))
+        if not enabled:
+            self._drain_pending_dispatches()
+            self.goals.wake.set()
         item = self._session_to_instance_dict(rec, pool_inst)
         self.event_bus.publish("instance.updated", item)
         self.event_bus.publish("fleet.updated", self.fleet_snapshot())
