@@ -1,22 +1,27 @@
 {
+  "node_name": "local-workstation",
+  "workspace_root": "~/workspace",
   "agents": {
     "claude": {
       "enabled": true,
       "bin": "claude",
       "default_model": "",
-      "gateway_protocols": ["messages"]
+      "gateway_protocols": ["messages"],
+      "extra_args": []
     },
     "codex": {
       "enabled": true,
       "bin": "codex",
       "default_model": "",
-      "gateway_protocols": ["responses"]
+      "gateway_protocols": ["responses"],
+      "extra_args": []
     },
     "gemini": {
       "enabled": true,
       "bin": "gemini",
       "default_model": "",
-      "gateway_protocols": []
+      "gateway_protocols": [],
+      "extra_args": []
     }
   },
   "execution": {
@@ -39,11 +44,21 @@
     "pool": [
       {
         "id": "primary",
+        "label": "Primary Gateway",
         "protocols": ["messages"],
         "model": "claude-sonnet-4-5",
         "base_url": "https://api.anthropic.com",
-        "api_key": "${ANTHROPIC_API_KEY}"
+        "api_key": "${ANTHROPIC_API_KEY}",
+        "enabled": true
       }
     ]
+  },
+  "adapters": {
+    "web": {
+      "enabled": true,
+      "host": "127.0.0.1",
+      "port": 7788,
+      "auth_token": ""
+    }
   }
 }

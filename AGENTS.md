@@ -7,36 +7,51 @@
 
 ## 产品定位
 
-Fulcrum 的 Agent Kernel 让用户把目标委托给助理（配置中的 `fleet.chief`）。助理管理任务全程，在授权范围内自行分派、协调、决策和跟进。已有事实和用户标准足以决定时，助理直接办理。影响结果的取舍、核实后仍有的关键疑点、用户尚未接受的风险或保留的决定，交回用户拍板。遇到明确禁令就停止该动作，禁止换工具、换席位或用签批绕过。用户可以随时询问进度。
+Fulcrum 是单工作站 Agent Kernel，采用 **Coordinator（`fleet.chief`）+ 动态多 Agent CLI 实例池（`WorkerPool`）+ 可选角色预设（`profiles`）** 架构。用户把目标、资料与授权边界委托给个人助理，助理在 `execution.max_concurrent_workers` 并发预算内按需拉起并编排本机多类编程 CLI（内置 Claude Code、OpenAI Codex、Google Gemini CLI，并支持自定义 `AgentCliAdapter` 插件），自行分派、协调、核验和跟进。
 
-Web 仅监听本机回环地址，用于配置、直接聊天和查看执行记录。手机通过微信扫码或飞书机器人绑定接入，微信、飞书适配器只接收已绑定负责人的文字私聊。配置就绪后，Web 的默认入口是与个人助理的对话。用户用自然语言交代目标和补充要求，侧栏的“执行记录”供按需查看过程。席位可独立设置提示词和工作目录。委托内的工单结果保存在执行记录中，助理负责处理。状态和权限边界见 [助理内核设计与能力盘点](docs/ASSISTANT_KERNEL.zh-CN.md)。
+已有事实和用户标准足以决定时，助理直接办理；影响结果的取舍、核实后仍有的关键疑点、用户尚未接受的风险或保留的决定，交回用户拍板（支持 `goal` 委托级、`task` 任务级非阻塞 Gate 与 `tool` 原生工具授权三种 L2 Scope）。遇到明确禁令或 L3 护栏就停止该动作，禁止换工具、换 CLI 引擎或用签批绕过。
+
+Web 仅监听本机回环地址，提供 5 个视图（**助理对话**、**执行记录**、**动态实例**、**决策与授权**、**设置**）；手机通过微信扫码或飞书机器人绑定接入，仅接收已绑定负责人的文字私聊。完整状态机、协议与安全边界见 [助理内核设计与能力盘点](docs/ASSISTANT_KERNEL.zh-CN.md) 与 [架构设计](docs/ARCHITECTURE.md)。
 
 ## 从哪里改起
 
-Fulcrum 用 Python 3.9+ 标准库编排本地 Claude Code 和 Codex CLI。Web 控制台和其他消息渠道共用同一个内核。
+Fulcrum 仅依赖 Python 3.9+ 标准库即可编排本机异构 Agent CLI。Web 控制台、CLI、微信与飞书共享同一个内核与 SQLite WAL 状态库。
 
 | 改动涉及 | 入口与约定 |
 | --- | --- |
-| CLI 与配置 | 子命令在 `fulcrum/cli.py`。配置的默认值、加载和保存逻辑在 `fulcrum/config.py`，仓库中的配置示例是 `config.example.json`。 |
-| 调度与会话 | `fulcrum/core/orchestrator.py` 负责消息路由和任务分派，`fulcrum/core/runtime.py` 管理 CLI 子进程与会话。修改排队或恢复逻辑时，检查同一席位上不同渠道的对话及后台工单是否仍然隔离。 |
-| 持久化与事件 | `fulcrum/core/store.py` 将状态写入 SQLite，`fulcrum/core/event_bus.py` 分发进程内事件。 |
-| Web 控制台 | HTTP API 和 SSE 在 `fulcrum/adapters/web/server.py`。页面、脚本和样式在同目录的 `static/` 下，修改后可直接刷新页面查看，无需前端构建。 |
-| 新消息渠道 | 实现 `fulcrum/adapters/base.py` 的 `ChannelAdapter`，示例见 `examples/custom_adapter_example.py`。渠道特有的消息格式在适配器中转换，内核使用 `fulcrum/core/types.py` 中的公共类型。 |
+| CLI 与配置加载 | 子命令入口在 `fulcrum/cli.py`（`init` / `setup` / `doctor` / `serve` / `status` / `todo` / `agents` / `worker` / `goal` / `dispatch` / `worktree` / `worktree-clean` / `decision` / `gateway`）。配置 schema、环境变量展开、旧版 `fleet.workers` 无损迁移与 `0600` 持久化在 `fulcrum/config.py`，示例配置在 `config.example.json`。 |
+| 配置变更与热更新 | `fulcrum/core/config_service.py` 统一掌管 Quick Setup、Web 设置表单、网关 CRUD 与自然语言配置写入，严格遵循 `_setup_lock -> _dispatch_lock -> gateway._lock` 锁序。`fulcrum/core/config_changes.py` 负责字段路径校验、脱敏与敏感变更 L2 审批协议。 |
+| CLI 适配器 SPI 与注册表 | `fulcrum/core/cli_adapters/`：`base.py` 定义 `AgentCliAdapter`、`AgentCapabilities`、`LaunchSpec`/`LaunchPlan`/`TurnOutcome`；`registry.py` 实现线程安全 `AgentCliRegistry` 与并发探活；`claude.py`、`codex.py`、`gemini.py` 为内置适配器实现。接入新 CLI 只需实现 SPI 并注册。 |
+| 调度、动态实例池与委托 | `fulcrum/core/orchestrator.py` 负责按 `(source_adapter, channel_id)` 独立排队、并发预算排队与任务分发；`fulcrum/core/runtime.py` 实现 `WorkerPool` / `WorkerInstance` 生命周期、`keep_open` 与空闲回收保护及会话复用；`fulcrum/core/goals.py` 负责多批次 Goal 规划、四种 `worktree` 策略与任务级非阻塞 Gate（`create_task_gate`）。 |
+| 聊天斜杠命令 | `fulcrum/core/commands.py` 实现 0-token 斜杠命令（`/status`、`/workers`、`/agents`、`/goal`、`/goals`、`/todo`、`/approve`、`/reject`、`/gateway`、`/stop`、`/new`）与 Markdown 状态格式化。 |
+| 治理、网关与工作树 | `fulcrum/core/decision.py`（L1/L2 三级 Scope 治理）、`fulcrum/core/guardrails.py`（L3 规则、Claude `PreToolUse` Hook 与非 Hook CLI 流式拦截）、`fulcrum/core/tool_permissions.py`（stdio 工具权限卡）、`fulcrum/core/gateway.py`（有序 N-Gateway 容灾与伪 200 限流识别）、`fulcrum/core/worktree.py`（隔离工作树与快照回并）。 |
+| 持久化与事件总线 | `fulcrum/core/store.py` 使用 SQLite WAL 持久化，并在启动时通过 `_migrate_schema_locked` 幂等追加增量列（`sessions` 的 `instance_id`/`agent_id`/`model`/`effort`/`keep_open`/`profile_id` 与 `decisions` 的 `scope`/`dispatch_id`）。`fulcrum/core/event_bus.py` 分发进程内实时事件。 |
+| Web 控制台 | HTTP API 与 SSE 在 `fulcrum/adapters/web/server.py`（含 `/api/agents`、`/api/instances`、`/api/instances/<id>/{stop,release,keep-open}`、`/api/dispatch`）。页面、脚本和样式在同目录 `static/` 下，修改后直接刷新浏览器生效，无需前端构建。 |
+| 消息渠道与插件 | 实现 `fulcrum/adapters/base.py` 的 `ChannelAdapter`（内置 `wechat.py`、`feishu.py`，示例见 `examples/custom_adapter_example.py`）。内核使用 `fulcrum/core/types.py` 的公共类型。 |
+
+修改排队、并发回收或锁相关逻辑时，务必验证：
+1. 不同渠道（Web / 微信 / 飞书）的对话队列相互隔离，且不与后台动态 Worker 互相阻塞；
+2. 锁顺序不违背 `_setup_lock -> _dispatch_lock -> gateway._lock`，Git worktree 与子进程拉起/终止不持有内核调度锁；
+3. `keep_open=True` 或存在未决工具授权的实例不会被 `reclaim_one_idle()` / `reap_idle()` 误回收。
 
 ## 运行与验证
 
-在仓库根目录执行以下命令即可使用源码。
+在仓库根目录执行以下命令即可运行与验证：
 
 ```sh
-python3 -m fulcrum --help                          # 查看 CLI 命令
-python3 -m fulcrum doctor                          # 检查本机配置和运行环境
-python3 -m fulcrum serve                           # 启动控制台，默认 http://127.0.0.1:7788
-python3 -m unittest discover -s tests -p 'test_gateway.py'  # 只验证网关逻辑
-python3 -m unittest discover -s tests              # 运行全套测试
+python3 -m fulcrum --help                                              # 查看 CLI 命令
+python3 -m fulcrum doctor                                              # 检查本机配置与运行环境
+python3 -m fulcrum agents list                                         # 查看已注册 Agent CLI 适配器
+python3 -m fulcrum serve                                               # 启动控制台，默认 http://127.0.0.1:7788
+python3 -m unittest discover -s tests -p 'test_cli_adapters.py' -v     # 验证 CLI 适配器 SPI 与注册表
+python3 -m unittest discover -s tests -p 'test_worker_pool.py' -v      # 验证 WorkerPool 预算、keep_open 与回收
+python3 -m unittest discover -s tests -p 'test_dynamic_dispatch.py' -v # 验证动态派发、工作树策略与任务级 Gate
+python3 -m unittest discover -s tests -p 'test_review_regressions.py' -v # 验证并发锁、stdio 权限与回归用例
+python3 -m unittest discover -s tests                                  # 运行全套测试（共 16 个测试模块）
 ```
 
-涉及子进程、跨渠道排队或会话恢复时，参考 `tests/test_end_to_end_scenarios.py`。它用临时目录和模拟 CLI 脚本覆盖真实子进程交互，可以在没有模型密钥的环境中验证。
+涉及真实子进程、跨渠道排队、多 CLI / 第三方自定义 CLI 或会话恢复时，参考 `tests/test_end_to_end_scenarios.py` 与 `tests/test_dynamic_dispatch.py`；它们使用临时目录与模拟 CLI 脚本验证真实进程交互，无需模型密钥即可运行。
 
 ## 本地配置
 
-配置路径按 `--config`、`FULCRUM_CONFIG`、已有的 `./config.json`、`~/.fulcrum/config.json` 的顺序选取。修改配置保存逻辑时，保留网关密钥的 `${ENV_VAR}` 占位符和配置文件的 `0600` 权限。真实密钥和运行数据库只保存在本机。
+配置路径按 `--config`、`FULCRUM_CONFIG`、已有的 `./config.json`、`~/.fulcrum/config.json` 的顺序选取。修改配置保存逻辑时，保留网关密钥的 `${ENV_VAR}` 占位符和配置文件的 `0600` 权限，并确保旧版 `fleet.workers` 配置继续兼容迁移。真实密钥和运行数据库只保存在本机。

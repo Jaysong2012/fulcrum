@@ -2,109 +2,172 @@
 
 ## 核心定位与设计判断
 
-Fulcrum 是在用户电脑上运行的个人助理内核。用户把目标、资料和授权范围交给助理，完成工作所需的工具和账号来自这台电脑上的 Claude Code 或 Codex。
+Fulcrum 是在用户工作站上运行的个人助理内核。用户把目标、资料和授权范围交给助理（配置中的 `fleet.chief`），助理不再受限于固定的静态工作席位，而是通过**动态多 Agent CLI 实例池（`WorkerPool`）**按需拉起本机各类编程 CLI（Claude Code、OpenAI Codex、Google Gemini CLI，或自定义 `AgentCliAdapter` 插件）完成工作。
 
-1. **助理在委托范围内有决策权。** 它负责判断和执行，也负责分派、跟进、核对交付和处理可恢复的失败。需要用户拍板的事项由内核送回原对话，答复后接着处理同一份委托。
-2. **BYO-CLI + BYO-Gateway，不重造底座轮子**：直接将本机 Claude Code 和 Codex CLI 作为执行核心调度，复用其原生工具链、Prompt Cache 与系统沙箱；同时在内核层提供有序多网关池，吸收真实生产环境中的限流、整点配额墙、伪造 HTTP 200 限流横幅与异构模型混跑问题。
-3. **单核多端，状态归内核，交互归渠道**：任务状态机、工作树和审计全部落盘在工作站 SQLite 中。Web 是内置驾驶舱；任何实现了 `ChannelAdapter` 的即时通信渠道（微信、飞书等）都可直接复用同一套委托、待决投递去重、`/approve` 原会话签批与交付通知闭环，逐步演进至手机遥控与多工作站算力协同。
+1. **助理在委托范围内有决策权。** 助理负责拆解目标、动态选型与分派、跟进执行、核对交付和处理可恢复的失败。需要用户拍板的事项由内核送回原对话，答复后接着推进同一份委托或对应子任务。
+2. **可插拔 BYO-CLI + 有序 BYO-Gateway，不重造底座轮子。** 通过统一的 `AgentCliAdapter` SPI 直接调度本机多类原生 CLI，复用各自的工具链、Prompt Cache 与操作系统沙箱；同时在内核层为支持托管协议（`messages` / `responses`）的 CLI 提供有序 N-Gateway 容灾池，吸收限流、整点配额墙、伪装成 HTTP 200 的配额提示与多引擎混跑问题。
+3. **单核多端，状态归内核，交互归渠道。** 任务状态机、动态实例元数据、工作树、待决项和审计全部落盘在工作站 SQLite（WAL 模式）中。Web 是内置本机驾驶舱；任何实现了 `ChannelAdapter` 的即时通信渠道（微信、飞书等）都直接复用同一套委托、任务级/委托级 L2 签批、投递去重与原对话交付闭环。
 
-首次初始化在实际服务账号下验证已安装的 CLI，成功即沿用 CLI 的登录和默认模型。选择自定义网关时填写地址、密钥和模型名，并勾选网关支持的协议。Messages 对应 Claude Code，Responses 对应 Codex，双选则准备两个 CLI。新实例使用一名助理和三名工作席位，双选时默认使用 Claude Code。用户可随后用自然语言指定席位运行时。日后配置是助理能直接执行的动作：用户提出修改，助理返回按字段表达的变更，内核校验并保存。普通设置立即用于后续任务，敏感设置进入同一套 L2 签批。私密输入直接提交给内核；需要重启的设置由服务加载并报告成功或回退。
+首次初始化及在「设置」触发「重新检测本机 CLI」时，内核会在实际服务账号下默认并发探活 Claude Code 与 Codex（各自于独立空临时目录发送简短探活请求，超时 30 秒），验证通过即沿用其登录态、默认模型与连接配置；无需强配托管网关即可开始对话。全量已注册 CLI（含 Gemini CLI 与第三方自定义插件）的实时探活，可通过 `fulcrum agents probe`、聊天指令 `/agents probe` 或 Web **动态实例 → 探活全部 CLI**（`AgentCliRegistry.probe_all()`）随时触发。选择自定义网关时填写地址、密钥、模型名并勾选协议（`messages` 对应 Claude Code，`responses` 对应 Codex；不依赖托管网关协议的 CLI 如 Gemini CLI 直接沿用本机认证）。
+
+日后配置本身也是助理可直接执行的动作：用户在对话中提出修改（如调整 `execution.max_concurrent_workers`、增删 `profiles` 角色预设、切换 `agents.<id>` 或网关配置），助理返回按字段路径表达的结构化变更，由 `ConfigService` 统一校验并落盘。普通设置立即对后续任务生效，敏感设置进入 L2 签批，私密凭据通过独立私密字段提交，需要重启的配置在启动失败时自动回退至上一份配置。
+
+---
+
+## 新版核心架构：Coordinator + 动态 `WorkerPool` + 可选 `profiles`
+
+Fulcrum 采用三层清晰分工，彻底取代旧版固定席位绑定：
+
+1. **Coordinator（个人助理 `fleet.chief`）**：作为唯一长期对话入口与委托规划器。负责理解自然语言目标、维护委托上下文、按任务性质选择合适的 CLI 适配器/模型/推理强度（`effort`）或预设角色，并对工作结果做验收与汇总交付。
+2. **动态 `WorkerPool`（`WorkerInstance` 实例池）**：由 `execution.max_concurrent_workers`（默认 `3`）统一约束并发预算。每次分派都会按需生成独立的 `WorkerInstance`（以 `instance_id` 如 `wrk_...` 标识），记录实际 `agent_id`、`model`、`effort`、`profile_id`、`workspace` 与 `keep_open` 状态：
+   - **预算满额自动回收与排队**：当活跃实例数达到 `max_concurrent_workers` 时，内核先在锁外尝试回收最老的非 `keep_open` 且无未决工具权限的空闲/待命实例；若全部正在忙碌或受保护，新工单自动进入排队队列（`status="queued"`），一旦任意实例释放槽位即自动唤醒拉起。
+   - **`keep_open` 与空闲回收保护**：持久流式实例由各自单实例 watchdog 按 `execution.idle_warm_sec`（默认 300 秒）自动关闭空闲进程（保护 `keep_open=true` 与未决工具授权，进程退出后置 `done`）；同时 `WorkerPool` 暴露 `reap_idle()` 供显式空闲回收（`auto_release=true` 时置 `released`），并在并发满额派发前经 `reclaim_one_idle()` 主动回收最老的空闲槽位。对标记 `keep_open=true` 或存在未决工具授权的实例，内核严格保护其不被 watchdog、空闲回收或预算抢占，直至显式关闭 `keep_open` 或调用 `release`。
+3. **可选 `profiles`（可复用角色预设）**：在配置中按需声明命名预设（如 `profiles.reviewer`），封装常用组合（`agent`、`model`、`effort`、`permission_mode`、`role`、`workspace`、`system_prompt`、`system_prompt_file`、`gateway_id`）。派发任务时既可直接指定 `agent`/`model`/`effort`，也可引用 `profile` 并在单次派发中按需覆盖任意字段。
+
+### 旧版 `fleet.workers` 无损自动迁移规则
+
+升级已有安装时，无需手工重写配置文件或清空数据库：
+- **并发预算迁移**：若未显式配置 `execution.max_concurrent_workers`，内核自动取旧 `fleet.workers` 数量（至少为 `1`）。
+- **默认引擎迁移**：若未显式配置 `execution.default_agent`，自动从 `runtime.provider` 归一映射（`claude-code` → `claude`、`openai-codex` → `codex`）。
+- **角色预设派生**：若配置中未显式提供 `profiles`，内核自动将每个旧 `fleet.workers` 条目无损映射为同名 `profiles.<id>`，保留原有提示词、工作目录、权限模式与首选网关；旧式 `worker` 参数在 `/api/dispatch`、CLI 与委托协议中仍可按预设名匹配。
+- **二进制路径合并**：`agents.claude.bin` / `agents.codex.bin` 自动兼容读取旧 `runtime.claude_bin` / `runtime.codex_bin`。
+- **SQLite 增量迁移**：启动时自动执行幂等 `ALTER TABLE ... ADD COLUMN`，为 `sessions` 补齐 `instance_id`、`agent_id`、`model`、`effort`、`keep_open`、`profile_id`，为 `decisions` 补齐 `scope`、`dispatch_id`，历史会话与委托零丢失。
+
+---
 
 ## 用户交付的是目标
 
-用户可以交代“根据这几份报价写一段采购建议，优先考虑交期，下单前问我”，然后离开页面。助理负责读取材料、整理选项和交付建议。报价中缺少承诺的到货时间时，助理可以在建议中指出这个缺口。用户能够在原对话补充信息、拍板或查询进度。
+用户可以交代「根据这几份报价写一段采购建议，优先考虑交期，下单前问我」，然后离开页面。助理负责读取材料、拆解核对、必要时拉起动态 Worker 处理子任务，并把整理好的建议送回原对话。用户随时可以在原对话补充要求、拍板或查询进度。
 
-Web 在本机回环地址提供配置、助理对话和执行记录。微信通过扫码确认负责人，飞书默认由用户扫码或打开授权页创建个人机器人。预配组织应用的工作站也可通过设备授权绑定成员。内核按飞书确认的应用、租户和用户身份收取私聊，使用工作站向外建立的长连接接收事件。两个渠道都支持文字委托、业务决策和原对话交付，也可直接使用 `/goal`、`/goals`、`/todo`、`/approve`、`/reject`。
+Web 在本机回环地址提供配置、助理对话、执行记录与动态实例驾驶舱。微信通过扫码确认负责人，飞书默认由用户扫码或打开授权页创建个人机器人；预配组织应用的工作站也可通过设备授权绑定成员。内核按飞书确认的应用、租户和用户身份收取私聊，通过工作站向外建立的长连接接收事件。Web、微信、飞书按 `(source_adapter, channel_id)` 独立排队与维护对话会话，互不阻塞，且统一支持 `/goal`、`/goals`、`/todo`、`/approve`、`/reject`、`/status`、`/workers`、`/agents`。
+
+---
 
 ## 助理怎样行使决策权
 
 | 遇到的情况 | 助理的责任 |
 | --- | --- |
-| 已经授权，事实充分，按用户给的条件能确定该怎么做 | 自己决定并执行。可以自行查清的情况先查，再继续。分工、先后顺序、效果相同的做法都由助理处理，用户按需查看执行记录。 |
+| 已经授权，事实充分，按用户给的条件能确定该怎么做 | 自己决定并执行。可以自行查清的情况先查，再继续。动态选型（选用哪个 CLI / 模型 / 角色预设）、分工、先后顺序、效果相同的做法都由助理处理，用户按需查看执行记录或动态实例。 |
 | 存在会改变结果的多个可行方案，已有条件不足以取舍，或核实后仍有关键疑点、发现用户尚未接受的风险 | 在产生影响前停下这一步。回到原对话说明需要决定什么、各选项的后果和助理的建议。需要扩大权限时，写清具体动作与范围，等用户答复。 |
-| 用户明确禁止、已拒绝，或操作命中硬性护栏 | 立即停止该动作。禁止换工具、转交其他席位或通过签批绕过限制。有符合原目标的允许做法，就按前两条继续。没有可行做法，就说明受阻原因及已完成的部分。 |
+| 用户明确禁止、已拒绝，或操作命中硬性护栏 | 立即停止该动作。禁止换工具、换 CLI 引擎或通过签批绕过限制。有符合原目标的允许做法，就按前两条继续。没有可行做法，就说明受阻原因及已完成的部分。 |
 
-例如，用户要求“总价在一千元以内、周一前到货，选最便宜的一家，整理建议给我，禁止把内部报价转给供应商”。若只有乙满足条件，助理直接推荐乙。若只有超预算才能按期到货，助理列明加多少钱、晚几天，请用户取舍。即使把内部报价发给另一家能争取折扣，这一步也必须停止。
+这套原则适用于直接聊天、Solo 助理执行与多 Worker 动态委托，也适用于默认的 `full_auto`。用户的自然语言禁令由助理结合上下文严格遵守，可程序识别的高风险操作由 L3 护栏检查。
 
-这套原则适用于聊天、单助理执行和多席位委托，也适用于默认的 `full_auto`。用户的自然语言要求由助理结合上下文判断，Fulcrum 保存待决事项与答复。可程序识别的操作由已启用的护栏检查。Claude 的 Hook 可在工具执行前阻止命中的调用，Codex 的流事件可能在操作开始后才到达，内核会停止进程并报告需要核查的影响。
+---
 
-## 一份委托的生命周期
+## 委托协议与完整生命周期
 
-1. Web 就绪后直接打开助理对话。普通问题由助理直接回答，复杂任务使用用户原话创建委托，后续补充可以追加到同一目标。待决问题和交付发回原对话。「执行记录」展示后台工单及日志。CLI 和其他渠道也可使用 `fulcrum goal create` 或 `/goal <目标> | <范围>`。内核先保存委托并分配稳定 ID，再调度助理。浏览器关闭不会取消任务。
-2. 助理读取目标、既有决定和工单摘要，选择自行执行、分派、请求决策、请求授权或交付。能在授权内决定的排期、分工和重试由助理处理。内核支持解析带有前置分析文本或代码块包裹的最终动作 JSON，避免真实模型输出思考过程时误判协议失败。
-3. 分派时，内核先在锁内原子占用空闲席位，再在锁外完成本地 Git 工作树准备与子进程拉起，绝不因仓库操作阻塞全局调度。**同一委托内针对同一仓库的串行批次工单自动复用该委托的工作树与特性分支（`feat/<goal_id>`）**，使前序批次的代码修改与未提交工件自然延续到后续联调验证；若同一批次内多个并行工单同时操作同一仓库，内核为并行工单从同一份快照派生独立工作树。下一批开始前，内核把子树的文件改动应用到委托工作树，保留原始索引和提交记录。发生冲突时，助理须派发整合工单并取得验证结果后才能交付。
-4. 所有本批工单结束后，完整报告以 `0600` 权限归档至 `~/.fulcrum/reports/<job_id>/report.md`，内核向助理提供近期工单全文与超长/历史工单的首尾摘要及归档路径，防止长链路任务撑爆模型上下文。
-5. 需要用户时，内核把问题、建议和所属委托原子写入待决列表，暂停这份委托（外部渠道用稳定消息 ID 去重）。批准或选择方案后（Web 点击按钮或聊天回复 `/approve <id>`），答复随同原始目标交回助理；拒绝授权（Web 拒绝或 `/reject <id>`）终止本次委托并留下记录。一次答复只处理一次，其他委托可继续运行。
-6. 助理提交最终结果和验收依据，用户可以从详情检查证据或补充要求（执行中的补充会在助理下一次决策时生效，外部 IM 渠道发起的委托在终态自动回推结果）。
-7. 助理聊天拥有独立执行位置，同时最多运行两个委托的规划回合。Claude 在空闲窗口内按委托复用规划进程。SQLite 记录每轮最新状态。默认连续规划 15 轮后暂停，用户核查后可恢复。Solo 助理在 Git 仓库中自动使用委托工作树，在多仓目录中可以先选择仓库。
-8. 重启后，已落盘的排队工作和已答复的决定可继续处理。执行到一半的步骤标记中断，保留已有工作树和结果。显式恢复时，助理先核查副作用再决定下一步。
+### 1. Goal 委托动作协议
 
-## 数据、执行与权限
+助理在规划回合中输出唯一一个结构化 JSON 动作对象（内核支持剥离前置分析文字或代码块包裹）：
 
-- 对话原文按条保存在 SQLite 的 `messages` 表。Web 按渠道、席位和消息游标翻页，每页 100 条。续聊按席位、适配器、渠道和会话类型匹配。聊天中的 `/new` 只封存当前对话。适配器应为同一条消息重投时保留全局唯一 ID，内核据此去重。助理对话因轮数或大小上限轮换时，取同一对话最近 8 条消息，每条最多 500 个字符作为参考。CLI 的 JSONL 流记录执行细节，Markdown 报告可按需读取。翻页和上下文轮换均保留历史原文，长期磁盘用量会随使用增长。
-- SQLite（WAL 模式）保存委托、工单、决定、审计和流式事件。委托待决卡和原对话消息在同一事务保存，终态与交付消息也一起提交。Web 首次加载及重连从数据库恢复，聊天页通过 SSE 更新活跃数量，工单进展触发的列表刷新只发生在执行记录页。发给外部渠道的消息和待投递记录一起写入 SQLite。适配器发送成功后确认，故障后退避重试，重启后继续。送达与本机确认之间若发生中断，适配器会再次收到相同的 message_id，应使用渠道的幂等接口。
-- 完整工单回报归档到报告目录，超长回报在 SQLite 中保存摘要和路径。Web 分页读取委托，按需加载报告全文。需要用户处理的问题进入待决列表。决策回答表达选择，授权针对问题中明确描述的动作。用户答复不会提升 CLI 沙箱等级。
-- 用户可以给助理和每个工作席位设置提示词、工作目录、运行时和权限模式。分派带仓库的 `auto` 工单时，内核优先挑选工作目录下包含目标仓库的空闲席位，必要时回退至全局工作目录解析。
-- 助理在日常席位对话（Chat）中会自动注入当前委托与待决事项摘要，因此用户随时询问“委托进展如何”都能获得基于实时数据库状态的准确答复。
-- 单工作站、单内核进程通过 `kernel.lock`（`fcntl.flock`）互斥持有执行权。Web 服务对 `GET`、`POST`、`DELETE` 全量校验 `Host` 与 `Origin`，防止无 Token 本机模式下的 DNS Rebinding 与跨站请求伪造。
+- **动态派发工单 (`dispatch`)**：
+  ```json
+  {
+    "action": "dispatch",
+    "tasks": [
+      {
+        "agent": "codex",
+        "model": "gpt-5-codex",
+        "effort": "high",
+        "profile": "reviewer",
+        "worktree": "inherit_goal",
+        "repo": "my-repo",
+        "branch": "feat/review-check",
+        "title": "检查边界条件与回归测试",
+        "prompt": "审查近期改动并运行完整测试，回报发现与验证输出。"
+      }
+    ]
+  }
+  ```
+  其中 `agent`、`model`、`effort`、`profile`、`worktree`、`repo`、`branch` 均为可选字段；省略 `agent` 时沿用预设或 `execution.default_agent`。
+- **请求决策 / 事前授权**：`{"action":"decision","question":"...","recommend":"...","alternatives":"..."}` 或 `{"action":"authorization","question":"...","recommend":"..."}`。
+- **修改配置**：`{"action":"update_settings","changes":{"execution.max_concurrent_workers":4,"profiles.reviewer.agent":"codex"}}`。
+- **交付与失败**：`{"action":"complete","result":"...","evidence":"..."}` / `{"action":"failed","result":"..."}`。
+- **Solo 工作树选择**：当无 Worker 或以 Solo 模式运行时，可先返回 `{"action":"worktree","repo":"repository"}` 进入目标仓库隔离工作树。
 
-## 能力盘点
+### 2. 四种 `worktree` 策略与跨批次无损回并
 
-| 角色或能力 | 输入与执行责任 | 状态、交接与验收依据 |
+| `worktree` 策略 | 适用场景与内核行为 |
+| --- | --- |
+| `inherit_goal` | 指定 `repo` 时的默认策略。同一委托内针对同一仓库的串行批次自动复用该委托的工作树与 `feat/<goal_id>` 分支，前序代码改动与未提交工件自然延续；同批多个并行工单同时操作同一仓库时，自动从同一份本机快照派生独立子工作树。 |
+| `new_child` | 强制为该工单新建独立子工作树与特性分支，即使委托已存在主工作树也不共享工作区（兼容别名 `new`）。 |
+| `existing_path` | 直接在已校验存在的目标目录内运行，不额外创建 Git 工作树。 |
+| `none` | 未指定 `repo` 时的默认策略，在解析后的工作目录中直接执行。 |
+
+所有 Git 工作树准备均在全局调度锁外执行并强制 `GIT_TERMINAL_PROMPT=0`（绝不因鉴权或外网 `fetch` 阻塞调度）。并行子工作树在下一批开始前自动回并：主工作树干净且位于原分叉点时直接快进；否则内核以无损补丁应用文件改动（超过 256 MiB 的未忽略工作区改动会提示先提交或忽略构建产物，二进制补丁通过临时文件传递）并保留子分支及提交。若发生冲突，双方副本均保留并标为 `needs_review`，助理须派发带 `"integrates": "<job_id>"` 的整合工单并核验后才可交付。每小时定期回收完成超过 7 天且干净未占用的工作树，特性分支与归档报告保留。
+
+### 3. 三级 L2 治理与任务级非阻塞 Gate
+
+Fulcrum 将 L2 待决项按 `scope` 精细分层，避免单个子任务的阻塞拖停整个并行批次：
+
+| L2 Scope | 触发方式 | 暂停范围与恢复语义 |
 | --- | --- | --- |
-| 用户 | 给出目标、成功条件与授权边界，可以随时查看进度、追加说明、暂停委托、答复待决项 | 在 Web / CLI / IM 中保留原始目标和每次答复。拒绝后终止关联委托，重复答复不能再次触发执行 |
-| 个人助理 | 在自己的工作目录读取目标、范围、既有答复和工单报告（含归档路径），决定亲自执行、分派、请求决策或交付 | 内核提取并校验结构化动作。结果和验收证据写入委托详情。协议错误自动带上下文纠错一次，仍失败则记录原因并支持核查后恢复 |
-| 工作席位 | 助理按席位的职责、目录、运行时和权限分派任务。工作席位使用自己的提示词与首选网关执行 | 启动前记录实际执行目录、分支和工作树路径；报告归档至 `report.md` 并回传助理决定后续动作 |
-| 工作树连续性 | 同一委托内串行操作同一仓库时共享委托工作树与 `feat/<goal_id>` 分支；同批并行操作同一仓库时自动派生独立工作树 | 全部基于本机仓库快照（`GIT_TERMINAL_PROMPT=0`，无隐式外网 `fetch` 阻塞）。清理工作树时自动拦截任何仍在使用的活跃会话 |
-| 运行时与网关 | Claude Code 和 Codex 支持异构混跑。检测到工具已执行后，仅在有可续接会话时自动切换网关重试。Codex 的成功交付要求退出码为零、收到 `turn.completed` 且无失败事件 | 识别常规限流、5xx 及伪装成 HTTP 200 的配额提示，整点限流自动冷却至下个整点 `:00:15` |
-| L1 / L2 / L3 治理 | L1 静默记录自治审计；L2 管理待决决策与事前授权请求；L3 检查已识别的高风险命令与敏感文件路径 | Claude 的原生 Hook 在工具执行前拒绝命中的调用，反馈给模型继续处理。Codex 观察 CLI 事件，操作可能已经开始。日志过滤已识别的密钥 |
-| Web、CLI 与其他渠道 | Web 提供委托、待决、审计、网关与就绪配置；CLI 提供 `fulcrum goal` 全套命令；聊天支持 `/goal`、`/goals`、`/approve`、`/reject` | 微信、飞书在绑定私聊中发送文本待决通知，接收签批指令并回送结果。绑定与未送达消息均可跨重启恢复 |
+| `goal`（委托级） | 助理输出 `decision` / `authorization`，或敏感配置变更触发审批 | 暂停整个 Goal，向原对话推送去重卡片；负责人 `/approve` 或 `/reject` 后恢复规划或终止委托。 |
+| `task`（任务级非阻塞 Gate） | 通过 `GoalEngine.create_task_gate()` 为单个子任务挂起待决门控 | **仅暂停该 `job`**（`status="waiting_gate"`）并停止其当前子进程释放并发槽位；**同一 Goal 内的其他并行 Worker 继续正常执行，互不阻塞**。负责人批准后，答复写入 `gate_resolution` 并自动重新排队该任务；拒绝则仅将该子任务标为 `failed`，交回助理判断是否改派或调整方案。 |
+| `tool`（原生工具授权） | 支持 `supports_permission_prompt_stdio` 的 CLI（目前为 Claude Code `safe`/`managed` 模式）发起工具调用请求 | 将单次工具调用及参数发回原对话；等待期间该动态实例免疫空闲回收，答复仅对当前进程该次调用生效，取消或内核重启自动使卡片失效。 |
 
-### 提示词和目录如何进入执行进程
+### 4. 完整执行闭环与重启恢复
 
-自定义提示词为各席位补充工作要求。内核保留当前模式的完整提示词，其中的身份、目录和操作协议始终传给执行器。用户授权由内核记录，工具权限由运行时按配置执行。
+1. **创建与受理**：在 Web 助理对话、IM 渠道（`/goal <目标> | <范围>` 或自然语言）或 CLI（`fulcrum goal create --brief ... --require-check ...`）提交目标。内核先落盘并分配稳定 ID 再调度，关闭浏览器不影响执行。Web 对话转委托时自动保留同一对话最近 24 条消息上下文（每条最多 2,000 字），`/new` 切断此前话题。
+2. **动态调度与规划上限**：助理聊天与规划回合隔离执行（同时最多运行 `max(2, execution.max_concurrent_workers)` 个委托的规划回合，默认 3 个），默认连续规划 15 轮（`runtime.max_planning_turns`）后暂停并保留工件，核查恢复后授予新预算。
+3. **报告归档与分级上下文**：每次工单完整输出以 `0600` 权限落盘至 `~/.fulcrum/reports/<job_id>/report.md`；助理上下文保留最近 4 个工单最多 4,000 字、较早工单 1,200 字首尾摘要并附 `report_path`，避免长链路任务撑爆模型上下文。
+4. **验收命令（`required_checks`）与交付**：指定 `--require-check` / `required_checks` 时，每个验收命令最近一次由 CLI 报告的执行结果都必须成功。终态结果和交付消息在同一 SQLite 事务提交，外部渠道经 `delivery_outbox` 有序可靠投递。
+5. **崩溃/重启恢复**：已落盘的排队聊天、排队委托与已答复的决定续办在重启后自动接续；重启瞬间正在执行的步骤标为 `interrupted`，保留工作树和既有结果，显式恢复时助理先核查现场副作用再继续。
 
-| 执行场景 | 助理或席位本轮实际收到的内容 | 结果去向 |
+---
+
+## 数据、权限与多 CLI 安全边界
+
+### 1. 持久化与隔离保障
+
+- **SQLite WAL 单源存储**：`fulcrum.db`（`0600`）统一保存 `sessions`、`goals`、`messages`、`execution_checks`、`pending_chats`、`delivery_outbox`、`decisions`、`decision_continuations`、`audit_logs` 与 `stream_events`。
+- **单机互斥与本机防护**：`kernel.lock`（`fcntl.flock`）保证单数据目录仅运行一个内核进程；Web 服务仅绑定回环地址，并对所有 `GET`/`POST`/`DELETE` 校验 `Host`、`Origin` 及代理头，防止 DNS Rebinding 与 CSRF。
+- **实时委托感知**：助理在日常对话中自动注入当前委托、动态实例与待决事项摘要，随时询问进展即可获得基于最新数据库状态的回答。
+
+### 2. 多 CLI 权限模式与 L3 护栏降级对照
+
+用户的业务决策答复不会提升 CLI 沙箱等级。开启 `runtime.l3_guardrails`（默认开启）时，内核同时对执行记录与 stderr 中的已识别密钥脱敏，并禁止在 `main`/`master`/`head` 等受保护分支直接建工作树。
+
+| 权限模式 | Claude Code (`claude`) | OpenAI Codex (`codex`) | Google Gemini CLI (`gemini`) | 自定义 `AgentCliAdapter` |
+| --- | --- | --- | --- | --- |
+| `read_only` | `--permission-mode plan`，额外禁用 `Bash,Edit,Write,NotebookEdit` | `--sandbox read-only` | `--sandbox --approval-mode plan` | 由适配器 `permission_flags("read_only")` 映射 |
+| `safe` | `--permission-mode acceptEdits`，预放行常用核验命令（`git status` / `pytest` / `unittest` / `npm test`），挂载 L3 `PreToolUse` Hook，未放行工具走原对话授权卡 | `--sandbox workspace-write` 操作系统沙箱 | `--sandbox --approval-mode auto_edit` | 由适配器 `permission_flags("safe")` 映射 |
+| `managed` | 沿用本机 CLI 原生工具权限，工具授权请求回传原对话，保留 L3 Hook | 非交互式 `codex exec`，沿用本机配置 | 非交互式运行，沿用本机配置 | 沿用 CLI 原生配置 |
+| `full_auto`（默认） | `--dangerously-skip-permissions`（仍受 L3 `PreToolUse` Hook 保护） | `--dangerously-bypass-approvals-and-sandbox` | `--yolo` | 由适配器 `permission_flags("full_auto")` 映射 |
+
+**L3 护栏能力分层：**
+- **原生 Hook 引擎（`supports_pretool_hook=True`，当前为 Claude Code）**：在危险命令或受保护凭据/配置文件读取执行**之前**同步拦截，把拒绝原因反馈给模型，让其寻找允许的替代方案。
+- **非 Hook 引擎（`supports_pretool_hook=False`，包括 Codex、Gemini CLI 及通用第三方 CLI）**：自动降级为内核流式事件监控（`check_tool_invocation`）；观察到命中高风险规则的 `tool_use` 事件时，立即写入 `l3_blocked` 事件并通过进程组强杀（`kill_process_group`）阻断后续操作。由于事件可能晚于操作启动到达，阻断后需由助理或负责人核查现场影响。
+
+### 3. 提示词与工作目录进入执行进程的方式
+
+自定义提示词（`system_prompt` 或 `system_prompt_file`，支持 `{seat_name}` 与 `{task_id}` 占位符）用于补充专业职责与输出格式；内核内置的身份、目录与操作协议始终保留，冲突时以内核规则为准。
+
+| 执行场景 | 执行进程实际收到的上下文 | 结果去向 |
 | --- | --- | --- |
-| 助理处理委托 | 席位职责、可选补充提示词、委托动作协议、实际目录，以及目标、授权范围、补充要求、分级压缩后的工单记录（附 `report_path`）及已答复决定 | 结构化动作交给内核。Claude 助理通过 `--add-dir` 获得单独报告目录的访问权，具体读写权限沿用席位配置 |
-| 工作席位执行委托工单 | 席位提示词、职责、工单协议、实际目录（或延续的工作树）、本工单要求、原始目标、授权范围及用户答复 | 工具事件进入运行记录，完整回报写入 `report.md` 与所属委托记录 |
-| 用户直接与席位聊天 | 独立于委托的席位对话（助理席位自动附带实时委托与待决摘要），按渠道和席位保温复用会话 | 回复进入原聊天。通过配置更换提示词、运行时或工作目录后，后续聊天切换新会话。原路径的提示词文件内容有更新时，下轮会重新读取 |
+| 助理规划委托 | 助理职责、可选补充提示词、委托 JSON 协议、可用 Agent CLI 列表与 `profiles`、并发预算、目标/授权范围/补充说明、分级压缩工单记录（附 `report_path`）及已答复决定 | 结构化动作交内核状态机。Claude 助理通过 `--add-dir` 读取归档报告目录。 |
+| 动态 Worker 执行工单 | 角色预设或单次覆盖的提示词、工单协议、实际执行目录（或工作树）、本工单要求、原始目标、授权范围、用户答复及任务 Gate 决议 | 流式事件写入 `stream_events` 并推送 SSE；完整报告归档至 `report.md` 并回传助理或发起方。 |
+| 用户直接与助理聊天 | 按 `(adapter, channel_id)` 隔离的会话上下文，自动附带实时委托与待决摘要 | 回复返回原渠道；变更提示词、模型、运行时或工作目录后自动开启新会话。 |
 
-### 授权与安全边界说明
+---
 
-| 席位权限 | Claude Code 的执行方式 | Codex 的执行方式 |
-| --- | --- | --- |
-| `read_only` | 计划模式，额外禁用 Bash、Edit、Write、NotebookEdit | 只读沙箱 |
-| `safe` | `acceptEdits`，允许工作区编辑并预授权常用测试命令，挂载 L3 `PreToolUse` Hook | `workspace-write` 操作系统沙箱 |
-| `managed`（可选） | 沿用 CLI 的工具权限，原生工具请求可以回到原对话签批，保留已启用的 L3 Hook | 以本机配置运行非交互式 `codex exec`，由 CLI 应用沙箱限制 |
-| `full_auto`（默认） | 跳过交互权限询问（仍受 L3 `PreToolUse` Hook 保护） | 跳过 Codex 审批和沙箱，保留流式事件监控与脱敏 |
+## 控制面能力盘点（CLI / IM / Web）
 
-委托中的决策可以是选哪家供应商、是否发送一封邮件，也可以是是否给代码打版本标签。用户在问题中看到具体事项，Fulcrum 记录答复并将其带回原委托，助理按答复继续，由本机 CLI 使用已有工具和权限执行。Claude 的 `safe` 和 `managed` 席位还可把原生工具权限请求发到原对话。用户的答复仅用于同一进程的这一次调用，取消或重启会使卡片失效。Codex 目前使用非交互式执行接口。
+| 控制面 | 核心能力 |
+| --- | --- |
+| **CLI (`python3 -m fulcrum ...`)** | 环境管理：`init`、`setup`、`doctor`、`serve`、`status`、`gateway`、`todo`<br>Agent 探活：`agents list`、`agents probe [--agent <id>]`<br>动态实例控制：`worker spawn`（支持 `--agent`/`--model`/`--effort`/`--profile`/`--worktree`/`--keep-open`）、`worker list`、`worker read`、`worker stop`、`worker release`、`worker keep-open [--off]`<br>委托与工作树：`goal create|list|show|note|pause|resume`、`dispatch`、`worktree`、`worktree-clean`、`decision log-l1|ask-l2|resolve-l2` |
+| **IM 聊天命令（0-token 内核直出）** | `/status`（并发预算、Agent、实例、网关、委托与待决总览）、`/workers`（动态池占用与活跃实例）、`/agents [probe]`、`/goal <brief> \| <scope>`、`/goals`、`/todo`、`/approve <id> [说明]`、`/reject <id> [原因]`、`/gateway [auto\|<id>]`、`/stop`、`/new`，外加自然语言修改配置 |
+| **Web 本机驾驶舱（5 个视图 + REST/SSE）** | 5 个视图：**助理对话**、**执行记录**、**动态实例**（探活全部 CLI、手动动态派发、`stop`/`release`/`keep-open`、实时流式日志）、**决策与授权**、**设置**<br>核心动态池 API：`GET /api/agents`、`GET /api/instances`、`GET /api/instances/<id>`、`POST /api/instances/<id>/{stop,release,keep-open}`、`POST /api/dispatch` |
 
-## 当前阶段与后续演进方向
-
-单人、单工作站上的助理已支持持久化委托、工单分派、答复后续办和原对话交付。仓库任务可使用隔离工作树，纯文字任务可以直接交付答案。
-
-手机渠道的自动化验收使用模拟平台消息，覆盖陌生人和群聊过滤、同一消息重投、签批和重启后交付。真机验收需要负责人分别完成扫码或飞书应用绑定，在同一私聊交代目标、回答一次实际取舍并收到结果。绑定步骤见[手机接入说明](../README.zh-CN.md#在手机上联系助理)。
-
-后续规划包括以下方向。
-
-1. **轻量外部触发源（Cron / Webhook）**。让定时任务或外部事件发起委托，由助理处理并跟进。
-2. **多工作站节点协同**。远端工作站通过鉴权连接注册席位，由同一助理跨机器分派任务。
-
-Web 对话转委托时保留同一对话最近 24 条消息中的引用上下文，每条最多 2,000 字，`/new` 切断此前的话题。席位排队请求持久化到 SQLite，登记启动与移除待办在同一事务内完成。
-
-草稿、摘要和建议可以直接作为交付文本。交付详情分别展示助理的说明与内核记录的工单报告、CLI 工具结果、工作目录文件或配置回执。用户可用 `fulcrum goal create --brief "验证兼容性" --require-check "python3 -m unittest discover -s tests"` 指定验收命令。参数可重复，Web API 对应 `required_checks`。每个指定命令最近一次由 CLI 报告的执行结果都须成功。
-
-每小时检查完成超过七天的委托。干净且未占用的工作树会连同临时快照引用回收，特性分支和报告保留；补充要求时可用原分支重建工作树。含未提交、未跟踪或被忽略文件的工作树保留。并行快照遇到累计超过 256 MiB 的工作区改动会要求先提交或忽略构建产物，二进制补丁通过临时文件传递。
-
-`/api/dispatch` 保留独立工单的即时席位选择、任务 ID 和回调语义。新的多步委托及 IM 渠道使用 Goal 接口。
+---
 
 ## 可重复验收
 
 ```sh
-python3 -m unittest discover -s tests -p 'test_goal_workflow.py' -v   # 验证委托全链路、跨批次工作树延续、并发隔离与重启恢复
-python3 -m unittest discover -s tests -v                              # 运行全部单元与真实子进程端到端测试
+python3 -m unittest discover -s tests -p 'test_cli_adapters.py' -v     # 验证 AgentCliAdapter SPI 与注册表
+python3 -m unittest discover -s tests -p 'test_worker_pool.py' -v      # 验证 WorkerPool 并发预算、回收与 keep_open
+python3 -m unittest discover -s tests -p 'test_dynamic_dispatch.py' -v # 验证动态派发、工作树策略与任务级 Gate
+python3 -m unittest discover -s tests -p 'test_goal_workflow.py' -v    # 验证委托全链路、跨批次工作树延续与重启恢复
+python3 -m unittest discover -s tests -v                               # 运行全部单元与端到端测试
 ```
-
-独立会话的待决项保存来源任务。签批与待续办记录在同一 SQLite 事务里落盘，席位空闲后回到原渠道和会话。旧卡片缺少来源时，由 Web 助理接续。内核重启会继续派发尚未启动的续办；已经登记启动的回合按中断会话处理，需先核对执行进度。

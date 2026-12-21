@@ -4,18 +4,18 @@ English · [简体中文](README.zh-CN.md)
 
 > “Give me a fulcrum, and I shall move the world.”
 
-Fulcrum lets you delegate work on your computer to a personal assistant backed by a dynamic multi-Agent CLI worker pool. You provide a goal, the material it can use and the decisions you want to keep. The assistant dynamically spawns and orchestrates local CLI instances (Claude Code, Codex, Gemini CLI, or custom `AgentCliAdapter` plugins) within your concurrency budget, follows up across turns and returns the result to the original conversation. A deliverable can be a written answer, a file or an action completed on your behalf.
+Fulcrum lets you delegate work on your computer to a personal assistant (`fleet.chief`) backed by a **dynamic multi-Agent CLI worker pool**. You provide a goal, the material it can use and the decisions you want to keep. The assistant dynamically spawns and orchestrates local CLI instances (**Claude Code**, **OpenAI Codex**, **Google Gemini CLI**, or custom `AgentCliAdapter` plugins) within your concurrency budget, follows up across turns and returns the result to the original conversation. A deliverable can be a written answer, a file or an action completed on your behalf.
 
 For example, “Compare these three supplier quotes. I need delivery by Monday. Give me a recommendation and ask me before placing an order.” If only one supplier meets the deadline, the assistant recommends it directly. If meeting the deadline would exceed your budget, it explains the price and delivery trade-off and asks you to choose. The assistant must stop any action you have forbidden.
 
-Pair a private WeChat or Feishu conversation to delegate work, answer decisions and receive the result in the same chat. The assistant runs on your workstation. The local Web interface provides setup, direct chat and execution history.
+Pair a private WeChat or Feishu conversation to delegate work, answer decisions and receive the result in the same chat. The assistant runs on your workstation. The local Web cockpit provides setup, direct chat, execution history, and a live dynamic multi-CLI instance view.
 
 [![MIT license](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-blue.svg)](pyproject.toml)
 
 ## Quick start
 
-From a source checkout on macOS or Linux, Python 3.9+ is enough to open the cockpit. Use the commands below as an ordinary user. For a first installation as Linux root, see **Server account** below. Fulcrum uses the Python standard library and serves its own HTML, CSS and JavaScript.
+From a source checkout on macOS or Linux, Python 3.9+ is enough to open the cockpit. Use the commands below as an ordinary user. For a first installation as Linux root, see **Server account** below. Fulcrum uses the Python standard library and serves its own HTML, CSS and JavaScript without a frontend build step.
 
 ```sh
 mkdir -p ~/workspace
@@ -27,17 +27,181 @@ python3 -m fulcrum serve
 
 Web listens exclusively on loopback, by default `127.0.0.1:7788`. Use the local browser for setup or direct assistant chat. An optional `adapters.web.auth_token` adds authentication for local clients. To test a remote instance, run `ssh -N -L 127.0.0.1:7788:127.0.0.1:7788 user@server` on your computer and open the local address below. When upgrading an installation that used an external listener, set `adapters.web.host` to `127.0.0.1` or `::1` and restart.
 
-1. Open **http://127.0.0.1:7788**. On a fresh installation Fulcrum sends one short model request per installed CLI from an empty temporary directory, with a 30-second timeout per client. These requests may count toward your account usage. A successful reply opens chat using the CLI’s existing login, endpoint and default model. Codex runs the fleet when it is the only working client. When both work, Claude Code is the default and individual seats can use Codex.
-2. If the check fails, sign in to the CLI under the account running Fulcrum and select **重新检测本机 CLI** in Settings. To use a managed gateway, enter its **Base URL**, **API Key** and **model ID**, select Messages (Claude Code) or Responses (Codex), then select **保存并准备环境**. Setup reuses installed clients and installs missing ones via npm. The default fleet has one assistant, three workers, `full_auto` permissions and `~/workspace`.
-3. Once setup is ready, the assistant conversation opens. Send your request there. Decisions and results return to the same conversation. Open **执行记录** in the sidebar to inspect the work. A short first goal verifies inference with your gateway.
+1. Open **http://127.0.0.1:7788**. On a fresh installation (and when clicking **重新检测本机 CLI**), Fulcrum concurrently probes Claude Code and Codex from empty temporary directories (30-second timeout per CLI; probe turns may count toward your account usage). Verified CLIs reuse their existing login, endpoint and default model immediately. When multiple CLIs work, `execution.default_agent` (default `claude`, falling back to the available engine) serves as the default, while any task or profile can dynamically select another registered CLI (`claude`, `codex`, `gemini`, or custom plugins). To run live probes across *all* registered CLIs—including Gemini CLI and custom plugins—use `fulcrum agents probe`, `/agents probe`, or Web **动态实例 → 探活全部 CLI** (`AgentCliRegistry.probe_all()`).
+2. If the check fails, sign in to your CLI under the account running Fulcrum and click **重新检测本机 CLI** in **设置**. To route Claude Code or Codex through a managed gateway, enter its **Base URL**, **API Key** and **model ID**, select `Messages` (Claude Code) and/or `Responses` (Codex), then select **保存并准备环境**. Setup reuses installed clients and installs missing ones via npm. Default pool settings provide a personal assistant (`fleet.chief`), `execution.max_concurrent_workers: 3`, `full_auto` permissions, and `~/workspace`.
+3. Once ready, the assistant conversation opens. Send your goal directly—decisions and final results return to the same conversation. Open **执行记录** to inspect delegated batches and reports, or **动态实例** to monitor and control live CLI workers.
 
-Try asking “Read the fulcrum README and tell me what this project does and how to start it.” The checkout above is inside the default workspace. For another Git checkout, give the assistant its absolute path so the kernel can prepare an isolated worktree.
+Try asking “Read the fulcrum README and tell me what this project does and how to start it.” The checkout above is inside the default workspace. For another Git checkout, pass its absolute path so the kernel can prepare an isolated worktree.
 
-For a remote trial, keep the server running, for example in tmux. If local port 7788 is busy, forward local port 7789 and open `http://127.0.0.1:7789`. For Responses alone, enter the API prefix to which the client appends `/responses`, usually ending in `/v1`. Use separate gateway entries for protocols with different prefixes or model IDs.
+For a remote trial, keep the server running (for example in `tmux`). If local port 7788 is busy, forward local port 7789 and open `http://127.0.0.1:7789`. For `Responses` alone, enter the API prefix to which Codex appends `/responses` (usually ending in `/v1`). Use separate gateway entries for protocols with different prefixes or model IDs.
 
-### Connect your phone
+---
 
-Install the channel extras from the repository root and start the service with the same Python environment. You can also install just `.[wechat]` or `.[feishu]`.
+## Minimal configuration & legacy migration
+
+The CLI resolves configuration in order: `--config`, `FULCRUM_CONFIG`, an existing `./config.json`, then `~/.fulcrum/config.json`. Fulcrum saves configuration with mode `0600` and preserves `${ENV_VAR}` placeholders for gateway keys. See [config.example.json](config.example.json).
+
+```json
+{
+  "node_name": "local-workstation",
+  "workspace_root": "~/workspace",
+  "agents": {
+    "claude": { "enabled": true, "bin": "claude", "default_model": "", "gateway_protocols": ["messages"] },
+    "codex":  { "enabled": true, "bin": "codex",  "default_model": "", "gateway_protocols": ["responses"] },
+    "gemini": { "enabled": true, "bin": "gemini", "default_model": "", "gateway_protocols": [] }
+  },
+  "execution": {
+    "max_concurrent_workers": 3,
+    "default_agent": "claude",
+    "idle_warm_sec": 300,
+    "auto_release": true
+  },
+  "profiles": {
+    "reviewer": {
+      "agent": "codex",
+      "model": "",
+      "effort": "high",
+      "permission_mode": "read_only",
+      "role": "Code reviewer focused on correctness and regressions",
+      "system_prompt": ""
+    }
+  },
+  "gateways": {
+    "pool": [
+      {
+        "id": "primary",
+        "protocols": ["messages"],
+        "model": "claude-sonnet-4-5",
+        "base_url": "https://api.anthropic.com",
+        "api_key": "${ANTHROPIC_API_KEY}"
+      }
+    ]
+  }
+}
+```
+
+- **`agents.<id>`**: Enable/disable built-in (`claude`, `codex`, `gemini`) or custom registered CLI adapters, set binary paths, default models, managed gateway protocols, and `extra_args`.
+- **`execution`**: Controls the dynamic `WorkerPool` budget (`max_concurrent_workers`), fallback engine (`default_agent`), warm standby idle window (`idle_warm_sec`), and idle auto-release (`auto_release`).
+- **`profiles.<id>`**: Optional reusable presets (`agent`, `model`, `effort`, `permission_mode`, `role`, `workspace`, `system_prompt`, `system_prompt_file`, `gateway_id`). Empty inline `system_prompt` falls back to `system_prompt_file`, and leaving both empty uses built-in kernel rules alone. Both accept `{seat_name}` and `{task_id}`.
+- **`gateways.pool`**: Ordered N-gateway failover pool for CLIs that declare `gateway_protocols` (`messages` / `responses`).
+- **Automatic legacy migration**: Existing configurations using `fleet.workers` or `runtime.claude_bin`/`codex_bin` load losslessly—`max_concurrent_workers` inherits the legacy worker count, `default_agent` normalizes `runtime.provider`, legacy workers are projected into `profiles.<id>` when `profiles` is omitted, and SQLite tables upgrade automatically in place without data loss.
+
+### Configure the kernel in natural language
+
+Ask the assistant in chat, for example:
+- “Set max concurrent workers to 4”
+- “Add a reviewer profile using Codex with high effort and read_only permissions”
+- “Enable Gemini CLI with default model gemini-2.5-pro”
+- “Change the primary gateway model to my-model”
+- “Set the planning budget to 20 turns”
+
+The kernel validates, persists and reports the actual changes across `agents`, `execution`, `profiles`, `gateways.pool`, Web, plugins, and storage paths. To rotate a secret, ask in chat and enter the value in the private field on the authorization card. Sensitive changes require L2 approval; approved startup changes reload automatically and roll back to the previous configuration if restart verification fails.
+
+---
+
+## CLI quick reference
+
+With Python 3.9+ from the repository root (or after `python3 -m pip install -e .` using `fulcrum ...`):
+
+| Command | Description |
+| --- | --- |
+| `python3 -m fulcrum init [--force] [--with-token]` | Generate a `0600` starter config and probe installed local CLIs. |
+| `python3 -m fulcrum setup [--runtime ...] [--workers N] [--workspace DIR]` | Interactive bootstrap wizard (`scripts/bootstrap.sh`) to install CLIs and initialize config. |
+| `python3 -m fulcrum doctor` | Run environment and configuration readiness self-checks. |
+| `python3 -m fulcrum serve [--host 127.0.0.1] [--port 7788]` | Start Fulcrum Kernel, Web Cockpit, and enabled ChannelAdapters. |
+| `python3 -m fulcrum status [--json]` | Show live pool budget, registered Agent CLIs, active dynamic instances, goals, gateways and pending L2 items. |
+| `python3 -m fulcrum agents list [--json]` | List all registered `AgentCliAdapter` engines, binaries, protocols and capabilities. |
+| `python3 -m fulcrum agents probe [--agent <id>] [--timeout 15] [--json]` | Run live health/login probes concurrently across registered Agent CLIs. |
+| `python3 -m fulcrum worker spawn [--agent <id>] [--model <m>] [--effort <e>] [--profile <p>] [--worktree <strategy>] [--repo <r>] [--branch <b>] [--keep-open] [--title <t>] (--prompt <p> \| --prompt-file <path>)` | Spawn a dynamic worker CLI instance (queues automatically when concurrency budget is full). |
+| `python3 -m fulcrum worker list [--all] [--agent <id>] [--status <s>] [--json]` | List dynamic worker instances (`instance_id`, `agent_id`, `model`, `status`, `keep_open`). |
+| `python3 -m fulcrum worker read <instance_id> [--since N] [--json]` | Read live status, last output and incremental stream events of an instance. |
+| `python3 -m fulcrum worker stop <instance_id> [--json]` | Stop a running worker instance cleanly and free its slot. |
+| `python3 -m fulcrum worker release <instance_id> [--json]` | Clear `keep_open`, stop and permanently release an instance. |
+| `python3 -m fulcrum worker keep-open <instance_id> [--off] [--json]` | Enable or disable idle-reclamation protection on an instance. |
+| `python3 -m fulcrum goal create --brief <text> [--boundary <scope>] [--require-check <cmd>]` | Delegate a durable multi-step goal managed end-to-end by the personal assistant. |
+| `python3 -m fulcrum goal list [--json]` / `goal show <id>` | List goals or inspect full detail, tasks, reports and decisions for one goal. |
+| `python3 -m fulcrum goal note <id> --text <note>` | Append owner instructions to an active or waiting goal. |
+| `python3 -m fulcrum goal pause <id>` / `goal resume <id>` | Pause an executing goal or resume an interrupted/failed goal. |
+| `python3 -m fulcrum dispatch --title <t> --prompt <p> [--agent ...] [--profile ...] [--worktree ...]` | Dispatch a standalone work order (retains callback semantics to chief). |
+| `python3 -m fulcrum worktree --task-id <id> --repo <r> [--branch <b>]` / `worktree-clean --task-id <id> [--force]` | Attach or clean up isolated Git worktrees for a task. |
+| `python3 -m fulcrum todo` / `decision log-l1\|ask-l2\|resolve-l2` / `gateway [auto\|<id>]` | Inspect pending L2 items, record/resolve decisions, or inspect/pin the gateway pool. |
+
+### Examples
+
+```sh
+# 1. Inspect and live-probe registered Agent CLI adapters
+python3 -m fulcrum agents list
+python3 -m fulcrum agents probe
+
+# 2. Delegate a durable goal with an acceptance command
+python3 -m fulcrum goal create \
+  --brief "Audit test coverage in my-repo and fix the top edge case" \
+  --boundary "Edit inside the isolated worktree only; ask before changing public APIs." \
+  --require-check "python3 -m unittest discover -s tests"
+
+# 3. Spawn and manage a dynamic worker instance directly
+python3 -m fulcrum worker spawn \
+  --agent codex --model gpt-5-codex --effort high \
+  --worktree new_child --repo my-repo --keep-open \
+  --title "Review edge cases" \
+  --prompt "Inspect the tests and report one important untested behavior."
+python3 -m fulcrum worker list
+python3 -m fulcrum worker read <instance_id>
+python3 -m fulcrum worker keep-open <instance_id> --off
+python3 -m fulcrum worker release <instance_id>
+```
+
+---
+
+## IM & chat commands (0-token)
+
+Messages from the verified owner across Web, WeChat and Feishu support these instant slash commands without consuming model tokens, plus natural-language configuration edits:
+
+| Command | Effect |
+| --- | --- |
+| `/status` | Show concurrency budget, registered Agent CLIs, active dynamic instances, goal counts, adapters, active gateways and pending L2 count. |
+| `/workers` | Show dynamic pool occupancy (`active/max`, queued count), registered CLIs and active `WorkerInstance` rows (`instance_id`, `agent_id`, `model`, `status`, `keep_open`). |
+| `/agents` / `/agents probe` | List registered Agent CLI adapters or trigger live probes. |
+| `/goal <brief> \| <scope>` | Delegate a new durable goal from the current chat channel. |
+| `/goals` | List recent delegated goals, task progress and pending decision IDs. |
+| `/todo` | List all pending L2 decisions, task gates and authorization requests. |
+| `/approve <id> [note]` | Sign off on a pending L2 item (defaults to the assistant's recommendation). |
+| `/reject <id> [reason]` | Reject a pending L2 item (terminates a goal gate, or fails only the blocked task on a task-level gate). |
+| `/gateway` / `/gateway auto` / `/gateway <id>` | Probe gateways, restore automatic failover, or pin compatible protocols to a gateway ID. |
+| `/stop` | Stop the active turn in the current seat/conversation and clear its queue. |
+| `/new` | Stop the active turn, clear its queue and start a fresh session in the current channel. |
+
+---
+
+## Web cockpit & HTTP API
+
+The loopback Web Cockpit (`http://127.0.0.1:7788`) includes **5 navigation views** with real-time SSE (`/api/events`) updates:
+
+1. **助理对话 (`chat`)** — Direct conversation with the personal assistant, paginated message history, inline L2 decision cards and natural-language configuration.
+2. **执行记录 (`goals`)** — Multi-step delegated goals, per-task worktree & integration status, archived `report.md` viewer, live stream telemetry and L1 audit history.
+3. **动态实例 (`instances`)** — Dynamic Multi-Agent CLI Cockpit: concurrency budget bar, registered Agent CLI grid with one-click live probe (**探活全部 CLI**), manual dynamic dispatch form (`agent` / `profile` / `model` / `effort` / `worktree` / `repo` / `keep_open`), and live instance cards (`read` / `stop` / `release` / `keep-open`).
+4. **决策与授权 (`decisions`)** — Inbox Zero queue for pending `goal`, non-blocking `task`, and `tool` L2 cards.
+5. **设置 (`setup`)** — Native CLI detection, ordered N-gateway pool CRUD, `agents` / `execution` / `profiles` editor, and WeChat / Feishu phone pairing.
+
+### Key Dynamic Pool & Dispatch APIs
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /api/agents[?probe=1&agent=<id>&timeout=15]` | List or live-probe registered Agent CLI adapters and capabilities. |
+| `GET /api/instances[?include_released=1&agent=<id>&status=<s>&limit=50]` | List dynamic worker instances along with `active_worker_count`, `max_concurrent_workers`, and `queued_dispatches_count`. |
+| `GET /api/instances/<id>[?since=0]` | Read instance status, last output and incremental stream events. |
+| `POST /api/instances/<id>/stop` | Stop a running instance cleanly. |
+| `POST /api/instances/<id>/release` | Clear `keep_open`, terminate and release an instance slot. |
+| `POST /api/instances/<id>/keep-open` | Toggle idle-reclamation protection (`{"enabled": true\|false}`). |
+| `POST /api/dispatch` | Dynamically dispatch a worker task with `title`, `prompt`, and optional `agent`, `model`, `effort`, `profile`, `worktree` (`none`\|`inherit_goal`\|`new_child`\|`existing_path`), `repo`, `branch`, `workspace`, `permission_mode`, `keep_open`, `callback_chief`. |
+
+All API routes enforce strict loopback binding, `Host`/`Origin` verification, and proxy-header rejection; set `adapters.web.auth_token` to require `Authorization: Bearer <token>`.
+
+---
+
+## Connect your phone (WeChat & Feishu)
+
+Install the channel extras from the repository root and start the service with the same Python environment (or install just `.[wechat]` or `.[feishu]`):
 
 ```sh
 python3 -m venv .venv
@@ -46,110 +210,18 @@ python3 -m pip install -e '.[wechat,feishu]'
 python3 -m fulcrum serve
 ```
 
-Open **设置 → 手机渠道** in the local Web interface.
+Open **设置 → 手机渠道** in the local Web interface:
 
 - **WeChat** — Request a QR code, scan it with your personal account and confirm on your phone. If WeChat displays a pairing code, enter it on the local page. Once paired, send `/status` in the assistant chat to establish the reply context.
-- **Feishu** — Select **连接飞书** and scan the QR code or open the Feishu authorization page. Confirm creation of your personal bot. If prompted to confirm your identity again, use the same Feishu account. Once the settings page shows **已绑定**, send `/status` privately to the bot. Feishu issues the app credentials. The workstation initiates all connections.
+- **Feishu** — Select **连接飞书** and scan the QR code or open the Feishu authorization page to create your personal bot. If prompted to verify identity again, use the same Feishu account. Once **已绑定** appears, send `/status` privately to the bot. The workstation initiates all outbound long connections.
 
-**Existing organization apps.** An operator can set `FULCRUM_FEISHU_APP_ID` and `FULCRUM_FEISHU_APP_SECRET` in the service environment. Members can then select **组织应用** and authorize with their own account. Enable the bot, grant `im:message.p2p_msg:readonly` and `im:message:send_as_bot`, select long connection mode, subscribe to `im.message.receive_v1` and publish the app to the intended members.
+**Existing organization apps.** An operator can set `FULCRUM_FEISHU_APP_ID` and `FULCRUM_FEISHU_APP_SECRET` in the service environment so members can choose **组织应用** and authorize with their own account. Enable the bot, grant `im:message.p2p_msg:readonly` and `im:message:send_as_bot`, enable long connection mode, subscribe to `im.message.receive_v1` and publish the app to intended members.
 
-Each channel accepts private text from its paired owner. Delegate in plain language and reply with `/approve <id> [choice]` or `/reject <id> [reason]`. Keep the workstation and service online to receive notifications. Bindings persist in the workstation data directory under `channels/`. Unlink the account from the same settings page. Each new pairing has its own delivery destination.
-
-### Server account
-
-For a fresh installation as Linux root, place the code in a root-managed, service-readable directory such as `/opt/fulcrum` and run `python3 -m fulcrum serve` there. On systems with `useradd`, the first `init`, `serve`, `setup` or bootstrap script creates or reuses a system account named `fulcrum`. A new account has a non-login shell and home `/var/lib/fulcrum`. The kernel drops root privileges and supplementary groups before running Web, package installation or agent CLIs. Ordinary users run under their own identities. CLI detection runs as the service user. A newly created service account needs its own CLI login or gateway configuration.
-
-The new account uses `/var/lib/fulcrum/.fulcrum/config.json` and `/var/lib/fulcrum/workspace`. Enter the generated `adapters.web.auth_token` in the Web connection dialog on first use. For tasks that modify Fulcrum itself, use a separate Git checkout in the service account’s workspace and keep the administrator installation root-owned. For a fresh ordinary-user installation on a shared host, `python3 -m fulcrum init --with-token` generates a token. An empty token allows other local processes to call the Web API.
-
-Existing root-owned installations with all seats explicitly using or inheriting `safe` or `read_only` can continue under root. To test a separate instance alongside one, run `python3 -m fulcrum --config /var/lib/fulcrum/.fulcrum/config.json serve --port 7789` from the root-managed checkout and configure the gateway there. Each instance has its own credentials, database and worktrees. Stop the old service and back it up before migrating existing history.
-
-### Configure the kernel in natural language
-
-Ask the assistant in chat, for example “Set max concurrent workers to 4”, “Add a reviewer profile using Codex”, “Change the primary model to my-model”, or “Set the planning budget to 20 turns”. The kernel validates, persists and reports the change. You can also ask about the current configuration.
-
-This covers `agents` (enable/disable, binary path, default model, gateway protocols), reusable `profiles` (role/agent/model/effort/prompt presets), `execution` (`max_concurrent_workers`, `default_agent`, `idle_warm_sec`, `auto_release`), gateway profiles, Web, plugins and storage paths. Legacy `fleet.workers` configurations are automatically migrated into `profiles` and `execution.max_concurrent_workers`. To rotate a key, ask in chat and enter its value in the private field on the authorization card. Changing a gateway’s Base URL or proxy also requires its credentials. Gateway-specific environment settings, including custom authentication headers, apply to their original destination. Specify any overrides needed for the new destination. Sensitive changes show the proposed fields for approval. The service reloads approved startup changes and restores the preceding configuration on startup failure. Changing the data directory switches the active state database. The advanced forms remain available.
-
-For interactive installation, run `bash scripts/bootstrap.sh` from the checkout, or use `python3 -m fulcrum setup`. The script can install the selected CLIs via npm, create the workspace and write the configuration. Run `python3 -m fulcrum doctor` to check readiness. An editable install (`python3 -m pip install -e .`) also makes the `fulcrum` command available from other directories.
-
-The CLI checks `--config` first, followed by `FULCRUM_CONFIG`, an existing `./config.json`, then `~/.fulcrum/config.json`. Fulcrum writes the configuration with mode `0600` and supports environment references such as `${ANTHROPIC_API_KEY}` for gateway keys. [Example configuration](config.example.json)
-
-### Customize agents and dynamic profiles
-
-Configure the assistant in `fleet.chief`, registered CLI adapters in `agents.<id>`, pool budget in `execution`, and reusable worker presets in `profiles.<id>` (either via Web **设置** or natural language). Use `system_prompt` to add a specialty, working preferences or a reporting format. An empty inline field selects `system_prompt_file`. Leaving both empty uses the built-in prompt alone. Both sources accept `{seat_name}` and `{task_id}`. Kernel rules take precedence when instructions conflict.
-
-Set `workspace` on a profile or the assistant to override the global `workspace_root`. Work orders accept a repository name under the workspace or an absolute Git checkout path. The service account needs permission to create branches and worktrees in that repository. Different tasks in the same goal can run concurrently on different CLIs (e.g. Claude Code, Codex, Gemini CLI, or custom registered adapters). [Assistant kernel design and capability inventory (Chinese)](docs/ASSISTANT_KERNEL.zh-CN.md)
-
-## Delegate a goal or manage dynamic CLI instances from the CLI
-
-With the server running (`python3 -m fulcrum serve`), you can delegate a durable multi-step goal, inspect/probe registered Agent CLIs, or spawn and control dynamic worker instances directly:
-
-```sh
-# Inspect and live-probe registered Agent CLI adapters
-python3 -m fulcrum agents list
-python3 -m fulcrum agents probe
-
-# Recommended: delegate a durable goal managed end-to-end by your personal assistant
-python3 -m fulcrum goal create \
-  --brief "Compare the supplier quotes in my workspace and write a recommendation" \
-  --boundary "Read the quotes and prepare a draft. Ask me before contacting a supplier."
-
-python3 -m fulcrum goal list
-
-# Or: spawn and manage a dynamic worker CLI instance directly
-python3 -m fulcrum worker spawn --agent codex --model gpt-5-codex --effort high \
-  --repo my-repo --title "Review test coverage" \
-  --prompt "Inspect the tests and report one important untested behavior."
-python3 -m fulcrum worker list
-python3 -m fulcrum worker read <instance_id>
-python3 -m fulcrum worker stop <instance_id>
-python3 -m fulcrum worker release <instance_id>
-```
-
-Within a delegated goal, sequential tasks targeting the same repository automatically reuse the goal's feature branch and worktree, while concurrent tasks on the same repository isolate onto separate worktrees. Before the next batch the kernel applies each child’s file changes to the goal worktree. Conflicts require a verified integration work order before delivery. After reviewing changes, run `python3 -m fulcrum worktree-clean --task-id <task_id>` to remove a completed worktree.
-
-## How it works
-
-| Component | Current behavior |
-| --- | --- |
-| Seats and channels | Each worker can have its own role, runtime, permission mode and preferred gateway. Conversations are matched by seat and channel ID. A message for a different channel queues in SQLite when its seat is busy. Use distinct channel IDs across adapters. |
-| Claude Code | On worker seats the runtime can inject a same-session follow-up into a running process, keep it warm after a conversational turn (five minutes by default), and resume a saved session. The default reuse window is 90 minutes, with rotation at 35 turns or 4 MB of Claude session history. |
-| Codex CLI | Each turn sends its prompt on stdin to `codex exec --json`. Chats and goal planners resume their own threads. The kernel supplies current goal state on each planning turn and refreshes the status snapshot on each assistant chat turn. |
-| Gateways | The cockpit can add, edit, reorder, pin and probe gateways. In automatic mode, recognized errors can put a gateway on cooldown and trigger one failover retry for the turn. The Claude driver also checks for known quota messages in otherwise successful responses. |
-| Decisions and L3 | L1 records audits. L2 records owner decisions and authorizations. On Claude Code, a native `PreToolUse` hook blocks dangerous commands and secret-file reads synchronously before execution; stream monitoring and secret redaction cover all runtimes. |
-| Storage and context | SQLite in WAL mode persists state; full worker reports are archived to `0600` files under `reports/` with bounded context summaries fed to the assistant. SSE streams live updates to the cockpit. |
-
-The assistant can turn an owner's chat message into a durable goal without shell access. Solo goals open a feature worktree when the assistant's workspace is a Git checkout. From a directory containing repositories, the assistant can select the target before editing. A goal pauses after `runtime.max_planning_turns` planning turns (default 15). Resuming grants another planning budget.
-
-Each gateway stores its native protocols in `protocols`, for example `["messages", "responses"]`. With both selected, enter the shared API root (optionally ending in `/v1`) and a model available through both protocols. The clients use `/v1/messages` and `/v1/responses` under that root. If the gateway uses separate prefixes or model IDs, add two single-protocol entries. For Responses alone, enter the API prefix to which Codex appends `/responses`. To use Codex on one seat, ask the assistant “Switch worker B to Codex”. Chat Completions is deferred until a native CLI supports it. Legacy gateway `provider` values remain readable. Automatic failover uses compatible endpoints. Older configurations infer the protocol from seat pins, recognizable model names, then the default runtime. HTTP 404 or 405 on the model listing establishes reachability. A completed model turn verifies inference.
-
-The default `full_auto` mode passes `--dangerously-skip-permissions` to Claude Code and `--dangerously-bypass-approvals-and-sandbox` to Codex. Choose `safe` or `read_only` globally or per seat in advanced settings. Claude Code 2.1.353 rejects its skip-permissions flag under root. The dedicated service account can use full-auto mode.
-
-Choose `managed` in advanced settings to use the local CLI’s native permissions. Claude Code can send a tool permission request to the original conversation. Codex runs through non-interactive `codex exec`. The tool permission card is currently available for Claude. For decisions you reserved in the goal, Fulcrum records your answer and returns it to the assistant to continue the work.
-
-Claude's `safe` mode preapproves specific common verification commands, including `git status`, `pytest -q`, `python3 -m unittest discover -s tests` and `npm test`. Running tests executes the workspace's code. When Claude requests permission for a tool, the original conversation shows its input. Your answer applies once to the waiting CLI call. Cancellation or restart expires the request. Read-only seats keep Bash disabled.
-
-### Local chat commands
-
-The kernel handles these commands directly for messages marked as coming from the owner across Web and any attached IM adapter.
-
-| Command | Effect |
-| --- | --- |
-| `/goal <brief> \| <scope>` | Delegate a new durable goal from the current chat channel. |
-| `/goals` | List recent delegated goals, task progress and pending request IDs. |
-| `/todo` | List pending L2 decisions and authorizations. |
-| `/approve <id> [note]`, `/reject <id> [reason]` | Sign off (defaults to recommendation) or reject a pending L2 item directly in chat. |
-| `/status` | Show concurrency budget, registered Agent CLIs, active dynamic instances, goal counts, adapters, active gateway and pending decision count. |
-| `/workers` | Show concurrency budget, registered Agent CLIs and active dynamic instances (`instance_id`, `agent_id`, `model`, `status`, `keep_open`). |
-| `/agents` | Show registered Agent CLI adapters (`/agents probe` runs live probes). |
-| `/gateway`, `/gateway auto`, `/gateway <id>` | Probe gateways, restore automatic selection, or pin compatible protocols to a configured gateway. Other protocols continue automatic selection. |
-| `/stop` | Stop the selected seat (pausing any active goal turn) and clear its queued messages. |
-| `/new` | Stop the selected seat, clear its queue and start fresh in the current channel. |
+Each channel accepts private text only from its paired owner and maintains an independent queue keyed by `(adapter, channel_id)`. Bindings persist with mode `0600` under `<data_dir>/channels/`. Unlink from the same settings page; each new pairing receives a fresh delivery destination.
 
 ### Connect another channel
 
-Web, WeChat and Feishu are bundled. To connect another service, implement `ChannelAdapter` to translate incoming messages and deliver replies. The example has hooks for polling and sending. Supply the calls to your service's API. [Example adapter](examples/custom_adapter_example.py)
-
-To load the example when starting from the repository root, include this fragment in your configuration and restart Fulcrum.
+To connect another messaging service, implement `ChannelAdapter` (`fulcrum/adapters/base.py`; see [examples/custom_adapter_example.py](examples/custom_adapter_example.py)) and register it under `adapters.plugins`:
 
 ```json
 {
@@ -164,11 +236,44 @@ To load the example when starting from the repository root, include this fragmen
 }
 ```
 
+---
+
+## How it works
+
+| Component | Current behavior |
+| --- | --- |
+| Dynamic `WorkerPool` & `profiles` | Workers spawn on demand as `WorkerInstance`s up to `execution.max_concurrent_workers`, with overflow queueing and automatic slot reclamation. Optional `profiles` encapsulate reusable agent/model/effort/prompt/workspace presets. |
+| Pluggable `AgentCliAdapter` SPI | Built-in adapters cover **Claude Code** (`claude`, persistent `stream-json` warm standby + `--resume` + `PreToolUse` hook + stdio tool permissions), **OpenAI Codex** (`codex exec --json` + thread resume + OS sandbox), and **Google Gemini CLI** (`gemini --output-format stream-json` + `--resume` + sandbox). Custom adapters register via `AgentCliRegistry.register()`. |
+| Per-channel isolation | Coordinator chats queue independently per `(source_adapter, channel_id)` in SQLite `pending_chats`, while external replies retry reliably through `delivery_outbox`. |
+| Ordered N-Gateway pool | Gateways declare supported `protocols` (`messages` for Claude Code, `responses` for Codex). Automatic mode detects 401/429/5xx, transport errors and disguised HTTP 200 quota banners, cools down hourly quota walls to `:00:15`, probes recovered primary endpoints, and safely retries once on failover. |
+| L1 / L2 / L3 & non-blocking Task Gates | L1 logs silent audits. L2 separates `goal`-level approvals, non-blocking `task`-level Gates (pausing only the blocked job while sibling workers keep running), and Claude `tool`-level permission cards. L3 uses synchronous `PreToolUse` hooks on Claude Code and degrades to stream-event monitoring + process-group termination on non-hook CLIs (Codex, Gemini, custom plugins), with secret redaction across all runtimes. |
+| Worktrees, storage & bounded context | Four worktree strategies (`inherit_goal`, `new_child`, `existing_path`, `none`) with GC-safe snapshot refs and lossless cross-batch integration. SQLite WAL stores all state; full worker outputs archive to `0600` files under `reports/<job_id>/report.md` with bounded summaries fed to the assistant. |
+
+The assistant can convert an owner's chat message into a durable goal without shell access. Each goal pauses after `runtime.max_planning_turns` turns (default `15`) and grants a fresh budget when resumed.
+
+Permission modes apply consistently across CLIs:
+- `full_auto` (default): `--dangerously-skip-permissions` (Claude Code), `--dangerously-bypass-approvals-and-sandbox` (Codex), `--yolo` (Gemini CLI). Note that Claude Code 2.1.353+ rejects skip-permissions under Linux `root`; use the dedicated service account below.
+- `safe`: Claude Code `acceptEdits` with a verification command allowlist (`git status`, `pytest`, `unittest`, `npm test`), L3 `PreToolUse` hook and interactive tool permission cards; Codex `workspace-write` sandbox; Gemini `--sandbox --approval-mode auto_edit`.
+- `read_only`: Claude Code plan mode with `Bash,Edit,Write,NotebookEdit` disabled; Codex `read-only` sandbox; Gemini `--sandbox --approval-mode plan`.
+- `managed`: inherits each local CLI's native permission configuration (with interactive tool permission cards routed back to chat on Claude Code).
+
+---
+
+## Server account (Linux root)
+
+For a fresh installation as Linux `root`, place the code in a root-managed, service-readable directory such as `/opt/fulcrum` and run `python3 -m fulcrum serve` there. On systems with `useradd`, the first `init`, `serve`, `setup` or bootstrap script creates or reuses a system account named `fulcrum` (non-login shell, home `/var/lib/fulcrum`). The kernel drops root privileges and supplementary groups before running Web, npm installation or agent CLIs. Ordinary users run under their own identities.
+
+The service account uses `/var/lib/fulcrum/.fulcrum/config.json` and `/var/lib/fulcrum/workspace`. Enter the generated `adapters.web.auth_token` in **连接凭据** on first Web connection. For ordinary users on a shared host, run `python3 -m fulcrum init --with-token` to generate a token.
+
+---
+
 ## Operational limits
 
-- Each session retains two raw CLI event segments of up to 4 MiB each. Conversations, goals, decisions, audits and complete reports are retained. To archive an installation, stop the kernel and back up its data directory, repositories and any external worktrees. A new data directory can hold the next period of activity.
-- **Restart recovery.** Goals and pending requests persist in SQLite. A step interrupted during execution requires inspection before resuming. Queued seat chats resume from SQLite after restart.
-- **Permissions and logs.** An authorization answer preserves the configured CLI sandbox. Claude’s PreToolUse hook denies matching calls before execution and returns feedback to the model. Codex monitoring reacts to CLI events and an operation may already have started. These checks cover recognized patterns. Filesystem and process isolation depend on the CLI sandbox and OS permissions. With guardrails enabled Fulcrum filters recognized secrets from its transcripts and stderr logs. Model clients and repositories manage their own files.
+- **Restart recovery.** Goals, pending chats, outbox deliveries and decisions persist in SQLite. Steps interrupted mid-execution are marked `interrupted` for inspection before resuming; queued chats and dispatches resume cleanly after restart.
+- **Retention.** Each session retains two raw CLI event segments up to 4 MiB each. Conversations, goals, decisions, audits and archived `report.md` files persist indefinitely until you stop the kernel and archive/rotate the data directory.
+- **Permissions and logs.** Owner answers never escalate the configured CLI sandbox. Claude's `PreToolUse` hook denies matching calls before execution; non-hook CLIs react to stream events and kill the process group, so verify side effects after an `l3_blocked` event. Recognized secrets are scrubbed from transcripts and stderr logs.
+
+---
 
 ## Tests and roadmap
 
@@ -176,9 +281,9 @@ To load the example when starting from the repository root, include this fragmen
 python3 -m unittest discover -s tests -v
 ```
 
-The suite exercises dispatch, channel queues, failure callbacks, gateway selection, the Web API and worktree cleanup. The subprocess scenarios launch local scripts that emit representative Claude and Codex events. When Claude Code is installed, the suite also runs its native permission engine against a loopback Messages endpoint. These tests run without paid model calls. [Native CLI test](tests/test_claude_permissions.py) · [End-to-end scenarios](tests/test_end_to_end_scenarios.py)
+The test suite covers the `AgentCliAdapter` SPI and registry (`test_cli_adapters.py`), `WorkerPool` budgeting/reclamation/`keep_open` (`test_worker_pool.py`), dynamic dispatch/worktree strategies/non-blocking task gates (`test_dynamic_dispatch.py`), goal workflows (`test_goal_workflow.py`), gateway failover (`test_gateway.py`), Web APIs (`test_web_api.py`), concurrency/lock regressions (`test_review_regressions.py`), and end-to-end subprocess scenarios simulating Claude, Codex, Gemini, and custom third-party CLIs (`test_end_to_end_scenarios.py`). When Claude Code is installed locally, `test_claude_permissions.py` also exercises its native permission engine against a loopback endpoint without paid model calls.
 
-The current kernel runs on one workstation. Web, WeChat and Feishu use the same kernel. Multi-node federation, additional runtimes, scheduled jobs and webhook triggers are roadmap items. [Architecture notes](docs/ARCHITECTURE.md)
+The current kernel runs on a single workstation. Multi-workstation federation, scheduled Cron jobs, and Webhook triggers are planned next. See [Architecture Design](docs/ARCHITECTURE.md) and [Assistant Kernel Design (Chinese)](docs/ASSISTANT_KERNEL.zh-CN.md).
 
 ## License
 

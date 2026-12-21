@@ -1,20 +1,120 @@
 # Fulcrum Architecture Design
 
-## 1. Design Philosophy: Personal Chief-of-Staff Kernel
+## 1. Design Philosophy: Personal Assistant + Dynamic Multi-Agent CLI Pool
 
-Claude Code and Codex execute work using the tools and accounts available on the workstation. Fulcrum coordinates the goal across turns and conversations.
+Fulcrum is a single-workstation Agent Kernel that lets an owner delegate durable goals to a personal assistant (`fleet.chief`) backed by a **dynamic multi-Agent CLI worker pool**. Instead of pinning work to static seats or re-implementing agent tool loops, Fulcrum orchestrates native coding CLIs on the workstation through a pluggable adapter SPI.
 
-1. **Exception-Driven Delegation.** The owner gives the assistant (`fleet.chief`) an objective and the scope of its authority. The assistant assigns work, handles recoverable failures and delivers the requested result. When a choice belongs to the owner, the kernel records the answer and resumes the same goal. A text deliverable can go directly to the original conversation. The owner can also request a file or specify a command that must succeed.
-2. **BYO-CLI + BYO-Gateway.** Rather than re-implementing agent tool loops, Fulcrum schedules native Claude Code and OpenAI Codex CLI processes directly—inheriting their sandboxes, prompt caching, and native tools—while adding an ordered N-gateway failover pool that absorbs rate limits, hourly quota walls, and disguised HTTP 200 quota banners.
-3. **One Durable Kernel, Pluggable Channels.** SQLite in WAL mode stores goal state, worktree references, decisions, and undelivered decision continuations. Worker reports live under `~/.fulcrum/reports/<job_id>/report.md`. Web is the loopback-only interface for setup, assistant chat and execution history; any `ChannelAdapter` (including the bundled WeChat and Feishu private text channels) automatically gains `/goal`, `/goals`, `/approve`, `/reject`, deduplicated L2 prompts, and final delivery notifications without duplicating orchestration logic. [Goal state machine and capability inventory (Chinese)](ASSISTANT_KERNEL.zh-CN.md)
-
-- **Lock-free I/O scheduling.** Seat reservations and goal transitions occur atomically under the kernel lock; Git worktree preparation and CLI subprocess spawning execute outside the lock with `GIT_TERMINAL_PROMPT=0` so repository I/O never stalls the control plane.
-- **Goal worktree continuity.** Sequential tasks on the same repository within a goal share its worktree and `feat/<goal_id>` branch so uncommitted and committed changes carry forward; concurrent tasks start in separate worktrees from the same snapshot. Shared Git refs retain the fork snapshots through garbage collection. Worktree cleanup removes its snapshot refs. A clean primary at the original fork can fast-forward to a clean worker’s commits. In other cases the kernel applies the file delta and preserves the worker branch with its commits. A conflict keeps both copies and requires an integration work order before delivery.
-- **Bounded long-task context.** Complete worker outputs persist to `report.md` (`0600`), while older or oversized reports are compacted with file pointers in the assistant's planning context.
+1. **Exception-Driven Delegation.** The owner gives the assistant an objective, authority boundaries, and optional acceptance commands (`required_checks`). The assistant decomposes the goal, spawns dynamic workers within the concurrency budget, handles recoverable failures, and returns verified deliverables to the originating conversation. Only material trade-offs, unresolved uncertainty, unaccepted risks, or reserved authorizations escalate to the owner as L2 items.
+2. **Pluggable BYO-CLI (`AgentCliAdapter`) + Ordered BYO-Gateway.** Fulcrum dispatches native local CLIs—Claude Code, OpenAI Codex, Google Gemini CLI, or third-party custom adapters—directly, inheriting their native toolchains, prompt caches, and OS sandboxes. For CLIs that declare managed gateway protocols (`messages` / `responses`), Fulcrum layers an ordered N-gateway failover pool that absorbs rate limits, hourly quota walls, and disguised HTTP 200 quota banners.
+3. **One Durable Kernel, Pluggable Channels.** SQLite in WAL mode is the single source of truth for goals, dynamic worker sessions, messages, outbox deliveries, decisions, audits, and telemetry. Complete worker reports are archived under `~/.fulcrum/reports/<job_id>/report.md` (`0600`). Web is the loopback-only cockpit; any `ChannelAdapter` (including bundled WeChat and Feishu private text channels) shares the exact same delegation, L2 approval, and delivery lifecycle. See also: [Assistant kernel design and capability inventory (Chinese)](ASSISTANT_KERNEL.zh-CN.md).
 
 ---
 
-## 2. Claude Code conversational sessions (`fulcrum/core/runtime.py`)
+## 2. High-Level Architecture & Component Responsibilities
+
+```text
+  Web Cockpit (5 views, HTTP + SSE)   WeChat (iLink)   Feishu (WS)   Custom ChannelAdapter
+                 │                         │               │                  │
+                 └─────────────────────────┴───────┬───────┴──────────────────┘
+                                                   ▼
+                                   ┌───────────────────────────────┐
+                                   │         FulcrumKernel         │
+                                   │ (orchestrator.py, commands.py)│
+                                   │  • Per-(adapter, channel_id)  │
+                                   │    independent chat queues    │
+                                   │  • Concurrency budget queue   │
+                                   └──────┬──────────┬────────┬────┘
+                                          │          │        │
+                 ┌────────────────────────┘          │        └──────────────────────┐
+                 ▼                                   ▼                               ▼
+     ┌───────────────────────┐        ┌──────────────────────────┐      ┌────────────────────────┐
+     │      GoalEngine       │        │        WorkerPool        │      │  Governance & Config   │
+     │       (goals.py)      │        │       (runtime.py)       │      │ decision.py            │
+     │ • Multi-batch planner │        │ • WorkerInstance pool    │      │ guardrails.py          │
+     │ • Non-blocking task   │        │ • max_concurrent_workers │      │ tool_permissions.py    │
+     │   L2 Gates            │        │ • keep_open & reap_idle  │      │ config_service.py      │
+     │ • WorktreeManager     │        │ • AgentCliRegistry SPI   │      │ config_changes.py      │
+     └───────────┬───────────┘        └────────────┬─────────────┘      └───────────┬────────────┘
+                 │                                 │                                │
+                 │                    ┌────────────┴────────────┐                   │
+                 │                    ▼                         ▼                   │
+                 │         ┌────────────────────┐    ┌────────────────────┐         │
+                 │         │  AgentCliAdapter   │    │   GatewayManager   │         │
+                 │         │ claude|codex|gemini│    │   (gateway.py)     │         │
+                 │         │ + custom plugins   │    │ N-gateway failover │         │
+                 │         └────────────────────┘    └────────────────────┘         │
+                 │                                                                  │
+                 └──────────────────────────────┬───────────────────────────────────┘
+                                                ▼
+                      ┌──────────────────────────────────────────────────┐
+                      │  StateStore (SQLite WAL) + EventBus + Reports    │
+                      │  fulcrum.db · reports/<job_id>/report.md (0600)  │
+                      └──────────────────────────────────────────────────┘
+```
+
+---
+
+## 3. Pluggable CLI Adapter SPI & Registry (`fulcrum/core/cli_adapters/`)
+
+All heterogeneous coding CLIs are abstracted behind `AgentCliAdapter` (`fulcrum/core/cli_adapters/base.py`) and managed by the thread-safe `AgentCliRegistry` (`fulcrum/core/cli_adapters/registry.py`).
+
+### 3.1 Adapter SPI Contract
+
+Every adapter declares static metadata and a frozen `AgentCapabilities` matrix:
+
+| Capability flag | Meaning |
+|---|---|
+| `supports_stream_stdin` | Persistent subprocess accepts follow-up turns over stdin (`live_inject` and warm standby). |
+| `supports_resume` | Can resume a prior session/thread ID across subprocess restarts. |
+| `supports_pretool_hook` | Supports synchronous pre-execution tool hooks (Claude Code `PreToolUse`). |
+| `supports_model_override` | Accepts per-task model overrides (`LaunchSpec.model`). |
+| `supports_effort` | Accepts per-task reasoning effort overrides (`low` / `medium` / `high` / `max`). |
+| `supports_os_sandbox` | Provides a native OS-level sandbox flag (e.g., Codex `--sandbox`, Gemini `--sandbox`). |
+| `supports_permission_prompt_stdio` | Can emit interactive stdio tool permission requests (`control_request`) routed to the owner conversation. |
+
+Each adapter implements four core methods:
+- `probe(binary, env, timeout)` — runs an isolated health/auth probe in an empty temporary directory with process-group timeout cleanup (`run_probe_subprocess`), returning a `ProbeResult`.
+- `build_launch(spec: LaunchSpec, gw: Optional[GatewayProfile]) -> LaunchPlan` — produces the exact command array, scrubbed environment (stripping `excluded_env_keys` and unrelated provider tokens), `cwd`, and stdin framing.
+- `parse_stream_line(line, ...)` — decodes one line of CLI stdout into normalized `StreamEvent`s.
+- `extract_result(events)` — aggregates turn events into a normalized `TurnOutcome` (`text`, `is_error`, `session_id`, `used_tool`, `turn_completed`, `queued_turn_count`, etc.).
+
+### 3.2 Built-in Adapters (`create_default_registry()`)
+
+| Adapter ID | Aliases | Default Binary | Gateway Protocols | Key Capabilities |
+|---|---|---|---|---|
+| `claude` (`ClaudeCodeAdapter`) | `claude-code` | `claude` | `["messages"]` | `stream_stdin`, `resume`, `pretool_hook`, `model_override`, `effort`, `permission_prompt_stdio` |
+| `codex` (`CodexAdapter`) | `openai-codex` | `codex` | `["responses"]` | `resume`, `model_override`, `effort`, `os_sandbox` |
+| `gemini` (`GeminiCliAdapter`) | `gemini-cli` | `gemini` | `[]` (native auth) | `resume`, `model_override`, `os_sandbox` |
+
+### 3.3 Registering a Third-Party Custom CLI Adapter
+
+1. Subclass `AgentCliAdapter`, set `id`, `display_name`, `default_bin`, `gateway_protocols`, `excluded_env_keys`, and `capabilities`, and implement `probe`, `build_launch`, `parse_stream_line`, and `extract_result`.
+2. Register the instance into the kernel's `AgentCliRegistry` via `registry.register(MyCustomAdapter())`.
+3. Optionally configure binary path, enablement, default model, gateway protocols, and extra CLI flags under `agents.<id>` in `config.json`.
+
+Once registered, the custom CLI automatically participates in `fulcrum agents list|probe`, `fulcrum worker spawn --agent <id>`, Goal dynamic dispatch, `WorkerPool` budgeting, L3 degraded guardrails, and the Web **动态实例** cockpit.
+
+---
+
+## 4. Dynamic `WorkerPool` & Instance Lifecycle (`fulcrum/core/runtime.py`)
+
+`WorkerPool` replaces fixed worker slots with on-demand `WorkerInstance` objects keyed by unique `instance_id` (`wrk_...`). At the runtime routing layer, `CompositeRuntime` delegates `claude` and `codex` executions to their specialized `ClaudeCodeRuntime` and `CodexRuntime` drivers (preserving native warm standby, `live_inject`, L3 `PreToolUse` hooks, and OS sandboxes), while routing all other registered `AgentCliAdapter` implementations (such as `gemini` and custom plugins) transparently through `WorkerPool`.
+
+### 4.1 Concurrency Budget & Overflow Queueing
+
+- **Budget enforcement.** `execution.max_concurrent_workers` (default `3`) caps total active worker instances (`starting`, `running`, `warm_standby`, `idle`, or `keep_open=True` / pending tool permissions).
+- **Graceful slot reclamation.** Before rejecting or queueing a new dispatch at budget, the kernel calls `WorkerPool.reclaim_one_idle()` **outside** `_dispatch_lock` to evict the oldest idle/warm-standby instance that is neither `keep_open` nor waiting on an unresolved tool permission.
+- **Overflow queue.** If all budget slots remain occupied, `FulcrumKernel.dispatch_worker_task()` persists the session with `status="queued"` and appends the dispatch entry to `_pending_dispatches` (and GoalEngine keeps excess batch jobs `queued`). Whenever any worker finishes, stops, releases, or clears `keep_open`, `on_slot_freed` triggers `_drain_pending_dispatches()` and wakes `GoalEngine` to immediately fill the freed capacity.
+
+### 4.2 `keep_open` & Idle Reclamation Protection
+
+- Each persistent streaming instance runs its own per-instance watchdog that closes idle processes once idle time exceeds `execution.idle_warm_sec` (default `300s`), transitioning the exited instance to `done` while protecting instances with `keep_open=True` or unresolved tool permissions.
+- `WorkerPool` also exposes `reap_idle()` for explicit idle reclamation (transitioning reclaimed instances to `released` when `execution.auto_release` is `true`, default), and `FulcrumKernel` proactively invokes `reclaim_one_idle()` before overflow queueing when the concurrency budget is full.
+- Instances marked `keep_open=True` (via CLI `fulcrum worker keep-open`, API `POST /api/instances/<id>/keep-open`, or dispatch option) or holding active `pending_permissions` are **strictly protected** from the per-instance watchdog, `reap_idle()`, and budget eviction (`reclaim_one_idle()`). Explicit `release(instance_id)` clears `keep_open`, terminates the process group, and frees the concurrency slot.
+
+### 4.3 Conversational & Persistent Session Lifecycle
+
+Adapters with `supports_stream_stdin=True` (such as Claude Code) follow the persistent warm-standby lifecycle:
 
 ```text
                 ┌───────────────┐
@@ -27,54 +127,117 @@ Claude Code and Codex execute work using the tools and accounts available on the
                 └───────┬───────┘
                         │ result (queued_turn_count == 0)
                         ▼
-                ┌───────────────┐   follow-up < 5 min
+                ┌───────────────┐   follow-up < idle_warm_sec (300s)
                 │ warm_standby  │──────────────────────▶ running (reuse process)
-                │  (0..300s)    │
                 └───────┬───────┘
-                        │ idle >= 300s (release idle CLI process)
+                        │ idle >= idle_warm_sec (unless keep_open=True)
                         ▼
                 ┌───────────────┐   follow-up < 90 min & < 4MB / 35 turns
                 │  sticky_idle  │────────────────────────────────────────▶ --resume
                 └───────┬───────┘
                         │ expired window, size/turn limit reached, or /new
                         ▼
-                   new session (may carry over last result preview)
+                   new session (carries recent context summary)
 ```
 
-The diagram uses the default time and size limits.
-
-- **Work orders.** A dispatched task has `conversational=False`. A chat arriving while that task is busy queues on the seat. Follow-ups to a running session with attached worktrees also queue so an active CLI can finish in its original directory. The next turn uses the bound worktree.
-- Outbound adapter calls run in order on a dedicated thread per channel. A goal’s decision card and its chat message commit in one SQLite transaction. A terminal goal and its delivery message also commit together. Web can recover both from history after a restart. External delivery uses a SQLite outbox, with ordered retries after send failures and restarts. Adapters should deduplicate using the outbound message ID. A slow transport can delay its own deliveries. Live telemetry can be dropped under backlog.
-- **Channel matching.** SQLite finds the latest session for the seat, adapter, channel ID and conversation type. A chat `/new` seals that conversation. Adapters should supply globally unique message IDs so a repeated delivery can be acknowledged without repeating the command.
-- **Follow-ups.** When a Claude result supplies `queued_turn_count`, the driver uses it to update the number of in-flight turns. Codex queues follow-ups and attempts to resume using the saved thread ID.
+Adapters with `supports_stream_stdin=False` and `supports_resume=True` (such as Codex and Gemini CLI) queue follow-ups cleanly and spawn the next turn using their native resume flags (`codex exec resume`, `gemini --resume`) when a session/thread ID is saved.
 
 ---
 
-The WeChat adapter pairs the owner by QR code, polls iLink with a persistent cursor and replies using the owner's latest context token. The Feishu adapter uses PersonalAgent device registration by default. When registration omits the tenant, a second device authorization must identify the same open ID. An operator-provided organization app can use device authorization directly. New bindings match the recipient app, sender open ID and tenant before accepting private text, and address replies to the verified open ID. Older bindings retain their original chat destination. Pending device codes and user access tokens stay in memory. Personal app secrets persist in the local binding file. Organization app secrets come from the service environment. Its SDK process receives WebSocket events and acknowledges private text events after the kernel handles them. The adapters filter identities before entering the kernel, derive inbound IDs from platform message IDs and provide stable per-part outbound IDs on retries. Platform-side duplicate suppression depends on the transport. Each pairing receives a fresh channel ID so old outbox entries cannot be sent to a replacement account. Binding files use mode `0600` under the data directory's `channels/` folder.
+## 5. Orchestrator Routing, Locking & Channel Isolation (`fulcrum/core/orchestrator.py`)
 
-## 3. Ordered gateway pool (`fulcrum/core/gateway.py`)
+### 5.1 Per-`(adapter, channel_id)` Independent Queueing
 
-On first initialization a short model turn checks each installed CLI. Native sessions inherit that client’s provider and model settings. Fulcrum still supplies seat permissions, the workspace and Claude tool hooks. The saved readiness result is reused on Web reads. Explicitly configuring a managed gateway replaces native routing.
+- **Coordinator chat isolation.** Chief conversations are keyed by `chat:<seat_id>:<source_adapter>:<channel_id>`. Simultaneous chats on Web, WeChat, and Feishu maintain independent sessions and persistent queues (`pending_chats`) so a busy turn in one channel never blocks another channel.
+- **Channel matching & deduplication.** Inbound messages require unique `message_id`s for idempotent deduplication. `/new` seals only the active `(seat, adapter, channel_id)` conversation.
+- **Ordered outbound delivery.** Outbound messages run on a dedicated thread per adapter. External channel replies are committed atomically to SQLite `delivery_outbox` alongside their message/decision/goal state, retrying with backoff across send failures and restarts.
 
-Each gateway declares the native protocols it serves in `protocols`. Messages maps to Claude Code and Responses maps to Codex. During setup each selected CLI is located or installed before the configuration is saved. A seat runs one CLI per turn and can be reassigned through the assistant.
+### 5.2 Lock Hierarchy & Lock-Free I/O Scheduling
 
-- **Error detection.** The drivers look for rate-limit, server and connection errors reported by the CLI. The Claude driver also recognizes certain synthetic message IDs and known quota banners in short successful responses.
-- **Cooldown.** Automatic mode selects a protocol-compatible alternative from the ordered pool when a failure is recognized. An hourly-quota signal sets cooldown to the later of two minutes from detection and 15 seconds past the next hour. Gateway selection can probe a higher-priority endpoint after cooldown.
-- A manual pin applies to the protocols supported by that gateway. Status shows the selected endpoint and mode for each runtime.
-- **Retry.** A runtime can retry a turn once after a gateway switch. Claude can resume if it finds the saved transcript and includes a continuation instruction after a mid-turn interruption. Codex resumes the saved thread when one is available. After observed tool use, either driver requires a resumable session for automatic failover. A failed or truncated Codex stream preserves partial output. Delivery requires a successful exit and a `turn.completed` event.
+To prevent AB-BA deadlocks and keep the control plane responsive:
+
+- **Canonical lock order:** `_setup_lock` → `_dispatch_lock` → `gateway._lock`.
+- **Lock-free I/O:** Concurrency slot reservations and Goal state transitions occur atomically under `_dispatch_lock`; Git worktree operations (`_worktree_lock`, `GIT_TERMINAL_PROMPT=0`), CLI subprocess spawning, and process termination (`_finalize_terminated_handle`) execute **outside** `_dispatch_lock` and `WorkerPool._lock`.
+- **Single-kernel exclusivity:** `kernel.lock` (`fcntl.flock`) prevents two kernel processes from sharing the same SQLite database and worktree root.
+
+### 5.3 Reusable `profiles` & Legacy Config Migration
+
+- `profiles.<id>` stores optional presets (`agent`, `model`, `effort`, `permission_mode`, `system_prompt`, `system_prompt_file`, `name`, `role`, `workspace`, `gateway_id`) that the assistant or user can reference during dispatch.
+- Legacy `fleet.workers` configurations load losslessly: when `execution` is omitted, `max_concurrent_workers` inherits `len(fleet.workers)` and `default_agent` normalizes `runtime.provider`; when `profiles` is omitted, each legacy worker entry is projected into `profiles.<id>`.
+
+### 5.4 Bundled Mobile Channels (WeChat & Feishu)
+
+- **WeChat** (`fulcrum/adapters/wechat.py`): pairs the owner via QR code, polls iLink with a persistent cursor, and replies with the latest context token.
+- **Feishu** (`fulcrum/adapters/feishu.py`): defaults to PersonalAgent device registration (with same-open-ID re-verification when tenant is omitted) and also supports operator-configured organization apps (`FULCRUM_FEISHU_APP_ID` / `FULCRUM_FEISHU_APP_SECRET`). Receives private text events over an outbound WebSocket long connection and verifies app, tenant, and open ID before entering the kernel.
+- Each new pairing creates a fresh `channel_id` so stale outbox items cannot leak to a replacement account. Binding files are stored with mode `0600` under `<data_dir>/channels/`.
 
 ---
 
-## 4. Exception-Driven L1 / L2 / L3 Governance (`fulcrum/core/decision.py`)
+## 6. Git Worktree Isolation & Lossless Snapshot Integration (`fulcrum/core/worktree.py`, `fulcrum/core/goals.py`)
 
-| Tier | Scope | Channel Projection |
+Work orders and Goal batches support four explicit `worktree` strategies:
+
+| Strategy | Behavior |
+|---|---|
+| `inherit_goal` | Default when `repo` is provided. Sequential tasks on the same repository within a goal share the goal's worktree and `feat/<goal_id>` branch so committed and uncommitted changes carry forward. Concurrent tasks on the same repository automatically fork isolated child worktrees from a shared local snapshot. |
+| `new_child` | Always creates a fresh isolated worktree/branch (`feat/<task_id>-...`), even when the goal already has a primary worktree on that repository. |
+| `existing_path` | Executes directly inside an existing verified directory without creating a new Git worktree. |
+| `none` | Default when `repo` is omitted. Runs in the resolved workspace directory without Git worktree preparation. |
+
+**Snapshot integration & safety:**
+- Fork snapshots are anchored by Git refs so garbage collection cannot prune them while child worktrees exist; cleanup removes temporary snapshot refs.
+- Protected branches (`main`, `master`, `head`) are blocked by L3 worktree guardrails.
+- Before the next batch, a clean primary worktree at the original fork fast-forwards to a clean child's commits; otherwise the kernel applies the file delta losslessly (passing binary patches via temp files, guarding against >256 MiB unignored build artifacts) while preserving the child branch and its commits.
+- Conflicts keep both copies intact, mark integration as `needs_review`, and require the assistant to dispatch a verified integration task (`"integrates": "<job_id>"`) before goal completion.
+- Hourly maintenance cleans up completed goals older than 7 days whose worktrees are clean and unused, retaining feature branches and archived reports.
+
+**Bounded long-task context:** Complete worker outputs persist to `~/.fulcrum/reports/<job_id>/report.md` (`0600`). The assistant's planning context receives full text up to 4,000 chars for the 4 most recent jobs and 1,200-char head/tail summaries with `report_path` pointers for older or oversized jobs.
+
+---
+
+## 7. SQLite WAL Single-Source Persistence (`fulcrum/core/store.py`)
+
+`StateStore` manages `<data_dir>/fulcrum.db` (`0600`, `PRAGMA journal_mode = WAL`, `PRAGMA synchronous = NORMAL`) across ten core tables:
+
+- `sessions`, `goals`, `messages`, `execution_checks`, `pending_chats`, `delivery_outbox`, `decisions`, `decision_continuations`, `audit_logs`, `stream_events`.
+
+**Idempotent incremental schema migration (`_migrate_schema_locked`):**
+Existing databases upgrade automatically on startup via `ALTER TABLE ... ADD COLUMN` without data loss:
+- `sessions` adds: `instance_id`, `agent_id`, `model`, `effort`, `keep_open`, `profile_id` (indexed by `idx_sessions_instance_id`).
+- `decisions` adds: `scope` (`goal` | `task` | `tool`), `dispatch_id` (indexed by `idx_decisions_dispatch_id`).
+
+**Transactional boundaries:**
+- A goal's decision card and its chat notification commit in one SQLite transaction.
+- A terminal goal state and its delivery outbox message commit in one SQLite transaction.
+- Claiming a `pending_chat` or `decision_continuation` and upserting the active `session` occur in one transaction.
+
+---
+
+## 8. Ordered N-Gateway Failover Pool (`fulcrum/core/gateway.py`)
+
+On first initialization (or when clicking **重新检测本机 CLI**), Fulcrum concurrently probes Claude Code and Codex from isolated temporary directories (`discover_native_clis`, 30-second timeout per CLI). Verified native CLIs inherit their local login and default model without requiring a managed gateway. Full live probing across all registered CLIs—including Gemini CLI and custom plugins—runs on demand via `fulcrum agents probe`, `/agents probe`, or Web **动态实例 → 探活全部 CLI** (`AgentCliRegistry.probe_all()`). Explicitly configuring entries in `gateways.pool` activates managed routing for protocol-compatible CLIs.
+
+- **Protocol matching.** Each gateway declares `protocols`: `"messages"` routes Claude Code (`ANTHROPIC_BASE_URL` → `/v1/messages`) and `"responses"` routes Codex (`OPENAI_BASE_URL` → `/v1/responses`). CLIs with empty `gateway_protocols` (such as Gemini CLI) continue using native authentication.
+- **Error & fake-200 detection.** Drivers detect HTTP 401/429/5xx, transport errors, synthetic quota message IDs (`cost-quota-*`, `rate-limit-*`, `quota-exceeded-*`, etc.), and known provider quota banners disguised as short HTTP 200 responses (`FAKE_200_QUOTA_BANNERS`).
+- **Cooldown & probing.** Automatic mode switches to the next protocol-compatible gateway on recognized failure. Hourly quota signals cool down until `max(now + 120s, next_hour + 15s)`. Higher-priority endpoints are automatically probed once cooldown expires.
+- **Safe retry.** A turn retries at most once after failover. Once tool execution has been observed, automatic failover requires a resumable session/thread ID so side effects are not blindly replayed. Codex delivery additionally requires exit code `0` and a `turn.completed` event.
+
+---
+
+## 9. Exception-Driven L1 / L2 / L3 Governance (`fulcrum/core/decision.py`, `guardrails.py`, `tool_permissions.py`)
+
+| Tier | Scope & Mechanism | Channel & Runtime Effect |
 |---|---|---|
-| **L1 audit** | An agent or operator records an action and its rationale | Stored in `audit_logs` and exposed to the cockpit and adapter hooks |
-| **L2 decision** | The assistant pauses for material trade-offs, unresolved uncertainty, unaccepted risk, a reserved decision or extra authority | The owner receives the question with a recommendation. Resolving it records the answer and resumes the goal within that scope |
-| **L3 guardrails** | Claude PreToolUse denies matching calls. Codex stops the process when it observes a matching event, which can arrive after the operation started | The kernel records the stop and its reason. A worker reports the blocker to the assistant, which can pursue a permitted alternative |
+| **L1 Audit** | Autonomous action + rationale logged by kernel or agent | Written quietly to `audit_logs` and streamed via SSE; never interrupts owner DMs. |
+| **L2 Goal Decision / Auth (`scope="goal"`)** | Material trade-offs, unresolved uncertainty, unaccepted risk, sensitive config changes, or extra authority | Pauses the goal, pushes deduplicated decision card to originating channel; owner `/approve` or `/reject` resolves once and resumes/terminates the goal. |
+| **L2 Non-Blocking Task Gate (`scope="task"`)** | Created via `GoalEngine.create_task_gate()` when a specific task hits a blocker | Pauses **only** the affected task (`status="waiting_gate"`) and stops its worker process while sibling workers in the same goal batch keep running concurrently. Resolving re-queues the task with `gate_resolution`; rejecting fails only that task so the assistant can replan. |
+| **L2 Native Tool Permission (`scope="tool"`)** | Supported on CLIs with `supports_permission_prompt_stdio=True` (Claude Code `safe`/`managed`) | Routes the live `control_request` to the originating conversation for single-call sign-off. Pending instances are protected from idle reclamation; cancellation or restart expires the card. |
+| **L3 Guardrails (Hook vs. Degraded Stream Guard)** | Blocks dangerous shell commands, protected credential/config paths, and protected Git branches; redacts secrets in transcripts and stderr | **Hook-capable CLIs (`supports_pretool_hook=True`, Claude Code):** synchronous `PreToolUse` hook denies matching tool calls *before* execution and returns feedback to the model.<br>**Non-Hook CLIs (`supports_pretool_hook=False`, Codex, Gemini CLI, generic plugins):** degrades cleanly to kernel stream inspection (`check_tool_invocation`), emitting `l3_blocked` and terminating the subprocess group (`kill_process_group`) upon matching `tool_use` events; operators should verify any already-started side effects. |
 
 ---
 
-## 5. Proposed multi-node federation
+## 10. Multi-Channel Control Plane & Evolution
 
-Version 0.4.0 runs one kernel per workstation. The proposed design would let a remote worker node register its name, seats and workspace tags with a central hub over an authenticated WebSocket connection. This would allow one cockpit to select among several workstations.
+- **Web Cockpit (`fulcrum/adapters/web/server.py`, `static/`):** Loopback-only (`127.0.0.1` / `::1`) HTTP + SSE interface with strict `Host`/`Origin` and proxy-header validation against DNS rebinding and CSRF. Exposes five views: **助理对话**, **执行记录**, **动态实例**, **决策与授权**, and **设置**, alongside dynamic pool APIs (`/api/agents`, `/api/instances`, `/api/instances/<id>/{stop,release,keep-open}`, `/api/dispatch`).
+- **Natural-language configuration (`config_service.py`, `config_changes.py`):** Owners can modify `agents`, `execution`, `profiles`, `gateways.pool`, Web, and plugin settings via chat; sensitive fields go through L2 approval with private secret input and automatic rollback if a restart check fails.
+- **Future direction:** Lightweight external triggers (Cron / Webhook) to initiate delegated goals, and authenticated multi-workstation federation allowing one coordinator to dispatch dynamic CLI instances across remote worker nodes.
