@@ -206,5 +206,5 @@ python3 -m unittest discover -s tests -p 'test_topic_coordinator.py' -v # 验证
 python3 -m unittest discover -s tests -p 'test_role_prompts.py' -v      # 验证按角色分层 Prompt、Tier 分级、领域微清单与 CR 硬熔断
 python3 -m unittest discover -s tests -p 'test_dynamic_dispatch.py' -v # 验证动态派发、工作树策略与任务级 Gate
 python3 -m unittest discover -s tests -p 'test_goal_workflow.py' -v    # 验证委托全链路、跨批次工作树延续与重启恢复
-python3 -m unittest discover -s tests -v                               # 运行全部 22 个单元与端到端测试模块
+python3 -m unittest discover -s tests -v                               # 运行全部 23 个单元与端到端测试模块
 ```

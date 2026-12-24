@@ -525,6 +525,7 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         "domains": domains,
         "base_ref": getattr(args, "base_ref", "") or "",
         "prior_review_summary": getattr(args, "prior_review_summary", "") or "",
+        "verification_evidence": getattr(args, "verification_evidence", "") or "",
     }
     res = _api_request(cfg, "POST", "/api/dispatch", payload)
     if res is None:
@@ -1064,6 +1065,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dp.add_argument("--domain", action="append", default=[], help="Domain micro-checklist (repeatable or comma-separated: python, java, go, frontend, database, security)")
     p_dp.add_argument("--base-ref", default="", help="Base git ref for review diff (default: merge-base)")
     p_dp.add_argument("--prior-review-summary", default="", help="Blocking summary from prior CR round for convergence")
+    p_dp.add_argument("--verification-evidence", default="", help="Coordinator verification evidence (HEAD SHA / clean tree / test logs) for read-only reviewers")
     p_dp.add_argument("--prompt", default="")
     p_dp.add_argument("--prompt-file", default="")
     p_dp.add_argument("--no-callback", action="store_true")

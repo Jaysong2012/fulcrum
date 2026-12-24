@@ -356,20 +356,26 @@ class PromptsConfig:
         tiers: Dict[str, Dict[str, int]] = {}
         raw_tiers = raw.get("tiers")
         if isinstance(raw_tiers, dict):
+            from fulcrum.core.role_prompts import (
+                MAX_CR_ROUNDS_LIMIT,
+                MAX_NIT_CAP_LIMIT,
+                validate_bounded_positive_int,
+            )
+
             for k, v in raw_tiers.items():
                 tk = str(k).strip().lower()
-                if tk not in ("t0", "t1", "t2") or not isinstance(v, dict):
-                    continue
+                if tk not in ("t0", "t1", "t2"):
+                    raise ValueError(f"Invalid prompts.tiers key `{k}`; expected one of t0, t1, t2")
+                if not isinstance(v, dict):
+                    raise ValueError(f"prompts.tiers.{tk} must be an object")
                 t_entry: Dict[str, int] = {}
-                for num_key in ("max_cr_rounds", "nit_cap"):
-                    val = v.get(num_key)
-                    if val is not None and not isinstance(val, bool):
-                        try:
-                            parsed = int(val)
-                            if parsed >= 1:
-                                t_entry[num_key] = parsed
-                        except (ValueError, TypeError):
-                            pass
+                for num_key, max_lim in (("max_cr_rounds", MAX_CR_ROUNDS_LIMIT), ("nit_cap", MAX_NIT_CAP_LIMIT)):
+                    if num_key in v and v[num_key] is not None:
+                        parsed = validate_bounded_positive_int(
+                            v[num_key], f"prompts.tiers.{tk}.{num_key}", min_value=1, max_value=max_lim
+                        )
+                        if parsed is not None:
+                            t_entry[num_key] = parsed
                 if t_entry:
                     tiers[tk] = t_entry
 

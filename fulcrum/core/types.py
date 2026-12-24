@@ -58,7 +58,7 @@ class DispatchSpec:
     system_prompt: str = ""
     session_scope: str = "owner"  # owner | external_readonly
     topic_key: str = ""
-    topic_mode: str = "read"  # read | write
+    topic_mode: str = ""  # "" (auto-derive from exec_mode) | read | write
     exclusive_write: bool = False
     caller_key: str = ""
     worker_role: str = ""  # "" | normal | research | coding | review | cr | audit | custom
@@ -69,6 +69,7 @@ class DispatchSpec:
     domains: List[str] = field(default_factory=list)
     base_ref: str = ""
     prior_review_summary: str = ""
+    verification_evidence: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

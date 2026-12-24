@@ -38,6 +38,7 @@ from fulcrum.core.guardrails import (
     normalize_permission_mode,
     normalize_session_scope,
 )
+from fulcrum.core.role_prompts import validate_profile_role_fields
 from fulcrum.core.native_cli import apply_native_clis, discover_native_clis
 from fulcrum.core.runtime import effective_permission_mode, effective_runtime_provider
 from fulcrum.core.setup import configure_quick_start, prepare_gateway_runtimes, quick_gateway
@@ -269,6 +270,7 @@ class ConfigService:
                 self._close_seat_sessions(s.id for s in k.config.all_seats())
                 cfg.web_adapter = k.config.web_adapter
                 k.config.__dict__.update(cfg.__dict__)
+                k._config_version = getattr(k, "_config_version", 0) + 1
                 self._sync_worker_pool(cfg)
                 k.worktrees = WorktreeManager(cfg.workspace_root, cfg.worktrees_root)
                 if "gateway_mode" in changes:
@@ -564,12 +566,31 @@ class ConfigService:
                         if not cfg.agents[ag].enabled:
                             raise ValueError(f"Profile {pid} references disabled agent: {ag}")
                     raw_doms = item.get("domains") if "domains" in item else (prev.domains if prev else [])
-                    if isinstance(raw_doms, str):
+                    if raw_doms is None:
+                        dom_list: List[str] = []
+                    elif isinstance(raw_doms, str):
                         dom_list = [p.strip().lower() for p in raw_doms.split(",") if p.strip()]
-                    elif isinstance(raw_doms, list):
-                        dom_list = [str(d).strip().lower() for d in raw_doms if str(d).strip()]
+                    elif isinstance(raw_doms, list) and all(isinstance(d, str) for d in raw_doms):
+                        dom_list = [d.strip().lower() for d in raw_doms if d.strip()]
                     else:
-                        dom_list = []
+                        raise ValueError(f"Invalid domains for profile {pid}: must be a list of strings")
+                    raw_wr = item.get("worker_role", prev.worker_role if prev else "")
+                    raw_em = item.get("exec_mode", prev.exec_mode if prev else "")
+                    raw_tr = item.get("tier", prev.tier if prev else "")
+                    if raw_wr is not None and not isinstance(raw_wr, str):
+                        raise ValueError(f"Invalid worker_role for profile {pid}")
+                    if raw_em is not None and not isinstance(raw_em, str):
+                        raise ValueError(f"Invalid exec_mode for profile {pid}")
+                    if raw_tr is not None and not isinstance(raw_tr, str):
+                        raise ValueError(f"Invalid tier for profile {pid}")
+                    validated_role = validate_profile_role_fields(
+                        worker_role=str(raw_wr or "").strip(),
+                        exec_mode=str(raw_em or "").strip(),
+                        tier=str(raw_tr or "").strip(),
+                        domains=dom_list,
+                        permission_mode=pm,
+                        prompts_config=cfg.prompts,
+                    )
                     new_profiles[pid] = WorkerProfileConfig(
                         id=pid,
                         agent=ag,
@@ -582,10 +603,10 @@ class ConfigService:
                         workspace=str(item.get("workspace", prev.workspace if prev else "") or "").strip(),
                         system_prompt_file=str(item.get("system_prompt_file", prev.system_prompt_file if prev else "") or "").strip(),
                         gateway_id=str(item.get("gateway_id", prev.gateway_id if prev else "") or "").strip().lower(),
-                        worker_role=str(item.get("worker_role", prev.worker_role if prev else "") or "").strip().lower(),
-                        exec_mode=str(item.get("exec_mode", prev.exec_mode if prev else "") or "").strip().lower(),
-                        tier=str(item.get("tier", prev.tier if prev else "") or "").strip().lower(),
-                        domains=dom_list,
+                        worker_role=validated_role["worker_role"],
+                        exec_mode=validated_role["exec_mode"],
+                        tier=validated_role["tier"],
+                        domains=validated_role["domains"],
                     )
                 cfg.profiles = new_profiles
 
@@ -698,6 +719,7 @@ class ConfigService:
                     stale_seats.append(seat.id)
             self._close_seat_sessions(stale_seats)
             k.config.__dict__.update(cfg.__dict__)
+            k._config_version = getattr(k, "_config_version", 0) + 1
             self._sync_worker_pool(cfg)
             k.worktrees = WorktreeManager(cfg.workspace_root, cfg.worktrees_root)
             self._close_seat_sessions(removed)

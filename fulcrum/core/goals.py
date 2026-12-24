@@ -17,6 +17,12 @@ from contextlib import nullcontext
 from typing import Any, Dict, List, Optional, Tuple
 
 from fulcrum.core.config_changes import PROTOCOL, config_document, public_value
+from fulcrum.core.role_prompts import (
+    READONLY_ROLES,
+    REVIEW_ROLES,
+    format_review_task_data_block,
+    parse_cr_verdict,
+)
 from fulcrum.core.types import OutboundMessage, new_id
 
 
@@ -246,6 +252,10 @@ class GoalEngine:
                 if not current or current.get("status") != "running":
                     continue
                 current.update(status="failed" if failed else "done", result=text)
+                if not failed and str(current.get("worker_role") or "").strip().lower() in REVIEW_ROLES:
+                    verdict_info = parse_cr_verdict(text)
+                    current["cr_verdict"] = verdict_info["verdict"]
+                    current["cr_verdict_detail"] = verdict_info
                 if report_path:
                     current["report_path"] = report_path
                     current.update(_compact_task_for_context(current, char_limit=_RECENT_REPORT_CHAR_LIMIT))
@@ -795,11 +805,50 @@ class GoalEngine:
                         profile=str(job.get("profile") or ""),
                         worker=str(job.get("worker") or ""),
                         workspace=str(job.get("workspace") or ""),
+                        permission_mode=str(job.get("permission_mode") or ""),
+                        worker_role=str(job.get("worker_role") or ""),
+                        exec_mode=str(job.get("exec_mode") or ""),
+                        tier=str(job.get("tier") or ""),
+                        cr_round=job.get("cr_round", 1),
+                        max_cr_rounds=job.get("max_cr_rounds"),
+                        domains=job.get("domains") or None,
+                        base_ref=str(job.get("base_ref") or ""),
+                        prior_review_summary=str(job.get("prior_review_summary") or ""),
+                        verification_evidence=str(job.get("verification_evidence") or ""),
+                        has_repo=bool(job.get("repo")),
                     )
-                except ValueError as exc:
+                except (ValueError, PermissionError) as exc:
                     job.update(status="failed", result=str(exc))
                     self._save(goal)
                     return None
+                if (
+                    spec["worker_role"] in REVIEW_ROLES
+                    and spec["cr_round"] > spec["max_cr_rounds"]
+                    and not job.get("gate_resolution")
+                ):
+                    eff_tier_u = (spec["tier"] or "t1").upper()
+                    did = f"crlim-{job['id'][-18:]}-r{spec['cr_round']}".lower()
+                    gate_rec = dict(
+                        id=did,
+                        kind="decision",
+                        scope="task",
+                        dispatch_id=job["id"],
+                        job_id=job["id"],
+                        status="pending",
+                        question=(
+                            f"任务 `{job['title'][:100]}` 请求第 {spec['cr_round']} 轮独立 Code Review，"
+                            f"已超过 {eff_tier_u} 分级上限（最多 {spec['max_cr_rounds']} 轮）。请拍板下一步处理方式。"
+                        ),
+                        recommend=f"停止自动 CR 循环，进入人工架构评审或按 {eff_tier_u} 止停规则放行",
+                        alternatives="批准破例追加 1 轮定向复审 | 暂停当前变更并回退重构",
+                    )
+                    job["status"] = "waiting_gate"
+                    job["gate_decision_id"] = did
+                    job["gate"] = gate_rec
+                    if not any(d.get("id") == did for d in goal.get("decisions", [])):
+                        goal.setdefault("decisions", []).append(gate_rec)
+                    self._save(goal)
+                    continue
                 explicit_seat = spec.get("explicit_seat_id") or ""
                 if explicit_seat and f"seat:{explicit_seat}" in self.kernel._active_by_queue:
                     continue
@@ -814,6 +863,15 @@ class GoalEngine:
                 answers = [d for d in goal["decisions"] if d["status"] == "resolved"]
                 if answers:
                     prompt += "\nOwner decisions: " + json.dumps(answers, ensure_ascii=False)
+                if spec["worker_role"] in REVIEW_ROLES:
+                    review_block = format_review_task_data_block(
+                        cr_round=spec["cr_round"],
+                        base_ref=str(spec.get("base_ref") or ""),
+                        prior_review_summary=str(spec.get("prior_review_summary") or ""),
+                        verification_evidence=str(spec.get("verification_evidence") or ""),
+                    )
+                    if review_block:
+                        prompt += review_block
                 return self._reserve_launch_locked(goal, seat, prompt, job, spec=spec)
 
             if all(job["status"] not in ("queued", "running", "waiting_gate") for job in goal["tasks"]):
@@ -844,6 +902,14 @@ class GoalEngine:
                     job["effort"] = spec["effort"]
                 if spec["profile_id"]:
                     job["profile"] = spec["profile_id"]
+                if spec.get("worker_role"):
+                    job["worker_role"] = spec["worker_role"]
+                if spec.get("exec_mode"):
+                    job["exec_mode"] = spec["exec_mode"]
+                if spec.get("tier"):
+                    job["tier"] = spec["tier"]
+                if spec.get("domains"):
+                    job["domains"] = list(spec["domains"])
             title = job["title"]
         else:
             limit = max(1, int(self.kernel.config.runtime.get("max_planning_turns", 15)))
@@ -868,6 +934,10 @@ class GoalEngine:
                     if not current or current["status"] != "running":
                         return
                     current.update(status="failed" if failed else "done", result=text)
+                    if not failed and str(current.get("worker_role") or "").strip().lower() in REVIEW_ROLES:
+                        verdict_info = parse_cr_verdict(text)
+                        current["cr_verdict"] = verdict_info["verdict"]
+                        current["cr_verdict_detail"] = verdict_info
                     if not failed and current.get("integrates"):
                         source = next((j for j in latest["tasks"] if j["id"] == current["integrates"]), None)
                         if source:
@@ -919,11 +989,28 @@ class GoalEngine:
             profile_id=(spec or {}).get("profile_id", ""),
             keep_open=bool((job or {}).get("keep_open", False)),
             explicit_seat_id=(spec or {}).get("explicit_seat_id", ""),
+            worker_role=(spec or {}).get("worker_role", ""),
+            exec_mode=(spec or {}).get("exec_mode", ""),
+            tier=(spec or {}).get("tier", ""),
+            cr_round=(spec or {}).get("cr_round", 1),
+            max_cr_rounds=(
+                (spec or {}).get("max_cr_rounds", 0)
+                if (spec or {}).get("worker_role", "") in REVIEW_ROLES
+                else 0
+            ),
+            domains=(spec or {}).get("domains") or [],
         )
         if job is not None:
             job["instance_id"] = session.instance_id
             self._save(goal)
         job_snap = dict(job) if job is not None else None
+        if job_snap is not None and spec is not None:
+            job_snap["_role_ctx"] = {
+                "base_ref": spec.get("base_ref", ""),
+                "has_repo": bool(spec.get("has_repo", bool(job_snap.get("repo")))),
+                "agent_id": spec.get("agent_id", ""),
+                "prompts_snapshot": spec.get("prompts_snapshot"),
+            }
         return (gid, seat, session, prompt, job_snap, finished)
 
     def _prepare_goal_worktree(
@@ -1091,10 +1178,16 @@ class GoalEngine:
             work_dir = self.kernel.config.workspace_for(seat)
             worktrees: Dict[str, Dict[str, str]] = {}
             charter = WORKER_CHARTER
+            role_ctx = None
             if job_snap is not None:
+                role_ctx = job_snap.get("_role_ctx")
                 repo = job_snap.get("repo")
                 wt_strategy = normalize_worktree_strategy(str(job_snap.get("worktree") or ""), has_repo=bool(repo))
-                use_wt = bool(repo) and wt_strategy in ("inherit_goal", "new_child")
+                is_readonly_plan = (
+                    session.exec_mode == "read"
+                    or session.worker_role in READONLY_ROLES
+                )
+                use_wt = bool(repo) and wt_strategy in ("inherit_goal", "new_child") and not is_readonly_plan
                 if wt_strategy == "existing_path":
                     existing = str(job_snap.get("worktree_path") or job_snap.get("workspace") or "").strip()
                     if existing:
@@ -1105,6 +1198,32 @@ class GoalEngine:
                             work_dir = expanded_repo
                     if not os.path.isdir(work_dir):
                         raise ValueError(f"Existing worktree path does not exist: {work_dir}")
+                elif repo and is_readonly_plan:
+                    # Read-only plans reuse an existing goal primary worktree or repo directory without mutating git refs/branches.
+                    wt_mgr = self.kernel.worktrees_for(seat)
+                    try:
+                        repo_path = wt_mgr.resolve_repo(str(repo))
+                    except FileNotFoundError:
+                        repo_path = self.kernel.worktrees.resolve_repo(str(repo)) if seat.workspace else ""
+                        if not repo_path:
+                            raise
+                    latest_goal = self.store.get_goal(gid)
+                    existing_wt = next(
+                        (
+                            wt for wt in (latest_goal.get("worktrees") or {}).values()
+                            if wt.get("repo_path") == repo_path and os.path.isdir(wt.get("worktree_path") or "")
+                        ),
+                        None,
+                    )
+                    if existing_wt is None:
+                        for prev_j in latest_goal.get("tasks", []):
+                            for info in (prev_j.get("worktrees") or {}).values():
+                                if info.get("repo_path") == repo_path and not info.get("parent_worktree") and os.path.isdir(info.get("worktree_path") or ""):
+                                    existing_wt = info
+                                    break
+                            if existing_wt is not None:
+                                break
+                    work_dir = existing_wt["worktree_path"] if existing_wt else repo_path
                 with self.kernel._worktree_lock if use_wt else nullcontext():
                     if use_wt:
                         if wt_strategy == "new_child":
@@ -1158,7 +1277,10 @@ class GoalEngine:
                         self.store.upsert_session(session)
                         self._save(goal)
                         prompt = json.dumps(self._build_chief_context(goal), ensure_ascii=False)
-            self.kernel.start_reserved_goal_turn(seat, session, prompt, work_dir, charter)
+            if role_ctx is not None:
+                self.kernel.start_reserved_goal_turn(seat, session, prompt, work_dir, charter, role_ctx=role_ctx)
+            else:
+                self.kernel.start_reserved_goal_turn(seat, session, prompt, work_dir, charter)
         except Exception as exc:
             self.kernel.abort_reserved_goal_turn(seat.id, session, str(exc))
 
@@ -1261,21 +1383,52 @@ class GoalEngine:
                 if raw_worker and not raw_profile:
                     if raw_worker in (getattr(self.kernel.config, "profiles", None) or {}):
                         raw_profile = raw_worker
-                # Validate target early so invalid agent/profile fails cleanly at planning time
-                self.kernel.resolve_dynamic_target(
+                repo = str(task.get("repo") or "").strip()
+                raw_role = str(task.get("worker_role") if task.get("worker_role") is not None else (task.get("role") or "")).strip()
+                raw_exec_mode = str(task.get("exec_mode") or "").strip()
+                raw_tier = str(task.get("tier") or "").strip()
+                raw_cr_round = 1 if task.get("cr_round") is None else task.get("cr_round")
+                raw_max_cr = task.get("max_cr_rounds")
+                raw_dom_val = task.get("domains") if "domains" in task else task.get("focus")
+                if raw_dom_val is None:
+                    raw_domains: List[str] = []
+                elif isinstance(raw_dom_val, str):
+                    raw_domains = [p.strip() for p in raw_dom_val.split(",") if p.strip()]
+                elif isinstance(raw_dom_val, list) and all(isinstance(d, str) for d in raw_dom_val):
+                    raw_domains = [d.strip() for d in raw_dom_val if d.strip()]
+                else:
+                    raise ValueError("Task domains must be a list of strings or comma-separated string")
+                raw_base_ref = str(task.get("base_ref") or "").strip()
+                raw_prior = str(task.get("prior_review_summary") or "").strip()
+                raw_verify = str(task.get("verification_evidence") or "").strip()
+                raw_perm = str(task.get("permission_mode") or "").strip()
+
+                # Validate target & role policy early so invalid agent/profile/role/tier/round fails cleanly at planning time
+                _, resolved_spec = self.kernel.resolve_dynamic_target(
                     agent=raw_agent,
                     model=raw_model,
                     effort=raw_effort,
                     profile=raw_profile,
                     worker=raw_worker,
+                    permission_mode=raw_perm,
+                    worker_role=raw_role,
+                    exec_mode=raw_exec_mode,
+                    tier=raw_tier,
+                    cr_round=raw_cr_round,
+                    max_cr_rounds=raw_max_cr,
+                    domains=raw_domains,
+                    base_ref=raw_base_ref,
+                    prior_review_summary=raw_prior,
+                    verification_evidence=raw_verify,
+                    has_repo=bool(repo),
                 )
-                repo = str(task.get("repo") or "").strip()
                 worktree_strategy = normalize_worktree_strategy(str(task.get("worktree") or ""), has_repo=bool(repo))
                 prompt_text = required_text(task, "prompt")
                 raw_title = str(task.get("title") or "").strip() or " ".join(prompt_text.split())[:60]
                 branch = str(task.get("branch") or "").strip()
+                job_id = new_id("job")
                 job_entry: Dict[str, Any] = dict(
-                    id=new_id("job"),
+                    id=job_id,
                     worker=raw_worker or "auto",
                     agent=raw_agent,
                     model=raw_model,
@@ -1285,6 +1438,16 @@ class GoalEngine:
                     worktree_path=str(task.get("worktree_path") or "").strip(),
                     workspace=str(task.get("workspace") or "").strip(),
                     keep_open=bool(task.get("keep_open", False)),
+                    permission_mode=raw_perm,
+                    worker_role=resolved_spec["worker_role"],
+                    exec_mode=resolved_spec["exec_mode"],
+                    tier=resolved_spec["tier"],
+                    cr_round=resolved_spec["cr_round"],
+                    max_cr_rounds=raw_max_cr,
+                    domains=list(resolved_spec["domains"]),
+                    base_ref=resolved_spec["base_ref"],
+                    prior_review_summary=resolved_spec["prior_review_summary"],
+                    verification_evidence=resolved_spec["verification_evidence"],
                     title=raw_title,
                     prompt=prompt_text,
                     repo=repo,
@@ -1292,6 +1455,28 @@ class GoalEngine:
                     status="queued",
                     result="",
                 )
+                # Enforce CR round ceiling circuit-breaker inside Goal workflow (non-blocking task-scoped L2 Gate).
+                if resolved_spec["worker_role"] in REVIEW_ROLES and resolved_spec["cr_round"] > resolved_spec["max_cr_rounds"]:
+                    eff_tier_u = (resolved_spec["tier"] or "t1").upper()
+                    did = f"crlim-{job_id[-18:]}-r{resolved_spec['cr_round']}".lower()
+                    gate_rec = dict(
+                        id=did,
+                        kind="decision",
+                        scope="task",
+                        dispatch_id=job_id,
+                        job_id=job_id,
+                        status="pending",
+                        question=(
+                            f"任务 `{raw_title[:100]}` 请求第 {resolved_spec['cr_round']} 轮独立 Code Review，"
+                            f"已超过 {eff_tier_u} 分级上限（最多 {resolved_spec['max_cr_rounds']} 轮）。请拍板下一步处理方式。"
+                        ),
+                        recommend=f"停止自动 CR 循环，进入人工架构评审或按 {eff_tier_u} 止停规则放行",
+                        alternatives="批准破例追加 1 轮定向复审 | 暂停当前变更并回退重构",
+                    )
+                    job_entry["status"] = "waiting_gate"
+                    job_entry["gate_decision_id"] = did
+                    job_entry["gate"] = gate_rec
+                    goal.setdefault("decisions", []).append(gate_rec)
                 jobs.append(job_entry)
                 if task.get("integrates"):
                     source = next((j for j in goal["tasks"] if j["id"] == task["integrates"]
