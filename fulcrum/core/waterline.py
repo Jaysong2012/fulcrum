@@ -416,10 +416,19 @@ def sanitize_scope_key(scope_key: str) -> str:
     return cleaned[:120]
 
 
-def build_handoff_scope_key(seat_id: str, source_adapter: str, channel_id: str) -> str:
-    """Builds a filesystem-safe scope key isolating memos per (seat, source, channel)."""
-    raw = f"{seat_id or 'chief'}__{source_adapter or 'web'}__{channel_id or 'default'}"
-    return sanitize_scope_key(raw)
+def build_handoff_scope_key(
+    seat_id: str,
+    source_adapter: str,
+    channel_id: str,
+    *,
+    session_scope: str = "owner",
+) -> str:
+    """Builds a filesystem-safe scope key physically isolating memos per (session_scope, seat, source, channel)."""
+    norm_scope = (session_scope or "owner").strip().lower()
+    base = f"{seat_id or 'chief'}__{source_adapter or 'web'}__{channel_id or 'default'}"
+    if norm_scope == "external_readonly":
+        return sanitize_scope_key(f"ext_ro__{base}")
+    return sanitize_scope_key(base)
 
 
 def handoff_memo_path(state_dir: str, scope_key: str) -> str:

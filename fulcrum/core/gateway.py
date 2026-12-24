@@ -28,7 +28,7 @@ from fulcrum.config import (
 )
 from fulcrum.core.event_bus import EventBus
 from fulcrum.core.native_cli import native_environment
-from fulcrum.core.guardrails import collect_protected_paths, write_claude_pretool_hook
+from fulcrum.core.guardrails import collect_protected_paths, normalize_session_scope, write_claude_pretool_hook
 
 MANAGED_LLM_ENV_KEYS = (
     "CLAUDE_CODE_OAUTH_TOKEN",
@@ -578,7 +578,8 @@ class GatewayManager:
 
     def materialize_runtime(
         self, run_dir: str, slot: Optional[str] = None, preferred_slot: str = "",
-        *, provider: str = "claude-code", permission_mode: str = DEFAULT_PERMISSION_MODE, readable_reports: str = "",
+        *, provider: str = "claude-code", permission_mode: str = DEFAULT_PERMISSION_MODE,
+        readable_reports: str = "", session_scope: str = "owner",
     ) -> Tuple[str, str, str, Dict[str, str]]:
         provider = legacy_provider_name(provider) or "claude-code"
         prof: Optional[GatewayProfile] = None
@@ -629,13 +630,22 @@ class GatewayManager:
             if prof:
                 settings_payload.update(env={k: v for k, v in payload.items() if k not in excluded},
                                         model=prof.model, autoCompactWindow=500000)
-            if permission_mode == "safe":
+            norm_scope = normalize_session_scope(session_scope)
+            is_ext_ro = norm_scope == "external_readonly"
+            eff_perm = "read_only" if is_ext_ro else permission_mode
+            if eff_perm == "safe":
                 commands = ("python3 --version", "python3 -m fulcrum --help", "git --version", "git status", "git status --short", "git diff --stat", "pytest", "pytest -q",
                             "python3 -m pytest", "python3 -m pytest -q", "python3 -m unittest discover -s tests",
                             "python3 -m unittest discover -s tests -v", "npm test")
                 settings_payload["permissions"] = {"allow": [f"Bash({cmd})" for cmd in commands]}
-            if bool(self.config.runtime.get("l3_guardrails", True)):
-                hook_path = write_claude_pretool_hook(cdir, collect_protected_paths(self.config), readable_reports=readable_reports)
+            if bool(self.config.runtime.get("l3_guardrails", True)) or is_ext_ro:
+                hook_path = write_claude_pretool_hook(
+                    cdir,
+                    collect_protected_paths(self.config),
+                    readable_reports="" if is_ext_ro else readable_reports,
+                    session_scope=norm_scope,
+                    read_only=is_ext_ro,
+                )
                 hook_cmd = f"{shlex.quote(sys.executable)} {shlex.quote(hook_path)}"
                 settings_payload["hooks"] = {
                     "PreToolUse": [{"hooks": [{"type": "command", "command": hook_cmd}]}]

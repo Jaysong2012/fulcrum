@@ -51,12 +51,116 @@ _SENSITIVE_FILE_SUFFIXES = (
 )
 
 VALID_PERMISSION_MODES = ("safe", "read_only", "full_auto", "managed")
+VALID_SESSION_SCOPES = ("owner", "external_readonly")
+
+_READONLY_BLOCKED_TOOLS = frozenset({
+    "edit",
+    "write",
+    "notebookedit",
+    "multiedit",
+    "file_change",
+    "apply_patch",
+    "patch",
+    "write_file",
+    "edit_file",
+    "create_file",
+    "delete_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+})
+
+_READONLY_MUTATING_PROGRAMS = frozenset({
+    "rm",
+    "rmdir",
+    "mv",
+    "cp",
+    "touch",
+    "mkdir",
+    "chmod",
+    "chown",
+    "chgrp",
+    "ln",
+    "dd",
+    "truncate",
+    "install",
+    "patch",
+    "mktemp",
+    "shred",
+    "unlink",
+    "tee",
+    "kill",
+    "pkill",
+    "killall",
+    "reboot",
+    "shutdown",
+    "sudo",
+    "su",
+    "scp",
+    "rsync",
+    "ssh",
+    "wget",
+    "npm",
+    "yarn",
+    "pnpm",
+    "pip",
+    "pip3",
+    "uv",
+    "brew",
+    "apt",
+    "apt-get",
+    "yum",
+    "dnf",
+    "docker",
+    "kubectl",
+})
+
+_READONLY_GIT_WRITE_SUBCOMMANDS = frozenset({
+    "add",
+    "am",
+    "apply",
+    "checkout",
+    "cherry-pick",
+    "clean",
+    "clone",
+    "commit",
+    "config",
+    "fetch",
+    "init",
+    "merge",
+    "mv",
+    "pull",
+    "push",
+    "rebase",
+    "reset",
+    "restore",
+    "revert",
+    "rm",
+    "stash",
+    "switch",
+    "tag",
+})
+
+_READONLY_REDIRECT_RE = re.compile(r"(?:^|[^0-9])(?:>>?|[12]>>?|&>>?)\s*(?!/dev/null(?:\s|$|;|&|\|))[^\s;&|]+")
+_READONLY_SENSITIVE_PATH_RE = re.compile(
+    r"(?:^|/)(?:\.env(?:\.[^/\s]+)?|config\.json|gateway_state\.json|fulcrum\.db(?:-wal|-shm|-journal)?|"
+    r"credentials(?:\.[^/\s]+)?|secrets?(?:\.[^/\s]+)?|id_(?:rsa|ed25519|ecdsa|dsa)(?:\.pub)?|"
+    r"[^/\s]+\.(?:pem|key|p12|pfx|kdbx)|\.credentials\.json|auth\.json)$|"
+    r"(?:^|/)(?:\.fulcrum|\.ssh|\.aws|\.gnupg|\.codex|\.claude)/(?:handoff|channels|reports|config\.json|gateway_state\.json|credentials|auth\.json)",
+    re.I,
+)
 
 
 def normalize_permission_mode(mode: Optional[str], default: str = "safe") -> str:
     m = (mode or "").strip().lower()
     if m in VALID_PERMISSION_MODES:
         return m
+    return default
+
+
+def normalize_session_scope(scope: Optional[str], default: str = "owner") -> str:
+    s = (scope or "").strip().lower()
+    if s in VALID_SESSION_SCOPES:
+        return s
     return default
 
 
@@ -189,13 +293,136 @@ def check_protected_file_path(
     return None
 
 
+def _check_readonly_sensitive_path(
+    candidate_path: str, protected_paths: Iterable[str] = ()
+) -> Optional[Tuple[str, str]]:
+    """Extra read-only scope file check blocking configs, secrets, keys, and owner private handoff/channel dirs."""
+    hit = check_protected_file_path(candidate_path, protected_paths)
+    if hit:
+        return "readonly_sensitive_file_blocked", hit[1]
+    raw = str(candidate_path or "").strip()
+    if not raw:
+        return None
+    expanded = os.path.abspath(os.path.expanduser(raw)).replace("\\", "/")
+    actual = os.path.realpath(os.path.expanduser(raw)).replace("\\", "/")
+    for path in (expanded, actual):
+        if _READONLY_SENSITIVE_PATH_RE.search(path):
+            return "readonly_sensitive_file_blocked", raw[:140]
+        if any(seg in path for seg in ("/handoff/", "/.fulcrum/handoff", "/channels/", "/.fulcrum/channels")):
+            return "readonly_sensitive_file_blocked", raw[:140]
+    return None
+
+
+def _check_readonly_command(
+    command_text: str, protected_paths: Iterable[str] = (), *, cwd: str = ""
+) -> Optional[Tuple[str, str]]:
+    """Blocks mutating/destructive shell commands and secret/config reads under `external_readonly` scope."""
+    if not command_text:
+        return None
+    if _READONLY_REDIRECT_RE.search(command_text):
+        return "readonly_write_command_blocked", command_text.strip()[:140]
+    for words in _shell_commands(command_text):
+        program = os.path.basename(words[0]).lower()
+        args = words[1:]
+        if program in _READONLY_MUTATING_PROGRAMS:
+            return "readonly_write_command_blocked", command_text.strip()[:140]
+        if program == "git":
+            sub = next((a.lower() for a in args if not a.startswith("-")), "")
+            if sub in _READONLY_GIT_WRITE_SUBCOMMANDS:
+                return "readonly_write_command_blocked", command_text.strip()[:140]
+            if sub == "branch" and any(a in ("-d", "-D", "-m", "-M", "-c", "-C", "--delete", "--move") for a in args):
+                return "readonly_write_command_blocked", command_text.strip()[:140]
+            if sub == "worktree" and any(a in ("add", "remove", "prune", "move", "lock", "unlock") for a in args):
+                return "readonly_write_command_blocked", command_text.strip()[:140]
+        if program in ("sed", "perl") and any(
+            a == "-i" or a.startswith("-i") or a == "--in-place" or a.startswith("--in-place=")
+            for a in args
+        ):
+            return "readonly_write_command_blocked", command_text.strip()[:140]
+        if program == "curl" and any(
+            a in ("-d", "--data", "--data-raw", "--data-binary", "-F", "--form", "-T", "--upload-file", "-o", "--output", "-O")
+            or (a in ("-X", "--request") and idx + 1 < len(args) and args[idx + 1].upper() != "GET")
+            for idx, a in enumerate(args)
+        ):
+            return "readonly_write_command_blocked", command_text.strip()[:140]
+        if program == "find" and any(a in ("-delete", "-exec", "-execdir", "-ok") for a in args):
+            return "readonly_write_command_blocked", command_text.strip()[:140]
+        if program in ("python", "python3", "node", "ruby") and re.search(
+            r"\b(?:open\s*\([^)]*['\"][wax+]|write_text|write_bytes|unlink|rmdir|rmtree|os\.remove|os\.replace|os\.rename|shutil\.|fs\.write|writeFile)",
+            command_text,
+            re.I,
+        ):
+            return "readonly_write_command_blocked", command_text.strip()[:140]
+        for arg in args:
+            if not arg or arg.startswith("-"):
+                continue
+            path = os.path.join(cwd, os.path.expanduser(arg))
+            hit = _check_readonly_sensitive_path(path, protected_paths)
+            if hit:
+                return hit
+    return None
+
+
+def check_readonly_tool_invocation(
+    tool_name: str,
+    tool_input: Optional[Dict[str, Any]],
+    protected_paths: Iterable[str] = (),
+    *,
+    cwd: str = "",
+) -> Optional[Tuple[str, str]]:
+    """
+    Strict read-only policy for `external_readonly` sessions:
+    - Denies Edit/Write/NotebookEdit/file_change tools upfront;
+    - Denies mutating/destructive Bash commands;
+    - Denies reading sensitive config, credential, key, or owner private handoff/channel files.
+    """
+    norm_tool = str(tool_name or "").strip().lower()
+    if norm_tool in _READONLY_BLOCKED_TOOLS:
+        return "readonly_write_tool_blocked", f"Tool `{tool_name}` is blocked in external_readonly scope"
+
+    inp = tool_input if isinstance(tool_input, dict) else {}
+    cmd_str = str(inp.get("command") or inp.get("cmd") or "")
+    if cmd_str:
+        hit = _check_readonly_command(cmd_str, protected_paths=protected_paths, cwd=cwd)
+        if hit:
+            return hit
+
+    for key in ("file_path", "path", "notebook_path", "target_file", "pattern", "glob"):
+        val = inp.get(key)
+        if isinstance(val, str) and val.strip():
+            # For path-like inputs, check against sensitive config/key patterns
+            if key in ("file_path", "path", "notebook_path", "target_file"):
+                hit = _check_readonly_sensitive_path(os.path.join(cwd, os.path.expanduser(val)), protected_paths)
+                if hit:
+                    return hit
+            elif _READONLY_SENSITIVE_PATH_RE.search(val.replace("\\", "/")):
+                return "readonly_sensitive_file_blocked", val[:140]
+
+    changes = inp.get("changes")
+    if isinstance(changes, list) and changes:
+        return "readonly_write_tool_blocked", "File changes are blocked in external_readonly scope"
+    return None
+
+
 def check_tool_invocation(
     tool_name: str,
     tool_input: Optional[Dict[str, Any]],
     protected_paths: Iterable[str] = (),
-    *, cwd: str = "", readable_reports: str = "",
+    *,
+    cwd: str = "",
+    readable_reports: str = "",
+    session_scope: str = "owner",
+    read_only: bool = False,
 ) -> Optional[Tuple[str, str]]:
-    """Inspects both shell commands AND structured file-tool inputs against L3 guardrails."""
+    """Inspects both shell commands AND structured file-tool inputs against L3 guardrails & optional readonly policy."""
+    is_readonly_scope = bool(read_only) or normalize_session_scope(session_scope) == "external_readonly"
+    if is_readonly_scope:
+        # Never allow external_readonly to read owner report archives or execute write tools.
+        readable_reports = ""
+        ro_hit = check_readonly_tool_invocation(tool_name, tool_input, protected_paths=protected_paths, cwd=cwd)
+        if ro_hit:
+            return ro_hit
+
     inp = tool_input if isinstance(tool_input, dict) else {}
     cmd_str = str(inp.get("command") or inp.get("cmd") or "")
     if readable_reports:
@@ -252,7 +479,14 @@ def collect_protected_paths(config: Any) -> List[str]:
     return list(dict.fromkeys(paths))
 
 
-def write_claude_pretool_hook(claude_dir: str, protected_paths: Iterable[str] = (), *, readable_reports: str = "") -> str:
+def write_claude_pretool_hook(
+    claude_dir: str,
+    protected_paths: Iterable[str] = (),
+    *,
+    readable_reports: str = "",
+    session_scope: str = "owner",
+    read_only: bool = False,
+) -> str:
     """
     Writes a self-contained stdlib Python PreToolUse hook into `<run_dir>/.claude/l3_pretool_hook.py`.
     Claude Code invokes this synchronously BEFORE executing any tool; exit code 2 blocks execution
@@ -261,6 +495,9 @@ def write_claude_pretool_hook(claude_dir: str, protected_paths: Iterable[str] = 
     os.makedirs(claude_dir, mode=0o700, exist_ok=True)
     hook_path = os.path.join(claude_dir, "l3_pretool_hook.py")
     repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    norm_scope = normalize_session_scope(session_scope)
+    eff_readonly = bool(read_only) or norm_scope == "external_readonly"
+    eff_readable_reports = "" if eff_readonly else readable_reports
     protected_json = json.dumps(list(protected_paths), ensure_ascii=False)
     script = (
         "#!/usr/bin/env python3\n"
@@ -273,7 +510,8 @@ def write_claude_pretool_hook(claude_dir: str, protected_paths: Iterable[str] = 
         "    if not isinstance(name, str) or not name or not isinstance(inputs, dict):\n"
         "        raise ValueError('invalid tool request')\n"
         f"    hit = check_tool_invocation(name, inputs, protected_paths={protected_json}, "
-        f"cwd=payload.get('cwd') or os.getcwd(), readable_reports={readable_reports!r})\n"
+        f"cwd=payload.get('cwd') or os.getcwd(), readable_reports={eff_readable_reports!r}, "
+        f"session_scope={norm_scope!r}, read_only={eff_readonly!r})\n"
         "except Exception:\n"
         "    sys.stderr.write('L3 guardrail could not validate this tool request.\\n')\n"
         "    sys.exit(2)\n"

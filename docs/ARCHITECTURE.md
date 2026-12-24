@@ -142,6 +142,21 @@ Adapters with `supports_stream_stdin=True` (such as Claude Code) follow the pers
 
 Adapters with `supports_stream_stdin=False` and `supports_resume=True` (such as Codex and Gemini CLI) queue follow-ups cleanly and spawn the next turn using their native resume flags (`codex exec resume`, `gemini --resume`) when a session/thread ID is saved.
 
+### 4.4 Detached Worker Runner & Dual-Threshold Watchdog (`fulcrum/core/detached_runner.py`)
+
+When `execution.detached_workers` is enabled (default `true`), `WorkerPool` decouples CLI execution from the control-plane lifecycle by spawning an independent supervisor (`python3 -m fulcrum.core.detached_runner --run-dir <data_dir>/runs/<instance_id>`):
+
+- **Standardized run directory (`<data_dir>/runs/<instance_id>/`, mode `0600`):** `spec.json` (no plaintext secrets), `meta.json` (atomic `os.replace` heartbeats & status), `events.jsonl` (per-line flushed normalized `StreamEvent`s), `live_inbox.jsonl` (0-token append-only hot injection queue), and `result.json` (atomic terminal outcome & usage). Transient redaction secrets pass via `.secrets.tmp.json` and are unlinked immediately upon runner startup.
+- **Restart reconciliation:** On kernel restart, `WorkerPool.reconcile_detached_runs()` scans `<data_dir>/runs/*` before recovery: live runners (`is_pid_alive`) seamlessly reattach without marking sessions `interrupted`, finished offline runs have their `result.json` collected into SQLite and Goal state, and dead runs without `result.json` are cleaned up cleanly.
+- **Dual-threshold watchdog:** Both detached runners and in-process `WorkerPool` handles enforce independent idle (`execution.worker_idle_timeout_sec`, default `900s`) and max wall-time (`execution.worker_max_wall_sec`, default `3600s`) ceilings using `CLOCK_UPTIME_RAW` (pauses across macOS sleep). Waiting on a pending tool permission pauses watchdog timers automatically.
+
+### 4.5 Real `ctx_tokens` 3-State Waterline & 0-Token Cold Rollover (`fulcrum/core/waterline.py`)
+
+`FulcrumKernel` tracks real per-turn `ctx_tokens` extracted from Claude (`input_tokens + cache_read_input_tokens + cache_creation_input_tokens`), Codex (`input_tokens` / `cached_input_tokens`), and Gemini (`usageMetadata` / `stats`), with conservative character estimation fallback when a CLI omits usage metrics:
+
+- **Hot cache (`idle_sec <= cache_hot_window_sec`, default `270s`):** Soft threshold (`hot_compact_tokens: 160000` / `hot_compact_turns: 45`, up to `max_hot_compacts: 2`) triggers `hot_compact`; hard ceilings (`hot_rollover_tokens: 260000` / `hot_rollover_turns: 80` / `hot_rollover_size_mb: 15.0`) trigger `hot_rollover` requesting a `<=1500`-char redacted `HANDOFF_MEMO` while prompt cache is still warm.
+- **Cold cache (`idle_sec > cache_hot_window_sec`):** Never wakes the LLM for compaction or handoff. On overnight idle (`overnight_idle_sec: 14400`), cold high tokens (`cold_idle_sec: 2700` + `cold_idle_tokens: 140000`), or hard ceilings, `cold_zero_token_rollover` builds a `0600` redacted `HANDOFF_MEMO` locally from SQLite (`<data_dir>/handoff/<scope_key>.md`) at **0 LLM tokens** and rotates cleanly into a fresh session.
+
 ---
 
 ## 5. Orchestrator Routing, Locking & Channel Isolation (`fulcrum/core/orchestrator.py`)
@@ -197,14 +212,15 @@ Work orders and Goal batches support four explicit `worktree` strategies:
 
 ## 7. SQLite WAL Single-Source Persistence (`fulcrum/core/store.py`)
 
-`StateStore` manages `<data_dir>/fulcrum.db` (`0600`, `PRAGMA journal_mode = WAL`, `PRAGMA synchronous = NORMAL`) across ten core tables:
+`StateStore` manages `<data_dir>/fulcrum.db` (`0600`, `PRAGMA journal_mode = WAL`, `PRAGMA synchronous = NORMAL`) across fifteen core tables:
 
-- `sessions`, `goals`, `messages`, `execution_checks`, `pending_chats`, `delivery_outbox`, `decisions`, `decision_continuations`, `audit_logs`, `stream_events`.
+- `sessions`, `goals`, `messages`, `execution_checks`, `pending_chats`, `delivery_outbox`, `decisions`, `decision_continuations`, `audit_logs`, `stream_events`, `automations`, `automation_runs`, `items`, `topics`, `topic_subscribers`.
 
 **Idempotent incremental schema migration (`_migrate_schema_locked`):**
 Existing databases upgrade automatically on startup via `ALTER TABLE ... ADD COLUMN` without data loss:
-- `sessions` adds: `instance_id`, `agent_id`, `model`, `effort`, `keep_open`, `profile_id` (indexed by `idx_sessions_instance_id`).
-- `decisions` adds: `scope` (`goal` | `task` | `tool`), `dispatch_id` (indexed by `idx_decisions_dispatch_id`).
+- `sessions` adds: `instance_id`, `agent_id`, `model`, `effort`, `keep_open`, `profile_id`, `ctx_tokens`, `compact_count`, `session_scope` (indexed by `idx_sessions_instance_id`).
+- `decisions` adds: `scope` (`goal` | `task` | `tool`), `dispatch_id`, `short_no`, `initiator`, `source_channel`, `origin_quote`, `impact_summary` (indexed by `idx_decisions_dispatch_id`, `idx_decisions_short_no`).
+- `automations`, `automation_runs`, `items`, `topics`, and `topic_subscribers` are created idempotently with `CREATE TABLE IF NOT EXISTS`.
 
 **Transactional boundaries:**
 - A goal's decision card and its chat notification commit in one SQLite transaction.
@@ -236,8 +252,32 @@ On first initialization (or when clicking **重新检测本机 CLI**), Fulcrum c
 
 ---
 
-## 10. Multi-Channel Control Plane & Evolution
+## 10. Event Automations, 4-State Triage Items & 0-Token Interactive UX
 
-- **Web Cockpit (`fulcrum/adapters/web/server.py`, `static/`):** Loopback-only (`127.0.0.1` / `::1`) HTTP + SSE interface with strict `Host`/`Origin` and proxy-header validation against DNS rebinding and CSRF. Exposes five views: **助理对话**, **执行记录**, **动态实例**, **决策与授权**, and **设置**, alongside dynamic pool APIs (`/api/agents`, `/api/instances`, `/api/instances/<id>/{stop,release,keep-open}`, `/api/dispatch`).
+- **Declarative Automations (`fulcrum/core/automations.py`):** Supports stdlib 5-field `cron`, `interval` (`30s`/`5m`/`1h`), and signed inbound `webhook` (`POST /api/webhooks/<id>` validated via `X-Fulcrum-Token` or HMAC-SHA256 `X-Fulcrum-Signature`; secrets reference env vars only and are never persisted in SQLite). Optional `--precheck` shell commands run in a minimal sanitized environment—non-zero exits skip worker launch at **0 LLM tokens** (`status="skipped_precheck"`).
+- **4-State Decision Triage (`fulcrum/core/items.py`):** Tracks work items across `in_progress`, `waiting` (`waiting_note` + optional `automation_id`), `needs_you` (strictly requires a pending L2 `decision_id`), and `done` (`canceled`), with optimistic-lock CAS updates (`expected_version`, HTTP `409` on conflict) and automatic bidirectional sync with `DecisionCenter`.
+- **0-Token Interactive UX (`orchestrator.py`, `commands.py`, `decision.py`):**
+  - **Live progress cards:** `upsert_progress_card()` edits a single status message in place via `ChannelAdapter.edit_message()` (gracefully falling back to new status messages when unsupported).
+  - **Self-contained 5-section L2 cards & `#N` quick sign-off:** Every L2 decision receives a stable incremental `short_no`; owners reply `#N 1`, `#N 2`, or `#N 拒绝 <reason>` at 0 LLM tokens (with optional emoji reaction via `react_message()`).
+  - **Live worker hot injection:** Replying directly to a progress card or sending `/inject <instance_id> <instruction>` appends straight to a detached runner's `live_inbox.jsonl` (or persistent stdin) at 0 tokens.
+
+---
+
+## 11. Optional Multi-Identity `SessionScope` & `TopicCoordinator` Middleware
+
+- **Optional `SessionScope` (`owner` | `external_readonly`):** Default `execution.multi_identity_enabled = false` keeps the single-owner model completely unchanged. When `external_readonly` is passed on `InboundMessage.session_scope` or `DispatchSpec.session_scope` (or `is_owner=False`):
+  - **Permission convergence & readonly guardrails:** Forces `permission_mode="read_only"`, installs a synchronous readonly `PreToolUse` hook on Claude Code (blocking `Edit`/`Write`/`NotebookEdit`, mutating `Bash`, and sensitive config/key/handoff reads), and enforces readonly sandbox + stream-level process-group termination on non-hook CLIs.
+  - **Physical memory isolation:** Never reads or writes owner `HANDOFF_MEMO`, never injects owner live digest or configuration, and only attaches the secret-redacted public blackboard summary.
+  - **Mutation & approval hard deny:** `ConfigService` and `DecisionCenter.resolve_l2` / `FulcrumKernel.resolve_decision` raise `PermissionError` (HTTP `403` on Web API), and chat `/approve` / `#N` commands are rejected; external sessions may only query or submit L2 proposals for the owner to approve.
+- **`TopicCoordinator` (`fulcrum/core/topic_coordinator.py`):** Optional SQLite-backed anti-collision plugin mounted on `FulcrumKernel` (zero overhead when `topic_key` is omitted):
+  - **`read` deduplication:** Active inflight read workers on the same `topic_key` register concurrent callers into `topic_subscribers` (`decision="subscribed_inflight"`) instead of spawning duplicate workers; `settle_topic()` broadcasts the redacted result to all subscribers upon completion.
+  - **`write` coordination & zombie self-healing:** Preserves snapshot-fork parallel writes by default (`exclusive_write=False`), enforces `decision="write_locked"` when an active exclusive write lock exists, and automatically reclaims expired or dead-holder zombie locks.
+  - **Redacted public blackboard:** `settle_topic()` runs `guardrails.redact_secrets()` before storing `public_summary` with TTL; exposed via `/topics`, `GET /api/topics`, and `format_public_blackboard()`.
+
+---
+
+## 12. Multi-Channel Control Plane & Evolution
+
+- **Web Cockpit (`fulcrum/adapters/web/server.py`, `static/`):** Loopback-only (`127.0.0.1` / `::1`) HTTP + SSE interface with strict `Host`/`Origin` and proxy-header validation against DNS rebinding and CSRF. Exposes five views: **助理对话**, **执行记录**, **动态实例**, **决策与授权**, and **设置**, alongside REST APIs (`/api/agents`, `/api/instances`, `/api/instances/<id>/{stop,release,keep-open}`, `/api/dispatch`, `/api/automations`, `/api/webhooks/<id>`, `/api/items`, `/api/topics`).
 - **Natural-language configuration (`config_service.py`, `config_changes.py`):** Owners can modify `agents`, `execution`, `profiles`, `gateways.pool`, Web, and plugin settings via chat; sensitive fields go through L2 approval with private secret input and automatic rollback if a restart check fails.
-- **Future direction:** Lightweight external triggers (Cron / Webhook) to initiate delegated goals, and authenticated multi-workstation federation allowing one coordinator to dispatch dynamic CLI instances across remote worker nodes.
+- **Future direction:** Authenticated multi-workstation federation allowing one coordinator to dispatch dynamic CLI instances across remote worker nodes.

@@ -173,6 +173,27 @@ CREATE TABLE IF NOT EXISTS items (
     updated_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_items_status_updated ON items(status, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS topics (
+    topic_key TEXT PRIMARY KEY,
+    mode TEXT NOT NULL DEFAULT 'settled',
+    holder_instance_id TEXT NOT NULL DEFAULT '',
+    repo_branch_key TEXT NOT NULL DEFAULT '',
+    public_summary TEXT NOT NULL DEFAULT '',
+    expires_at REAL NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_topics_mode_updated ON topics(mode, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS topic_subscribers (
+    topic_key TEXT NOT NULL,
+    subscriber_key TEXT NOT NULL,
+    channel_id TEXT NOT NULL DEFAULT '',
+    adapter_name TEXT NOT NULL DEFAULT '',
+    subscribed_at REAL NOT NULL,
+    PRIMARY KEY (topic_key, subscriber_key)
+);
+CREATE INDEX IF NOT EXISTS idx_topic_subscribers_topic ON topic_subscribers(topic_key, subscribed_at ASC);
 """
 
 
@@ -206,6 +227,7 @@ class StateStore:
             ("profile_id", "TEXT NOT NULL DEFAULT ''"),
             ("ctx_tokens", "INTEGER NOT NULL DEFAULT 0"),
             ("compact_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("session_scope", "TEXT NOT NULL DEFAULT 'owner'"),
         )
         for col, ddl in session_additions:
             if col not in session_cols:
@@ -323,9 +345,9 @@ class StateStore:
                     status, conversational, callback_chief, initialized, sticky_closed,
                     turn_count, worktrees_json, last_step, last_result_preview, gateway_slot,
                     instance_id, agent_id, model, effort, keep_open, profile_id,
-                    ctx_tokens, compact_count,
+                    ctx_tokens, compact_count, session_scope,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(task_id) DO UPDATE SET
                     seat_id=excluded.seat_id,
                     seat_name=excluded.seat_name,
@@ -351,6 +373,7 @@ class StateStore:
                     profile_id=excluded.profile_id,
                     ctx_tokens=excluded.ctx_tokens,
                     compact_count=excluded.compact_count,
+                    session_scope=excluded.session_scope,
                     updated_at=excluded.updated_at
                 """,
                 (
@@ -379,6 +402,7 @@ class StateStore:
                     rec.profile_id,
                     int(rec.ctx_tokens or 0),
                     int(rec.compact_count or 0),
+                    rec.session_scope or "owner",
                     rec.created_at,
                     rec.updated_at,
                 ),
@@ -412,6 +436,7 @@ class StateStore:
             profile_id=row["profile_id"] if "profile_id" in keys else "",
             ctx_tokens=int(row["ctx_tokens"]) if "ctx_tokens" in keys else 0,
             compact_count=int(row["compact_count"]) if "compact_count" in keys else 0,
+            session_scope=(row["session_scope"] or "owner") if "session_scope" in keys else "owner",
             created_at=float(row["created_at"]),
             updated_at=float(row["updated_at"]),
         )
@@ -437,12 +462,29 @@ class StateStore:
             ).fetchall()
             return [self._row_to_session(r) for r in rows]
 
-    def latest_channel_session(self, seat_id: str, source: str, channel_id: str, conversational: bool) -> Optional[SessionRecord]:
+    def latest_channel_session(
+        self,
+        seat_id: str,
+        source: str,
+        channel_id: str,
+        conversational: bool,
+        *,
+        session_scope: Optional[str] = None,
+    ) -> Optional[SessionRecord]:
         with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM sessions WHERE seat_id=? AND source_adapter=? AND channel_id=? AND conversational=? "
-                "ORDER BY updated_at DESC, rowid DESC LIMIT 1", (seat_id, source, channel_id, conversational)
-            ).fetchone()
+            if session_scope:
+                row = self._conn.execute(
+                    "SELECT * FROM sessions WHERE seat_id=? AND source_adapter=? AND channel_id=? "
+                    "AND conversational=? AND session_scope=? "
+                    "ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+                    (seat_id, source, channel_id, conversational, session_scope),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT * FROM sessions WHERE seat_id=? AND source_adapter=? AND channel_id=? AND conversational=? "
+                    "ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+                    (seat_id, source, channel_id, conversational),
+                ).fetchone()
             return self._row_to_session(row) if row else None
 
     def list_sessions(self, seat_id: Optional[str] = None, limit: int = 50, *, include_planners: bool = True) -> List[SessionRecord]:
@@ -1285,3 +1327,140 @@ class StateStore:
                 return None, int(latest["version"]) if latest else current["version"]
             updated = self._conn.execute("SELECT * FROM items WHERE item_id = ?", (item_id,)).fetchone()
             return self._row_to_item(updated), None
+
+    # ── Topics & Subscribers (TopicCoordinator) ───────────────────────────────
+
+    @staticmethod
+    def _row_to_topic(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            "topic_key": row["topic_key"],
+            "mode": row["mode"],
+            "holder_instance_id": row["holder_instance_id"],
+            "repo_branch_key": row["repo_branch_key"],
+            "public_summary": row["public_summary"],
+            "expires_at": float(row["expires_at"]),
+            "updated_at": float(row["updated_at"]),
+        }
+
+    @staticmethod
+    def _row_to_topic_subscriber(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            "topic_key": row["topic_key"],
+            "subscriber_key": row["subscriber_key"],
+            "channel_id": row["channel_id"],
+            "adapter_name": row["adapter_name"],
+            "subscribed_at": float(row["subscribed_at"]),
+        }
+
+    def upsert_topic(self, topic: Dict[str, Any]) -> Dict[str, Any]:
+        now = float(topic.get("updated_at") or time.time())
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO topics (
+                    topic_key, mode, holder_instance_id, repo_branch_key,
+                    public_summary, expires_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(topic_key) DO UPDATE SET
+                    mode=excluded.mode,
+                    holder_instance_id=excluded.holder_instance_id,
+                    repo_branch_key=excluded.repo_branch_key,
+                    public_summary=excluded.public_summary,
+                    expires_at=excluded.expires_at,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    topic["topic_key"],
+                    topic.get("mode", "settled"),
+                    topic.get("holder_instance_id", ""),
+                    topic.get("repo_branch_key", ""),
+                    topic.get("public_summary", ""),
+                    float(topic.get("expires_at", 0.0)),
+                    now,
+                ),
+            )
+            row = self._conn.execute("SELECT * FROM topics WHERE topic_key = ?", (topic["topic_key"],)).fetchone()
+            return self._row_to_topic(row)
+
+    def get_topic(self, topic_key: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM topics WHERE topic_key = ?", (topic_key,)).fetchone()
+            return self._row_to_topic(row) if row else None
+
+    def list_topics(
+        self,
+        *,
+        mode: Optional[str] = None,
+        holder_instance_id: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        clauses: List[str] = []
+        params: List[Any] = []
+        if mode:
+            clauses.append("mode = ?")
+            params.append(mode)
+        if holder_instance_id:
+            clauses.append("holder_instance_id = ?")
+            params.append(holder_instance_id)
+        where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+        params.append(max(1, int(limit)))
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM topics {where}ORDER BY updated_at DESC, topic_key ASC LIMIT ?",
+                params,
+            ).fetchall()
+            return [self._row_to_topic(r) for r in rows]
+
+    def delete_topic(self, topic_key: str) -> bool:
+        with self._lock, self._conn:
+            cur = self._conn.execute("DELETE FROM topics WHERE topic_key = ?", (topic_key,))
+            self._conn.execute("DELETE FROM topic_subscribers WHERE topic_key = ?", (topic_key,))
+            return bool(cur.rowcount)
+
+    def add_topic_subscriber(
+        self,
+        topic_key: str,
+        subscriber_key: str,
+        *,
+        channel_id: str = "",
+        adapter_name: str = "",
+        subscribed_at: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        ts = float(subscribed_at or time.time())
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO topic_subscribers (
+                    topic_key, subscriber_key, channel_id, adapter_name, subscribed_at
+                ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(topic_key, subscriber_key) DO UPDATE SET
+                    channel_id=excluded.channel_id,
+                    adapter_name=excluded.adapter_name,
+                    subscribed_at=excluded.subscribed_at
+                """,
+                (topic_key, subscriber_key, channel_id, adapter_name, ts),
+            )
+            row = self._conn.execute(
+                "SELECT * FROM topic_subscribers WHERE topic_key = ? AND subscriber_key = ?",
+                (topic_key, subscriber_key),
+            ).fetchone()
+            return self._row_to_topic_subscriber(row)
+
+    def list_topic_subscribers(self, topic_key: str) -> List[Dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM topic_subscribers WHERE topic_key = ? ORDER BY subscribed_at ASC",
+                (topic_key,),
+            ).fetchall()
+            return [self._row_to_topic_subscriber(r) for r in rows]
+
+    def clear_topic_subscribers(self, topic_key: str) -> List[Dict[str, Any]]:
+        with self._lock, self._conn:
+            rows = self._conn.execute(
+                "SELECT * FROM topic_subscribers WHERE topic_key = ? ORDER BY subscribed_at ASC",
+                (topic_key,),
+            ).fetchall()
+            subs = [self._row_to_topic_subscriber(r) for r in rows]
+            if subs:
+                self._conn.execute("DELETE FROM topic_subscribers WHERE topic_key = ?", (topic_key,))
+            return subs

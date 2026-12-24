@@ -26,7 +26,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from fulcrum.core.cli_adapters import AgentCliAdapter, TurnOutcome, create_default_registry
-from fulcrum.core.guardrails import check_tool_invocation, redact_secrets
+from fulcrum.core.guardrails import check_tool_invocation, normalize_session_scope, redact_secrets
 from fulcrum.core.types import StreamEvent
 from fulcrum.core.waterline import extract_usage_from_events
 
@@ -201,8 +201,9 @@ class DetachedWorkerRunner:
             spec.get("supports_pretool_hook", self.adapter.capabilities.supports_pretool_hook if self.adapter else False)
         )
         self.l3_guardrails = bool(spec.get("l3_guardrails", True))
+        self.session_scope = normalize_session_scope(str(spec.get("session_scope") or "owner"))
         self.protected_paths = list(spec.get("protected_paths") or [])
-        self.readable_reports = str(spec.get("readable_reports") or "")
+        self.readable_reports = "" if self.session_scope == "external_readonly" else str(spec.get("readable_reports") or "")
         self.idle_warm_sec = max(0, int(spec.get("idle_warm_sec", 300)))
         self.worker_idle_timeout_sec = max(0.05, float(spec.get("worker_idle_timeout_sec", 900)))
         self.worker_max_wall_sec = max(0.05, float(spec.get("worker_max_wall_sec", 3600)))
@@ -642,7 +643,7 @@ class DetachedWorkerRunner:
                         self._append_event(ev)
                         continue
 
-                    if guard_enabled and ev.kind == "tool_use":
+                    if (guard_enabled or self.session_scope == "external_readonly") and ev.kind == "tool_use":
                         tool_name = str(detail.get("tool") or "tool")
                         tool_input = detail.get("input") or detail.get("item") or {"command": detail.get("command") or ""}
                         hit = check_tool_invocation(
@@ -651,6 +652,8 @@ class DetachedWorkerRunner:
                             protected_paths=self.protected_paths,
                             cwd=cwd,
                             readable_reports=self.readable_reports,
+                            session_scope=self.session_scope,
+                            read_only=(self.session_scope == "external_readonly"),
                         )
                         if hit:
                             self._l3_blocked = hit

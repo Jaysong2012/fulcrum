@@ -7,11 +7,37 @@ from typing import Any, Dict, Optional
 
 from fulcrum.config import AgentSeatConfig
 from fulcrum.core.decision import parse_decision_options
+from fulcrum.core.guardrails import normalize_session_scope
 from fulcrum.core.types import InboundMessage, OutboundMessage
 
 _SHORTHAND_DECISION_RE = re.compile(r"^\s*#(\d+)\s+(.+?)\s*$", re.DOTALL)
 _REJECT_ACTION_RE = re.compile(r"^(?:拒绝|驳回|否决|reject|deny|no)(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
 _APPROVE_ACTION_RE = re.compile(r"^(?:批准|同意|通过|采纳|采用建议|approve|ok|yes)(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
+_READONLY_ALLOWED_COMMANDS = frozenset({
+    "/status",
+    "/workers",
+    "/fleet",
+    "/eng",
+    "/agents",
+    "/goals",
+    "/todo",
+    "/decisions",
+    "/items",
+    "/topics",
+})
+_MUTATING_SLASH_COMMANDS = frozenset({
+    "/goal",
+    "/delegate",
+    "/inject",
+    "/approve",
+    "/resolve",
+    "/reject",
+    "/gateway",
+    "/stop",
+    "/new",
+    "/clear",
+    "/reset",
+})
 
 
 def format_goals_markdown(kernel: Any, limit: int = 10) -> str:
@@ -125,7 +151,7 @@ def format_status_markdown(kernel: Any) -> str:
         "",
         format_fleet_markdown(kernel),
         "",
-        "可用指令　`/goals` · `/goal <brief>` · `/items` · `/todo` · `/approve <id>` · `/reject <id>` · `/inject <instance_id> <指令>` · `/status` · `/workers` · `/agents` · `/gateway` · `/stop` · `/new`",
+        "可用指令　`/goals` · `/goal <brief>` · `/items` · `/topics` · `/todo` · `/approve <id>` · `/reject <id>` · `/inject <instance_id> <指令>` · `/status` · `/workers` · `/agents` · `/gateway` · `/stop` · `/new`",
     ]
     return "\n".join(lines)
 
@@ -147,6 +173,25 @@ def try_handle_shorthand_decision(
     m = _SHORTHAND_DECISION_RE.match(text or "")
     if not m:
         return None
+    eff_scope = (
+        "external_readonly"
+        if (not msg.is_owner or normalize_session_scope(getattr(msg, "session_scope", "owner")) == "external_readonly")
+        else "owner"
+    )
+    if eff_scope == "external_readonly":
+        reply = "⛔ 当前为 `external_readonly` 只读会话，无权直接签批 L2 决策，请交由负责人（owner）拍板。"
+        kernel._emit_outbound(
+            OutboundMessage(
+                target_adapter=msg.source,
+                channel_id=msg.channel_id,
+                seat_id=seat.id,
+                seat_name=seat.name,
+                text=reply,
+                reply_to=msg.message_id,
+                kind="status",
+            )
+        )
+        return {"ok": False, "mode": "command", "command": "#decision", "error": "readonly_scope_forbidden"}
     short_no = int(m.group(1))
     action_str = m.group(2).strip()
     item = kernel.store.get_decision_by_short_no(short_no)
@@ -258,13 +303,38 @@ def try_handle_slash_command(
     parts = text.split()
     cmd = parts[0].lower()
     rest = text[len(parts[0]):].strip()
+    eff_scope = (
+        "external_readonly"
+        if (not msg.is_owner or normalize_session_scope(getattr(msg, "session_scope", "owner")) == "external_readonly")
+        else "owner"
+    )
+    if eff_scope == "external_readonly":
+        if cmd in _MUTATING_SLASH_COMMANDS:
+            reply = f"⛔ 当前为 `external_readonly` 只读会话，无权执行 `{cmd}`（仅负责人可审批决策、变更配置或控制执行）。"
+            kernel._emit_outbound(
+                OutboundMessage(
+                    target_adapter=msg.source,
+                    channel_id=msg.channel_id,
+                    seat_id=seat.id,
+                    seat_name=seat.name,
+                    text=reply,
+                    reply_to=msg.message_id,
+                    kind="status",
+                )
+            )
+            return {"ok": False, "mode": "command", "command": cmd, "seat_id": seat.id, "error": "readonly_scope_forbidden"}
+        if cmd not in _READONLY_ALLOWED_COMMANDS:
+            return None
 
     if cmd == "/status":
         reply = format_status_markdown(kernel)
     elif cmd in ("/workers", "/fleet", "/eng"):
         reply = format_fleet_markdown(kernel)
     elif cmd == "/agents":
-        reply = format_agents_markdown(kernel, probe=(rest.lower() == "probe"))
+        allow_probe = (rest.lower() == "probe") and (eff_scope == "owner")
+        reply = format_agents_markdown(kernel, probe=allow_probe)
+    elif cmd == "/topics":
+        reply = kernel.topics.format_topics_markdown()
     elif cmd == "/goals":
         reply = format_goals_markdown(kernel)
     elif cmd in ("/goal", "/delegate"):

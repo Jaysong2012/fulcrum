@@ -82,6 +82,7 @@ class LaunchSpec:
     config_path: str = ""
     l3_guardrails: bool = True
     readable_reports: str = ""
+    session_scope: str = "owner"  # owner | external_readonly
 
 
 @dataclass

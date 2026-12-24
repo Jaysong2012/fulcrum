@@ -56,6 +56,7 @@ from fulcrum.core.guardrails import (
     collect_protected_paths,
     collect_runtime_secrets,
     normalize_permission_mode,
+    normalize_session_scope,
     redact_secrets,
 )
 from fulcrum.core.types import SessionRecord, StreamEvent, new_id
@@ -452,20 +453,23 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
         on_complete: Callable[[SessionRecord, str, bool], None],
         previous_handle: Optional[_LiveHandle] = None,
     ) -> None:
-        perm_mode = effective_permission_mode(self.config, seat)
+        norm_scope = normalize_session_scope(getattr(session, "session_scope", "owner"))
+        is_ext_ro = norm_scope == "external_readonly"
+        perm_mode = "read_only" if is_ext_ro else effective_permission_mode(self.config, seat)
         # Retries and resumed turns share transcripts but each live process owns its hook/settings.
         settings_dir = tempfile.TemporaryDirectory(prefix="settings-", dir=run_dir)
         try:
             gw_slot, gw_model, settings_path, proc_env = self.gateway.materialize_runtime(
                 settings_dir.name, preferred_slot=seat.gateway_id, permission_mode=perm_mode,
-                readable_reports=self.config.reports_dir if seat.is_chief else ""
+                readable_reports="" if is_ext_ro else (self.config.reports_dir if seat.is_chief else ""),
+                session_scope=norm_scope,
             )
         except Exception:
             settings_dir.cleanup()
             raise
         session.gateway_slot = gw_slot
 
-        if seat.is_chief:
+        if seat.is_chief and not is_ext_ro:
             os.makedirs(self.config.reports_dir, mode=0o700, exist_ok=True)
         configured_bin = str(self.config.runtime.get("claude_bin") or "claude")
         claude_bin = detect_claude_binary(configured_bin) or configured_bin
@@ -488,8 +492,8 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
                 extra_args=list(agent_cfg.extra_args) if agent_cfg else [],
                 settings_path=settings_path,
                 cwd=cwd,
-                extra_dirs=[self.config.reports_dir] if seat.is_chief else [],
-                enable_permission_prompt_stdio=bool(self.tool_permissions),
+                extra_dirs=[self.config.reports_dir] if (seat.is_chief and not is_ext_ro) else [],
+                enable_permission_prompt_stdio=bool(self.tool_permissions) and not is_ext_ro,
                 gateway_env=proc_env,
                 gateway_slot=gw_slot,
                 gateway_model=gw_model,
@@ -497,8 +501,9 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
                 seat_id=seat.id,
                 seat_name=seat.name,
                 config_path=self.config.config_path,
-                l3_guardrails=bool(self.config.runtime.get("l3_guardrails", True)),
-                readable_reports=self.config.reports_dir if seat.is_chief else "",
+                l3_guardrails=bool(self.config.runtime.get("l3_guardrails", True)) or is_ext_ro,
+                readable_reports="" if is_ext_ro else (self.config.reports_dir if seat.is_chief else ""),
+                session_scope=norm_scope,
             )
         )
         cmd = plan.cmd
@@ -640,9 +645,14 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
                 or not self.tool_permissions or h.permission_mode not in ("safe", "managed")):
             respond(False, "当前席位不支持此工具请求。")
             return
-        if self.config.runtime.get("l3_guardrails", True):
-            hit = check_tool_invocation(tool, inputs, collect_protected_paths(self.config), cwd=h.cwd,
-                                        readable_reports=self.config.reports_dir if h.seat.is_chief else "")
+        h_scope = normalize_session_scope(getattr(h.session, "session_scope", "owner"))
+        is_ext_ro = h_scope == "external_readonly"
+        if self.config.runtime.get("l3_guardrails", True) or is_ext_ro:
+            hit = check_tool_invocation(
+                tool, inputs, collect_protected_paths(self.config), cwd=h.cwd,
+                readable_reports="" if is_ext_ro else (self.config.reports_dir if h.seat.is_chief else ""),
+                session_scope=h_scope, read_only=is_ext_ro,
+            )
             if hit:
                 respond(False, f"L3 guardrail blocked: {hit[0]}")
                 return
@@ -685,7 +695,9 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
         interrupted_mid_turn = False
         stream_error = ""
         needs_overflow_heal = False
-        guard_enabled = bool(self.config.runtime.get("l3_guardrails", True))
+        h_scope = normalize_session_scope(getattr(h.session, "session_scope", "owner"))
+        is_ext_ro = h_scope == "external_readonly"
+        guard_enabled = bool(self.config.runtime.get("l3_guardrails", True)) or is_ext_ro
         protected_paths = collect_protected_paths(self.config) if guard_enabled else []
 
         try:
@@ -725,7 +737,8 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
                                 if guard_enabled:
                                     hit = check_tool_invocation(
                                         tname, inp, protected_paths, cwd=h.cwd,
-                                        readable_reports=self.config.reports_dir if h.seat.is_chief else "",
+                                        readable_reports="" if is_ext_ro else (self.config.reports_dir if h.seat.is_chief else ""),
+                                        session_scope=h_scope, read_only=is_ext_ro,
                                     )
                                     if hit:
                                         # This stream contains the proposed call. Claude's synchronous
@@ -1091,9 +1104,11 @@ class CodexRuntime(BaseAgentRuntime):
         on_event: Callable[[StreamEvent], None],
         on_complete: Callable[[SessionRecord, str, bool], None],
     ) -> None:
-        perm_mode = effective_permission_mode(self.config, seat)
+        norm_scope = normalize_session_scope(getattr(session, "session_scope", "owner"))
+        is_ext_ro = norm_scope == "external_readonly"
+        perm_mode = "read_only" if is_ext_ro else effective_permission_mode(self.config, seat)
         gw_slot, gw_model, _settings_path, proc_env = self.gateway.materialize_runtime(
-            run_dir, preferred_slot=seat.gateway_id, provider="codex", permission_mode=perm_mode
+            run_dir, preferred_slot=seat.gateway_id, provider="codex", permission_mode=perm_mode, session_scope=norm_scope
         )
         session.gateway_slot = gw_slot
 
@@ -1124,7 +1139,8 @@ class CodexRuntime(BaseAgentRuntime):
                 seat_id=seat.id,
                 seat_name=seat.name,
                 config_path=self.config.config_path,
-                l3_guardrails=bool(self.config.runtime.get("l3_guardrails", True)),
+                l3_guardrails=bool(self.config.runtime.get("l3_guardrails", True)) or is_ext_ro,
+                session_scope=norm_scope,
             )
         )
         cmd = plan.cmd
@@ -1140,7 +1156,7 @@ class CodexRuntime(BaseAgentRuntime):
         had_failure_event = False
         failure_messages: List[str] = []
         l3_blocked: Optional[Tuple[str, str]] = None
-        guard_enabled = bool(self.config.runtime.get("l3_guardrails", True))
+        guard_enabled = bool(self.config.runtime.get("l3_guardrails", True)) or is_ext_ro
         protected_paths = collect_protected_paths(self.config) if guard_enabled else []
 
         # A temporary stdin file avoids both argv size limits and pipe backpressure.
@@ -1213,8 +1229,11 @@ class CodexRuntime(BaseAgentRuntime):
                             used_tool = True
                             cmd_str = str(item.get("command") or item.get("tool") or item.get("path") or itype)
                             if guard_enabled:
-                                hit = check_tool_invocation(itype, item, protected_paths=protected_paths, cwd=work_dir,
-                                        readable_reports=self.config.reports_dir if seat.is_chief else "")
+                                hit = check_tool_invocation(
+                                    itype, item, protected_paths=protected_paths, cwd=work_dir,
+                                    readable_reports="" if is_ext_ro else (self.config.reports_dir if seat.is_chief else ""),
+                                    session_scope=norm_scope, read_only=is_ext_ro,
+                                )
                                 if hit:
                                     l3_blocked = hit
                                     on_event(
@@ -1371,6 +1390,7 @@ class WorkerInstance:
     session_id: str = ""
     task_id: str = ""
     permission_mode: str = ""
+    session_scope: str = "owner"  # owner | external_readonly
     system_prompt: str = ""
     gateway_slot: str = ""
     turn_count: int = 0
@@ -1788,6 +1808,7 @@ class WorkerPool:
         workspace: str = "",
         system_prompt: str = "",
         permission_mode: str = "",
+        session_scope: str = "owner",
         keep_open: bool = False,
         gateway_slot: str = "",
         task_id: str = "",
@@ -1814,10 +1835,17 @@ class WorkerPool:
         agent_cfg = (getattr(self.config, "agents", None) or {}).get(adapter.id)
         eff_model = model or (profile.model if profile else "") or (agent_cfg.default_model if agent_cfg else "")
         eff_effort = effort or (profile.effort if profile else "")
-        eff_perm = normalize_permission_mode(
-            permission_mode
-            or (profile.permission_mode if profile else "")
-            or str(self.config.runtime.get("permission_mode") or DEFAULT_PERMISSION_MODE)
+        norm_scope = normalize_session_scope(
+            session_scope if session_scope else (getattr(session, "session_scope", "owner") if session is not None else "owner")
+        )
+        eff_perm = (
+            "read_only"
+            if norm_scope == "external_readonly"
+            else normalize_permission_mode(
+                permission_mode
+                or (profile.permission_mode if profile else "")
+                or str(self.config.runtime.get("permission_mode") or DEFAULT_PERMISSION_MODE)
+            )
         )
         eff_sys_prompt = system_prompt or (profile.system_prompt if profile else "")
         eff_workspace = os.path.abspath(
@@ -1846,6 +1874,7 @@ class WorkerPool:
             session_id=sid,
             task_id=tid,
             permission_mode=eff_perm,
+            session_scope=norm_scope,
             system_prompt=eff_sys_prompt,
             gateway_slot=eff_gateway,
             created_at=now,
@@ -2286,6 +2315,8 @@ class WorkerPool:
                 adapter.id in self.config.native_providers
                 or (adapter.id == "claude" and "claude-code" in self.config.native_providers)
             )
+            norm_scope = normalize_session_scope(inst.session_scope)
+            is_ext_ro = norm_scope == "external_readonly"
             if adapter.id == "claude":
                 sdir = _ensure_claude_settings_dir()
                 if native_ok or self.gateway.configured_pool_for_protocols(protocols):
@@ -2294,15 +2325,17 @@ class WorkerPool:
                         preferred_slot=h.preferred_gateway,
                         provider="claude-code",
                         permission_mode=inst.permission_mode,
-                        readable_reports=self.config.reports_dir if h.is_chief else "",
+                        readable_reports="" if is_ext_ro else (self.config.reports_dir if h.is_chief else ""),
+                        session_scope=norm_scope,
                     )
                 else:
                     settings_path = ClaudeCodeAdapter().materialize_settings(
                         sdir,
                         config=self.config,
                         permission_mode=inst.permission_mode,
-                        l3_guardrails=bool(self.config.runtime.get("l3_guardrails", True)),
-                        readable_reports=self.config.reports_dir if h.is_chief else "",
+                        l3_guardrails=bool(self.config.runtime.get("l3_guardrails", True)) or is_ext_ro,
+                        readable_reports="" if is_ext_ro else (self.config.reports_dir if h.is_chief else ""),
+                        session_scope=norm_scope,
                     )
             elif adapter.id == "codex":
                 if native_ok or self.gateway.configured_pool_for_protocols(protocols):
@@ -2311,6 +2344,7 @@ class WorkerPool:
                         preferred_slot=h.preferred_gateway,
                         provider="codex",
                         permission_mode=inst.permission_mode,
+                        session_scope=norm_scope,
                     )
             else:
                 gw_profile = self.registry.resolve_gateway_for_agent(
@@ -2321,14 +2355,17 @@ class WorkerPool:
                     gw_model = gw_profile.model
 
         # Always materialize Claude settings (including L3 PreToolUse hook & safe allowlist) even without GatewayManager
+        norm_scope = normalize_session_scope(inst.session_scope)
+        is_ext_ro = norm_scope == "external_readonly"
         if adapter.id == "claude" and not settings_path:
             sdir = _ensure_claude_settings_dir()
             settings_path = ClaudeCodeAdapter().materialize_settings(
                 sdir,
                 config=self.config,
                 permission_mode=inst.permission_mode,
-                l3_guardrails=bool(self.config.runtime.get("l3_guardrails", True)),
-                readable_reports=self.config.reports_dir if h.is_chief else "",
+                l3_guardrails=bool(self.config.runtime.get("l3_guardrails", True)) or is_ext_ro,
+                readable_reports="" if is_ext_ro else (self.config.reports_dir if h.is_chief else ""),
+                session_scope=norm_scope,
             )
 
         binary = self.registry.configured_binary(adapter.id, config=self.config)
@@ -2346,14 +2383,16 @@ class WorkerPool:
             system_prompt=inst.system_prompt,
             model=inst.model,
             effort=inst.effort,
-            permission_mode=inst.permission_mode,
+            permission_mode="read_only" if is_ext_ro else inst.permission_mode,
             use_resume=use_resume,
             binary=binary,
             extra_args=list(h.extra_args),
             extra_env=merged_extra_env,
             settings_path=settings_path,
-            extra_dirs=[self.config.reports_dir] if (h.is_chief and adapter.id == "claude") else [],
-            enable_permission_prompt_stdio=bool(self.tool_permissions and adapter.capabilities.supports_permission_prompt_stdio),
+            extra_dirs=[self.config.reports_dir] if (h.is_chief and adapter.id == "claude" and not is_ext_ro) else [],
+            enable_permission_prompt_stdio=bool(
+                self.tool_permissions and adapter.capabilities.supports_permission_prompt_stdio and not is_ext_ro
+            ),
             include_charter=(not use_resume) or inst.turn_count == 0,
             gateway_env=gw_env,
             gateway_slot=gw_slot,
@@ -2362,8 +2401,9 @@ class WorkerPool:
             seat_id=inst.instance_id,
             seat_name=h.seat_name,
             config_path=self.config.config_path,
-            l3_guardrails=bool(self.config.runtime.get("l3_guardrails", True)),
-            readable_reports=self.config.reports_dir if h.is_chief else "",
+            l3_guardrails=bool(self.config.runtime.get("l3_guardrails", True)) or is_ext_ro,
+            readable_reports="" if is_ext_ro else (self.config.reports_dir if h.is_chief else ""),
+            session_scope=norm_scope,
         )
         plan = adapter.build_launch(spec, gw_profile)
         return spec, plan
@@ -2465,15 +2505,16 @@ class WorkerPool:
             "supports_stream_stdin": bool(h.adapter.capabilities.supports_stream_stdin),
             "supports_pretool_hook": bool(h.adapter.capabilities.supports_pretool_hook),
             "permission_mode": h.instance.permission_mode,
+            "session_scope": normalize_session_scope(h.instance.session_scope),
             "keep_open": bool(h.instance.keep_open),
             "initial_turn_count": int(h.instance.turn_count),
             "idle_warm_sec": int(self.idle_warm_sec),
             "worker_idle_timeout_sec": float(self.worker_idle_timeout_sec),
             "worker_max_wall_sec": float(self.worker_max_wall_sec),
             "kill_grace_sec": float(self.kill_grace_sec),
-            "l3_guardrails": guard_enabled,
+            "l3_guardrails": guard_enabled or (normalize_session_scope(h.instance.session_scope) == "external_readonly"),
             "protected_paths": protected_paths,
-            "readable_reports": self.config.reports_dir if h.is_chief else "",
+            "readable_reports": "" if normalize_session_scope(h.instance.session_scope) == "external_readonly" else (self.config.reports_dir if h.is_chief else ""),
             "is_chief": bool(h.is_chief),
             "config_path": self.config.config_path,
             "gateway_slot": h.instance.gateway_slot,
@@ -2600,13 +2641,17 @@ class WorkerPool:
             respond(False, "当前席位不支持此工具请求。")
             return
         cwd = h.cwd or h.instance.workspace
-        if self.config.runtime.get("l3_guardrails", True):
+        h_scope = normalize_session_scope(h.instance.session_scope)
+        is_ext_ro = h_scope == "external_readonly"
+        if self.config.runtime.get("l3_guardrails", True) or is_ext_ro:
             hit = check_tool_invocation(
                 tool,
                 inputs,
                 collect_protected_paths(self.config),
                 cwd=cwd,
-                readable_reports=self.config.reports_dir if h.is_chief else "",
+                readable_reports="" if is_ext_ro else (self.config.reports_dir if h.is_chief else ""),
+                session_scope=h_scope,
+                read_only=is_ext_ro,
             )
             if hit:
                 respond(False, f"L3 guardrail blocked: {hit[0]}")
@@ -2942,6 +2987,7 @@ class WorkerPool:
                         session_id=str(res.get("session_id") or meta.get("session_id") or ""),
                         task_id=tid,
                         permission_mode=str(spec.get("permission_mode") or ""),
+                        session_scope=normalize_session_scope(str(spec.get("session_scope") or "owner")),
                         gateway_slot=str(spec.get("gateway_slot") or ""),
                         turn_count=int(res.get("turn_count") or meta.get("turn_count") or 0),
                         ctx_tokens=int(usage.get("ctx_tokens") or 0),
@@ -3005,6 +3051,7 @@ class WorkerPool:
                     session_id=str(meta.get("session_id") or spec.get("session_id") or ""),
                     task_id=tid,
                     permission_mode=str(spec.get("permission_mode") or ""),
+                    session_scope=normalize_session_scope(str(spec.get("session_scope") or "owner")),
                     gateway_slot=str(spec.get("gateway_slot") or ""),
                     turn_count=int(meta.get("turn_count") or 0),
                     detached=True,
@@ -3275,13 +3322,17 @@ class WorkerPool:
             respond(False, "当前席位不支持此工具请求。")
             return
         cwd = h.cwd or h.instance.workspace
-        if self.config.runtime.get("l3_guardrails", True):
+        h_scope = normalize_session_scope(h.instance.session_scope)
+        is_ext_ro = h_scope == "external_readonly"
+        if self.config.runtime.get("l3_guardrails", True) or is_ext_ro:
             hit = check_tool_invocation(
                 tool,
                 inputs,
                 collect_protected_paths(self.config),
                 cwd=cwd,
-                readable_reports=self.config.reports_dir if h.is_chief else "",
+                readable_reports="" if is_ext_ro else (self.config.reports_dir if h.is_chief else ""),
+                session_scope=h_scope,
+                read_only=is_ext_ro,
             )
             if hit:
                 respond(False, f"L3 guardrail blocked: {hit[0]}")
@@ -3296,7 +3347,9 @@ class WorkerPool:
         stderr_path: str,
     ) -> None:
         transcript_path = os.path.join(h.run_dir, "stream.jsonl")
-        guard_enabled = bool(self.config.runtime.get("l3_guardrails", True)) and not h.adapter.capabilities.supports_pretool_hook
+        h_scope = normalize_session_scope(h.instance.session_scope)
+        is_ext_ro = h_scope == "external_readonly"
+        guard_enabled = (bool(self.config.runtime.get("l3_guardrails", True)) or is_ext_ro) and not h.adapter.capabilities.supports_pretool_hook
         protected_paths = collect_protected_paths(self.config) if guard_enabled else []
         turn_events: List[StreamEvent] = []
         l3_blocked: Optional[Tuple[str, str]] = None
@@ -3332,7 +3385,9 @@ class WorkerPool:
                                 tool_input if isinstance(tool_input, dict) else {"command": str(tool_input)},
                                 protected_paths=protected_paths,
                                 cwd=h.cwd or h.instance.workspace,
-                                readable_reports=self.config.reports_dir if h.is_chief else "",
+                                readable_reports="" if is_ext_ro else (self.config.reports_dir if h.is_chief else ""),
+                                session_scope=h_scope,
+                                read_only=is_ext_ro,
                             )
                             if hit:
                                 l3_blocked = hit
@@ -3498,7 +3553,9 @@ class WorkerPool:
     def _execute_single_turn(self, h: _PoolHandle, prompt: str, *, use_resume: bool) -> None:
         stderr_path = os.path.join(h.run_dir, f"{h.instance.agent_id}_stderr.log")
         transcript_path = os.path.join(h.run_dir, "stream.jsonl")
-        guard_enabled = bool(self.config.runtime.get("l3_guardrails", True)) and not h.adapter.capabilities.supports_pretool_hook
+        h_scope = normalize_session_scope(h.instance.session_scope)
+        is_ext_ro = h_scope == "external_readonly"
+        guard_enabled = (bool(self.config.runtime.get("l3_guardrails", True)) or is_ext_ro) and not h.adapter.capabilities.supports_pretool_hook
         protected_paths = collect_protected_paths(self.config) if guard_enabled else []
         turn_events: List[StreamEvent] = []
         l3_blocked: Optional[Tuple[str, str]] = None
@@ -3618,15 +3675,19 @@ class WorkerPool:
                         detail = ev.detail or {}
                         if detail.get("session_id"):
                             h.instance.session_id = str(detail["session_id"])
-                        if guard_enabled and ev.kind == "tool_use":
+                        if (guard_enabled or normalize_session_scope(h.instance.session_scope) == "external_readonly") and ev.kind == "tool_use":
                             tool_name = str(detail.get("tool") or "tool")
                             tool_input = detail.get("input") or detail.get("item") or {"command": detail.get("command") or ""}
+                            h_scope = normalize_session_scope(h.instance.session_scope)
+                            is_ext_ro = h_scope == "external_readonly"
                             hit = check_tool_invocation(
                                 tool_name,
                                 tool_input if isinstance(tool_input, dict) else {"command": str(tool_input)},
-                                protected_paths=protected_paths,
+                                protected_paths=protected_paths or collect_protected_paths(self.config),
                                 cwd=h.instance.workspace,
-                                readable_reports=self.config.reports_dir if h.is_chief else "",
+                                readable_reports="" if is_ext_ro else (self.config.reports_dir if h.is_chief else ""),
+                                session_scope=h_scope,
+                                read_only=is_ext_ro,
                             )
                             if hit:
                                 l3_blocked = hit
@@ -3873,6 +3934,7 @@ class CompositeRuntime(BaseAgentRuntime):
             workspace=work_dir,
             system_prompt=system_prompt,
             permission_mode=effective_permission_mode(self.config, seat),
+            session_scope=normalize_session_scope(getattr(session, "session_scope", "owner")),
             keep_open=session.keep_open,
             gateway_slot=seat.gateway_id,
             task_id=session.task_id,

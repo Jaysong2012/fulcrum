@@ -21,6 +21,7 @@ from fulcrum.adapters.base import ChannelAdapter
 from fulcrum.adapters.mobile import MobileChannel
 from fulcrum.config import gateway_base_url, local_web_host
 from fulcrum.core.gateway import gateway_credentials, probe_endpoint
+from fulcrum.core.guardrails import normalize_session_scope
 from fulcrum.core.items import ItemVersionConflictError
 from fulcrum.core.types import AuditLogEntry, DecisionItem, InboundMessage, OutboundMessage, StreamEvent
 
@@ -361,6 +362,20 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                 return
             self._send_json({"items": items})
             return
+        if path == "/api/topics":
+            include_expired = (qs.get("include_expired") or ["0"])[0].lower() in ("1", "true", "yes")
+            try:
+                limit = min(200, max(1, int((qs.get("limit") or ["50"])[0])))
+            except ValueError:
+                self._send_json({"error": "Invalid limit"}, HTTPStatus.BAD_REQUEST)
+                return
+            self._send_json(
+                {
+                    "topics": k.topics.list_topics(include_expired=include_expired, limit=limit),
+                    "blackboard": k.topics.format_public_blackboard(limit=8),
+                }
+            )
+            return
 
         self._send_json({"error": "not_found"}, HTTPStatus.NOT_FOUND)
 
@@ -445,14 +460,16 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                 if not text:
                     self._send_json({"error": "text is required"}, HTTPStatus.BAD_REQUEST)
                     return
+                req_scope = normalize_session_scope(str(body.get("session_scope") or "owner"))
                 msg = InboundMessage(
                     source=self.adapter.name,
                     channel_id=str(body.get("channel_id") or f"web:{seat_id}"),
                     target_seat=seat_id,
                     text=text,
-                    sender_id="owner",
-                    sender_name=str(body.get("sender_name") or "Owner"),
-                    is_owner=True,
+                    sender_id="owner" if req_scope == "owner" else str(body.get("sender_id") or "external"),
+                    sender_name=str(body.get("sender_name") or ("Owner" if req_scope == "owner" else "External")),
+                    is_owner=(req_scope == "owner"),
+                    session_scope=req_scope,
                     reply_to=str(body.get("reply_to") or ""),
                 )
                 res = self.adapter.emit_inbound(msg)
@@ -498,6 +515,11 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                     keep_open=bool(body.get("keep_open", False)),
                     permission_mode=str(body.get("permission_mode") or ""),
                     system_prompt=str(body.get("system_prompt") or ""),
+                    session_scope=str(body.get("session_scope") or "owner"),
+                    topic_key=str(body.get("topic_key") or ""),
+                    topic_mode=str(body.get("topic_mode") or "read"),
+                    exclusive_write=bool(body.get("exclusive_write", False)),
+                    caller_key=str(body.get("caller_key") or ""),
                     allow_zero_static_workers=not bool(getattr(k.config, "solo_mode", False)),
                 )
                 self._send_json(res)
@@ -570,6 +592,7 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                     status=str(body.get("status") or "resolved"),
                     actor="owner@web",
                     notify_chief=body.get("notify_chief", True),
+                    session_scope=str(body.get("session_scope") or "owner"),
                 )
                 k.goals.wake.set()
                 self._send_json({"ok": True, "decision": item.to_dict()})
@@ -619,6 +642,7 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                     chief=body.get("chief"),
                     chief_name=body.get("chief_name"),
                     create_workspace_dir=bool(body.get("create_workspace_dir", False)),
+                    session_scope=str(body.get("session_scope") or "owner"),
                 )
                 self._send_json({"ok": True, "preflight": pf, "fleet": k.fleet_snapshot(pf)})
                 return
@@ -751,6 +775,8 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                 },
                 HTTPStatus.CONFLICT,
             )
+        except PermissionError as exc:
+            self._send_json({"error": str(exc)}, HTTPStatus.FORBIDDEN)
         except KeyError as exc:
             self._send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
         except ValueError as exc:
@@ -801,6 +827,8 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "automation_id": item_id})
                 return
             self._send_json({"error": "not_found"}, HTTPStatus.NOT_FOUND)
+        except PermissionError as exc:
+            self._send_json({"error": str(exc)}, HTTPStatus.FORBIDDEN)
         except KeyError as exc:
             self._send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
         except Exception as exc:

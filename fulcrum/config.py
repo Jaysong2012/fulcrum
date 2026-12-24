@@ -285,7 +285,7 @@ class AgentCliConfig:
 
 @dataclass
 class ExecutionConfig:
-    """Dynamic worker pool execution budget, detached runner, watchdog & waterline configuration."""
+    """Dynamic worker pool execution budget, detached runner, watchdog, waterline & multi-identity configuration."""
 
     max_concurrent_workers: int = 3
     default_agent: str = "claude"
@@ -294,6 +294,7 @@ class ExecutionConfig:
     detached_workers: bool = True
     worker_idle_timeout_sec: int = 900
     worker_max_wall_sec: int = 3600
+    multi_identity_enabled: bool = False
     waterline: TokenWaterlineConfig = field(default_factory=TokenWaterlineConfig)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -305,6 +306,7 @@ class ExecutionConfig:
             "detached_workers": self.detached_workers,
             "worker_idle_timeout_sec": self.worker_idle_timeout_sec,
             "worker_max_wall_sec": self.worker_max_wall_sec,
+            "multi_identity_enabled": self.multi_identity_enabled,
             "waterline": self.waterline.to_dict(),
         }
 
@@ -745,6 +747,7 @@ def _parse_execution(
     worker_idle_timeout_sec = max(1, int(raw_idle_to)) if raw_idle_to is not None else 900
     raw_wall_to = data.get("worker_max_wall_sec")
     worker_max_wall_sec = max(1, int(raw_wall_to)) if raw_wall_to is not None else 3600
+    multi_identity_enabled = bool(data.get("multi_identity_enabled", False))
     waterline = TokenWaterlineConfig.from_dict(data.get("waterline"))
     return ExecutionConfig(
         max_concurrent_workers=max_workers,
@@ -754,6 +757,7 @@ def _parse_execution(
         detached_workers=detached_workers,
         worker_idle_timeout_sec=worker_idle_timeout_sec,
         worker_max_wall_sec=worker_max_wall_sec,
+        multi_identity_enabled=multi_identity_enabled,
         waterline=waterline,
     )
 

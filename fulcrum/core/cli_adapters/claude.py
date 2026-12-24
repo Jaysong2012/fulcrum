@@ -23,6 +23,7 @@ from fulcrum.core.cli_adapters.base import (
 from fulcrum.core.guardrails import (
     collect_protected_paths,
     normalize_permission_mode,
+    normalize_session_scope,
     write_claude_pretool_hook,
 )
 from fulcrum.core.types import StreamEvent
@@ -138,11 +139,15 @@ class ClaudeCodeAdapter(AgentCliAdapter):
         permission_mode: str = "full_auto",
         l3_guardrails: bool = True,
         readable_reports: str = "",
+        session_scope: str = "owner",
     ) -> str:
-        """Writes `.claude/runtime_gateway_settings.json` with optional gateway env, safe allowlist, and L3 hook."""
+        """Writes `.claude/runtime_gateway_settings.json` with optional gateway env, safe allowlist, and L3/readonly hook."""
         cdir = os.path.join(run_dir, ".claude")
         os.makedirs(cdir, mode=0o700, exist_ok=True)
         settings_path = os.path.join(cdir, "runtime_gateway_settings.json")
+        norm_scope = normalize_session_scope(session_scope)
+        is_ext_ro = norm_scope == "external_readonly"
+        eff_perm = "read_only" if is_ext_ro else normalize_permission_mode(permission_mode)
         settings_payload: Dict[str, Any] = {}
         if gw:
             gw_env = {
@@ -155,11 +160,17 @@ class ClaudeCodeAdapter(AgentCliAdapter):
             for key in (*self.excluded_env_keys, "FULCRUM_FEISHU_APP_SECRET"):
                 gw_env.pop(key, None)
             settings_payload.update(env=gw_env, model=gw.model, autoCompactWindow=500000)
-        if normalize_permission_mode(permission_mode) == "safe":
+        if eff_perm == "safe":
             settings_payload["permissions"] = {"allow": [f"Bash({cmd})" for cmd in _SAFE_BASH_ALLOWLIST]}
-        if l3_guardrails:
+        if l3_guardrails or is_ext_ro:
             protected = collect_protected_paths(config) if config is not None else []
-            hook_path = write_claude_pretool_hook(cdir, protected, readable_reports=readable_reports)
+            hook_path = write_claude_pretool_hook(
+                cdir,
+                protected,
+                readable_reports="" if is_ext_ro else readable_reports,
+                session_scope=norm_scope,
+                read_only=is_ext_ro,
+            )
             hook_cmd = f"{shlex.quote(sys.executable)} {shlex.quote(hook_path)}"
             settings_payload["hooks"] = {
                 "PreToolUse": [{"hooks": [{"type": "command", "command": hook_cmd}]}]
@@ -217,7 +228,8 @@ class ClaudeCodeAdapter(AgentCliAdapter):
         spec: LaunchSpec,
         gw: Optional["GatewayProfile"] = None,
     ) -> LaunchPlan:
-        perm_mode = normalize_permission_mode(spec.permission_mode)
+        norm_scope = normalize_session_scope(spec.session_scope)
+        perm_mode = "read_only" if norm_scope == "external_readonly" else normalize_permission_mode(spec.permission_mode)
         configured = spec.binary or self.default_bin
         binary = self.resolve_binary(configured) or configured
 

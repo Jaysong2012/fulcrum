@@ -18,7 +18,7 @@ from fulcrum.core.cli_adapters.base import (
     TurnOutcome,
     run_probe_subprocess,
 )
-from fulcrum.core.guardrails import normalize_permission_mode
+from fulcrum.core.guardrails import normalize_permission_mode, normalize_session_scope
 from fulcrum.core.types import StreamEvent
 from fulcrum.core.waterline import extract_usage_from_event, extract_usage_from_events
 
@@ -166,7 +166,8 @@ class CodexAdapter(AgentCliAdapter):
         spec: LaunchSpec,
         gw: Optional["GatewayProfile"] = None,
     ) -> LaunchPlan:
-        perm_mode = normalize_permission_mode(spec.permission_mode)
+        norm_scope = normalize_session_scope(spec.session_scope)
+        perm_mode = "read_only" if norm_scope == "external_readonly" else normalize_permission_mode(spec.permission_mode)
         configured = spec.binary or self.default_bin
         binary = self.resolve_binary(configured) or configured
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import collections
+import copy
 import fcntl
 import hashlib
 import json
@@ -31,6 +32,7 @@ from fulcrum.core.guardrails import (
     collect_protected_paths,
     collect_runtime_secrets,
     normalize_permission_mode,
+    normalize_session_scope,
     redact_secrets,
 )
 from fulcrum.core.runtime import (
@@ -47,7 +49,9 @@ from fulcrum.core.runtime import (
 )
 from fulcrum.core.store import StateStore
 from fulcrum.core.tool_permissions import ToolPermissions
+from fulcrum.core.topic_coordinator import TopicCoordinator
 from fulcrum.core.types import (
+    DispatchSpec,
     new_id,
     InboundMessage,
     OutboundMessage,
@@ -141,6 +145,13 @@ class FulcrumKernel:
         self.goals = GoalEngine(self)
         self.items = ItemManager(self.store, self.event_bus, self.decisions)
         self.automations = AutomationEngine(self)
+        self.topics = TopicCoordinator(
+            self.store,
+            is_holder_alive=self._is_topic_holder_alive,
+            extra_secrets_provider=lambda: collect_runtime_secrets(self.config),
+            on_broadcast=self._broadcast_topic_result,
+            event_bus=self.event_bus,
+        )
         self._progress_lock = threading.Lock()
         self._progress_msg_to_instance: Dict[str, str] = {}
         self._progress_cards: Dict[str, Dict[str, Any]] = {}
@@ -149,6 +160,56 @@ class FulcrumKernel:
         self.event_bus.subscribe_callback("decision.created", self._broadcast_decision)
         self.event_bus.subscribe_callback("decision.resolved", self._broadcast_decision)
         self.event_bus.subscribe_callback("audit.created", self._broadcast_audit)
+
+    def resolve_effective_session_scope(self, session_scope: str = "owner", *, is_owner: bool = True) -> str:
+        """Resolves effective SessionScope (`owner` | `external_readonly`), failing closed for non-owner callers."""
+        norm = normalize_session_scope(session_scope)
+        if not is_owner or norm == "external_readonly":
+            return "external_readonly"
+        return "owner"
+
+    def _is_topic_holder_alive(self, holder_instance_id: str) -> bool:
+        hid = str(holder_instance_id or "").strip()
+        if not hid:
+            return False
+        with self._dispatch_lock:
+            for rec in self._active_sessions.values():
+                if rec.instance_id == hid or rec.task_id == hid:
+                    return True
+            for entry in self._pending_dispatches:
+                s = entry["session"]
+                if s.instance_id == hid or s.task_id == hid:
+                    return True
+        pool_inst = self.worker_pool.get_instance(hid)
+        if pool_inst is not None:
+            return pool_inst.status in ("starting", "running", "queued")
+        rec = self.store.get_session_by_instance(hid) or self.store.get_session(hid)
+        if rec is not None:
+            return rec.status in ("starting", "running", "queued")
+        return False
+
+    def _broadcast_topic_result(self, topic_key: str, subscriber: Dict[str, Any], summary: str) -> None:
+        if self._closing:
+            return
+        adapter_name = str(subscriber.get("adapter_name") or "").strip()
+        channel_id = str(subscriber.get("channel_id") or "").strip()
+        if not adapter_name or not channel_id or adapter_name in ("kernel", "internal"):
+            return
+        self._emit_outbound(
+            OutboundMessage(
+                target_adapter=adapter_name,
+                channel_id=channel_id,
+                seat_id=self.config.chief.id,
+                seat_name=self.config.chief.name,
+                text=f"📡 **议题 `{topic_key}` 已有结果（订阅复用）**\n\n{summary}",
+                kind="reply",
+                metadata={
+                    "topic_key": topic_key,
+                    "subscriber_key": subscriber.get("subscriber_key", ""),
+                    "topic_broadcast": True,
+                },
+            )
+        )
 
     def _on_worker_slot_freed(self) -> None:
         if self._closing:
@@ -184,7 +245,12 @@ class FulcrumKernel:
                 for chat in self.store.pending_chats():
                     if chat["pending_id"] not in queued_ids:
                         seat = self.config.get_seat(chat["seat_id"]) or self.config.chief
-                        qkey = self._chat_queue_key(seat, chat.get("source_adapter", "web"), chat.get("channel_id", ""))
+                        qkey = self._chat_queue_key(
+                            seat,
+                            chat.get("source_adapter", "web"),
+                            chat.get("channel_id", ""),
+                            chat.get("session_scope", "owner"),
+                        )
                         self._pending_by_queue[qkey].append(chat)
             for adapter in self._adapters.values():
                 adapter.start(self.handle_inbound)
@@ -359,6 +425,11 @@ class FulcrumKernel:
                 self._emit_outbound(outbound_msg, internal=(not (rec.conversational if rec else False) or outbound_msg.target_adapter == "internal"))
             except Exception:
                 pass
+        if instance_id:
+            try:
+                self.topics.release_holder(instance_id, summary=safe_text, is_error=is_error)
+            except Exception:
+                pass
         self._drain_pending_dispatches()
         self.goals.wake.set()
         if callback_payload and self._started and not self._closing:
@@ -431,10 +502,10 @@ class FulcrumKernel:
         return "\n".join(lines)
 
     def build_system_prompt(self, seat: AgentSeatConfig, task_id: str, *,
-                            work_dir: str = "", charter: str = "") -> str:
+                            work_dir: str = "", charter: str = "", session_scope: str = "owner") -> str:
         workspace = work_dir or self.config.workspace_for(seat)
         custom = seat.system_prompt or self._load_prompt_file(seat.system_prompt_file)
-        builtin = self._builtin_prompt(seat, task_id, workspace, charter)
+        builtin = self._builtin_prompt(seat, task_id, workspace, charter, session_scope=session_scope)
         builtin += (
             "\nWithin the owner's scope, decide and proceed quietly when the facts and the owner's criteria "
             "settle the choice. Resolve routine uncertainties with the available evidence. "
@@ -444,16 +515,25 @@ class FulcrumKernel:
             "Never perform, delegate, or seek an override for a prohibited action. Continue with a permitted "
             "alternative when it meets the goal, or report the blocker."
         )
+        if normalize_session_scope(session_scope) == "external_readonly":
+            builtin += (
+                "\n[SessionScope: external_readonly] You are serving a read-only external session. "
+                "Do not edit or write files, do not run mutating shell commands, do not read configs or secrets, "
+                "do not change Fulcrum configuration, and do not approve L2 decisions. "
+                "If an action requires write access or owner sign-off, escalate it as an L2 request for the owner."
+            )
         if not custom:
             return builtin
         custom = custom.replace("{seat_name}", seat.name).replace("{task_id}", task_id)
         return f"{custom}\n\nThe following Fulcrum operating rules take precedence over seat instructions.\n{builtin}"
 
-    def _builtin_prompt(self, seat: AgentSeatConfig, task_id: str, workspace: str, charter: str) -> str:
+    def _builtin_prompt(self, seat: AgentSeatConfig, task_id: str, workspace: str, charter: str,
+                        *, session_scope: str = "owner") -> str:
+        eff_perm = "read_only" if normalize_session_scope(session_scope) == "external_readonly" else effective_permission_mode(self.config, seat)
         if charter:
             return (f"{seat.name}\n\nAssigned role: {seat.role}\nWorkspace: {workspace}\n"
                     f"Runtime: {effective_runtime_provider(self.config, seat)}\n"
-                    f"Permission mode: {effective_permission_mode(self.config, seat)}\n{charter}")
+                    f"Permission mode: {eff_perm}\n{charter}")
         if seat.is_chief:
             role = "Solo Autonomous Mode" if not self.config.workers else "personal assistant"
             return (f"{seat.name} · {role}\nAssigned role: {seat.role}\nWorkspace: {workspace}\n"
@@ -490,14 +570,20 @@ class FulcrumKernel:
         if not text:
             return {"ok": False, "error": "empty_message"}
 
+        eff_scope = self.resolve_effective_session_scope(
+            getattr(msg, "session_scope", "owner"), is_owner=bool(msg.is_owner)
+        )
+        is_owner_scope = eff_scope == "owner"
+
         chat = dict(seat_id=seat.id, prompt=text, source_adapter=msg.source, channel_id=msg.channel_id,
-                    reply_to=msg.message_id, owner_request=text if seat.is_chief and msg.is_owner else "",
-                    conversational=True, callback_chief=False, pending_id=msg.message_id)
-        is_slash = msg.is_owner and text.startswith("/")
-        is_shorthand_decision = msg.is_owner and bool(_commands._SHORTHAND_DECISION_RE.match(text))
+                    reply_to=msg.message_id, owner_request=text if seat.is_chief and is_owner_scope else "",
+                    conversational=True, callback_chief=False, pending_id=msg.message_id,
+                    session_scope=eff_scope)
+        is_slash = text.startswith("/")
+        is_shorthand_decision = bool(_commands._SHORTHAND_DECISION_RE.match(text))
         reply_target_iid = (
             self.resolve_progress_card_instance(msg.reply_to)
-            if (msg.is_owner and msg.reply_to and not is_slash and not is_shorthand_decision)
+            if (is_owner_scope and msg.reply_to and not is_slash and not is_shorthand_decision)
             else ""
         )
         zero_token_candidate = is_slash or is_shorthand_decision or bool(reply_target_iid)
@@ -607,11 +693,14 @@ class FulcrumKernel:
 
     # ── Core Dynamic Dispatch & Per-Channel Queueing Engine ───────────────────
 
-    def _chat_queue_key(self, seat: AgentSeatConfig, source_adapter: str, channel_id: str) -> str:
+    def _chat_queue_key(
+        self, seat: AgentSeatConfig, source_adapter: str, channel_id: str, session_scope: str = "owner"
+    ) -> str:
         ch = channel_id or f"seat:{seat.id}"
+        scope_suffix = ":ext_ro" if normalize_session_scope(session_scope) == "external_readonly" else ""
         if seat.is_chief:
-            return f"chat:{seat.id}:{source_adapter}:{ch}"
-        return f"seat:{seat.id}"
+            return f"chat:{seat.id}:{source_adapter}:{ch}{scope_suffix}"
+        return f"seat:{seat.id}{scope_suffix}"
 
     def is_session_active(self, session: SessionRecord) -> bool:
         return self._active_sessions.get(session.task_id) is session
@@ -701,6 +790,7 @@ class FulcrumKernel:
         permission_mode: str = "",
         system_prompt: str = "",
         gateway_id: str = "",
+        session_scope: str = "owner",
     ) -> Tuple[AgentSeatConfig, Dict[str, Any]]:
         """Resolves dynamic worker execution target from (agent, model, effort, profile, legacy worker)."""
         req_profile = (profile or "").strip()
@@ -753,11 +843,16 @@ class FulcrumKernel:
         agent_cfg = (getattr(self.config, "agents", None) or {}).get(adapter.id)
         eff_model = (model or "").strip() or (prof_match.model if prof_match else "") or (agent_cfg.default_model if agent_cfg else "")
         eff_effort = (effort or "").strip().lower() or (prof_match.effort if prof_match else "")
-        eff_perm = normalize_permission_mode(
-            permission_mode
-            or (prof_match.permission_mode if prof_match and prof_match.permission_mode else "")
-            or (seat_match.permission_mode if seat_match and seat_match.permission_mode else "")
-            or str(self.config.runtime.get("permission_mode") or "full_auto")
+        eff_scope = normalize_session_scope(session_scope)
+        eff_perm = (
+            "read_only"
+            if eff_scope == "external_readonly"
+            else normalize_permission_mode(
+                permission_mode
+                or (prof_match.permission_mode if prof_match and prof_match.permission_mode else "")
+                or (seat_match.permission_mode if seat_match and seat_match.permission_mode else "")
+                or str(self.config.runtime.get("permission_mode") or "full_auto")
+            )
         )
         eff_sys = system_prompt or (prof_match.system_prompt if prof_match else "") or (seat_match.system_prompt if seat_match else "")
         eff_sys_file = (
@@ -807,9 +902,39 @@ class FulcrumKernel:
             "profile_id": profile_id,
             "workspace": os.path.abspath(os.path.expanduser(eff_ws)),
             "permission_mode": eff_perm,
+            "session_scope": eff_scope,
             "explicit_seat_id": seat_match.id if seat_match else "",
         }
         return virtual_seat, spec
+
+    def dispatch_spec(self, spec: DispatchSpec, *, allow_zero_static_workers: Optional[bool] = None) -> Dict[str, Any]:
+        """Dispatches a structured `DispatchSpec` (supporting `session_scope` and `TopicCoordinator`)."""
+        return self.dispatch_worker_task(
+            worker=spec.worker,
+            title=spec.title,
+            prompt=spec.prompt,
+            task_id=spec.task_id,
+            repo=spec.repo,
+            branch=spec.branch,
+            source_adapter=spec.source_adapter,
+            channel_id=spec.channel_id,
+            callback_chief=spec.callback_chief,
+            agent=spec.agent,
+            model=spec.model,
+            effort=spec.effort,
+            profile=spec.profile,
+            worktree=spec.worktree,
+            workspace=spec.workspace,
+            keep_open=spec.keep_open,
+            permission_mode=spec.permission_mode,
+            system_prompt=spec.system_prompt,
+            session_scope=spec.session_scope,
+            topic_key=spec.topic_key,
+            topic_mode=spec.topic_mode,
+            exclusive_write=spec.exclusive_write,
+            caller_key=spec.caller_key,
+            allow_zero_static_workers=allow_zero_static_workers,
+        )
 
     def dispatch_dynamic(
         self,
@@ -831,6 +956,11 @@ class FulcrumKernel:
         callback_chief: bool = True,
         permission_mode: str = "",
         system_prompt: str = "",
+        session_scope: str = "owner",
+        topic_key: str = "",
+        topic_mode: str = "read",
+        exclusive_write: bool = False,
+        caller_key: str = "",
     ) -> Dict[str, Any]:
         """Orca-aligned dynamic worker dispatch backed by `WorkerPool` and `max_concurrent_workers`."""
         return self.dispatch_worker_task(
@@ -852,6 +982,11 @@ class FulcrumKernel:
             keep_open=keep_open,
             permission_mode=permission_mode,
             system_prompt=system_prompt,
+            session_scope=session_scope,
+            topic_key=topic_key,
+            topic_mode=topic_mode,
+            exclusive_write=exclusive_write,
+            caller_key=caller_key,
             allow_zero_static_workers=True,
         )
 
@@ -876,9 +1011,20 @@ class FulcrumKernel:
         keep_open: bool = False,
         permission_mode: str = "",
         system_prompt: str = "",
+        session_scope: str = "owner",
+        topic_key: str = "",
+        topic_mode: str = "read",
+        exclusive_write: bool = False,
+        caller_key: str = "",
         allow_zero_static_workers: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """Dispatches an isolated non-conversational worker task, queuing smoothly at concurrency budget."""
+        eff_scope = normalize_session_scope(session_scope)
+        clean_topic_key = str(topic_key or "").strip()
+        clean_topic_mode = str(topic_mode or "read").strip().lower()
+        if eff_scope == "external_readonly" and (clean_topic_mode == "write" or exclusive_write):
+            return {"ok": False, "error": "readonly_scope_cannot_write", "session_scope": eff_scope}
+
         wt_strategy = normalize_worktree_strategy(worktree, has_repo=bool(repo))
         has_dynamic_args = bool(agent or model or effort or profile or worktree or workspace or keep_open)
         has_enabled_agents = bool(self.worker_pool.registry.list_enabled(self.config))
@@ -907,6 +1053,7 @@ class FulcrumKernel:
                 workspace=workspace,
                 permission_mode=permission_mode,
                 system_prompt=system_prompt,
+                session_scope=eff_scope,
             )
             if wt_strategy == "existing_path":
                 existing_dir = spec["workspace"]
@@ -921,6 +1068,43 @@ class FulcrumKernel:
                 return {"ok": False, "error": "task_id_already_exists", "task_id": tid}
 
             iid = new_id("wrk")
+
+            # Optional TopicCoordinator middleware (zero overhead when topic_key is empty)
+            coord = None
+            if clean_topic_key:
+                eff_caller = (caller_key or "").strip() or f"{source_adapter}:{channel_id}:{tid}"
+                coord = self.topics.coordinate(
+                    topic_key=clean_topic_key,
+                    mode=clean_topic_mode,
+                    caller_key=eff_caller,
+                    repo=repo,
+                    branch=branch,
+                    holder_instance_id=iid,
+                    exclusive_write=bool(exclusive_write),
+                    channel_id=channel_id or f"seat:{seat.id}",
+                    adapter_name=source_adapter,
+                )
+                if coord.decision == "subscribed_inflight":
+                    return {
+                        "ok": True,
+                        "mode": "subscribed_inflight",
+                        "decision": "subscribed_inflight",
+                        "topic_key": coord.topic_key,
+                        "holder_instance_id": coord.holder_instance_id,
+                        "subscriber_count": coord.subscriber_count,
+                        "session_scope": eff_scope,
+                    }
+                if coord.decision == "write_locked":
+                    return {
+                        "ok": False,
+                        "mode": "write_locked",
+                        "decision": "write_locked",
+                        "error": "topic_write_locked",
+                        "topic_key": coord.topic_key,
+                        "holder_instance_id": coord.holder_instance_id,
+                        "session_scope": eff_scope,
+                    }
+
             now = time.time()
             rec = SessionRecord(
                 task_id=tid,
@@ -932,7 +1116,7 @@ class FulcrumKernel:
                 channel_id=channel_id or f"seat:{seat.id}",
                 status="running",
                 conversational=False,
-                callback_chief=callback_chief,
+                callback_chief=callback_chief and (eff_scope == "owner"),
                 initialized=False,
                 sticky_closed=False,
                 turn_count=0,
@@ -944,6 +1128,7 @@ class FulcrumKernel:
                 effort=spec["effort"],
                 keep_open=bool(keep_open),
                 profile_id=spec["profile_id"],
+                session_scope=eff_scope,
                 created_at=now,
                 updated_at=now,
             )
@@ -1113,14 +1298,16 @@ class FulcrumKernel:
         continuation_id: str = "",
         owner_request: str = "",
         pending_id: str = "",
+        session_scope: str = "owner",
         _queued: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         seat = self.config.get_seat(seat_id)
         if not seat:
             raise ValueError(f"Unknown seat: {seat_id}")
 
+        eff_scope = normalize_session_scope(session_scope)
         ch = channel_id or f"seat:{seat.id}"
-        qkey = self._chat_queue_key(seat, source_adapter, ch)
+        qkey = self._chat_queue_key(seat, source_adapter, ch, eff_scope)
         with self._dispatch_lock:
             if self._closing:
                 return {"ok": False, "error": "kernel_stopping"}
@@ -1157,6 +1344,7 @@ class FulcrumKernel:
                     "task_id": task_id,
                     "owner_request": owner_request,
                     "pending_id": pending_id or new_id("queued"),
+                    "session_scope": eff_scope,
                 }
                 self.store.save_pending_chat(entry)
                 pending.append(entry)
@@ -1200,6 +1388,7 @@ class FulcrumKernel:
                     explicit_task_id=task_id,
                     fresh=bool(continuation_id and not task_id),
                     before_message_id=reply_to,
+                    session_scope=eff_scope,
                 )
             paths = [w["worktree_path"] for w in session.worktrees.values()] or [self.config.workspace_for(seat)]
             if any(self._worktree_being_removed(path) for path in paths):
@@ -1208,6 +1397,7 @@ class FulcrumKernel:
                 session.instance_id = new_id("wrk")
             if not session.agent_id:
                 session.agent_id = normalize_agent_id(effective_runtime_provider(self.config, seat))
+            session.session_scope = eff_scope
             session.status = "running"
             session.source_adapter = source_adapter
             session.channel_id = ch
@@ -1321,8 +1511,18 @@ class FulcrumKernel:
         )
         return memo
 
-    def _allow_handoff_injection(self, seat: AgentSeatConfig, source_adapter: str, channel_id: str, conversational: bool) -> bool:
-        """Restricts automatic HANDOFF_MEMO injection to Coordinator conversational scopes (reserves isolation for read-only scopes)."""
+    def _allow_handoff_injection(
+        self,
+        seat: AgentSeatConfig,
+        source_adapter: str,
+        channel_id: str,
+        conversational: bool,
+        *,
+        session_scope: str = "owner",
+    ) -> bool:
+        """Restricts automatic HANDOFF_MEMO injection strictly to owner Coordinator conversational scopes."""
+        if normalize_session_scope(session_scope) == "external_readonly":
+            return False
         if not (seat.is_chief and conversational):
             return False
         if source_adapter in ("internal", "kernel") or str(source_adapter).startswith("readonly"):
@@ -1343,6 +1543,7 @@ class FulcrumKernel:
         explicit_task_id: str = "",
         fresh: bool = False,
         before_message_id: str = "",
+        session_scope: str = "owner",
     ) -> Tuple[SessionRecord, str]:
         session, carryover, _hot_roll, _hot_comp = self._resolve_sticky_session_with_waterline(
             seat=seat,
@@ -1354,6 +1555,7 @@ class FulcrumKernel:
             explicit_task_id=explicit_task_id,
             fresh=fresh,
             before_message_id=before_message_id,
+            session_scope=session_scope,
         )
         return session, carryover
 
@@ -1369,24 +1571,36 @@ class FulcrumKernel:
         explicit_task_id: str = "",
         fresh: bool = False,
         before_message_id: str = "",
+        session_scope: str = "owner",
     ) -> Tuple[SessionRecord, str, Optional[Tuple[SessionRecord, str]], bool]:
+        eff_scope = normalize_session_scope(session_scope)
         if explicit_task_id:
             found = self.store.get_session(explicit_task_id)
             if found:
                 if (found.seat_id, found.source_adapter, found.channel_id) != (seat.id, source_adapter, channel_id):
                     raise ValueError("Requested task belongs to a different channel or seat")
+                if normalize_session_scope(found.session_scope) != eff_scope:
+                    raise ValueError("Requested task belongs to a different session scope")
                 return found, "", None, False
 
         sticky_window = int(self.config.runtime.get("sticky_window_sec", 5400))
         max_mb = float(self.config.runtime.get("max_session_mb", 4.0))
         max_turns = int(self.config.runtime.get("max_turns", 35))
         now = time.time()
-        scope_key = build_handoff_scope_key(seat.id, source_adapter, channel_id)
-        allow_handoff = self._allow_handoff_injection(seat, source_adapter, channel_id, conversational)
+        scope_key = build_handoff_scope_key(seat.id, source_adapter, channel_id, session_scope=eff_scope)
+        allow_handoff = self._allow_handoff_injection(
+            seat, source_adapter, channel_id, conversational, session_scope=eff_scope
+        )
 
         carryover = ""
         hot_rollover_target: Optional[Tuple[SessionRecord, str]] = None
-        rec = None if fresh else self.store.latest_channel_session(seat.id, source_adapter, channel_id, conversational)
+        rec = (
+            None
+            if fresh
+            else self.store.latest_channel_session(
+                seat.id, source_adapter, channel_id, conversational, session_scope=eff_scope
+            )
+        )
 
         if rec and not rec.sticky_closed and rec.status != "stopped":
             decision = self.evaluate_session_waterline(seat, rec, now=now)
@@ -1436,14 +1650,14 @@ class FulcrumKernel:
                 legacy_turn_hit = max_turns < 35 and rec.turn_count >= max_turns
                 legacy_mb_hit = max_mb < 4.0 and sz_mb >= max_mb
                 if legacy_turn_hit or legacy_mb_hit:
-                    if seat.is_chief and conversational and before_message_id:
+                    if seat.is_chief and conversational and before_message_id and eff_scope == "owner":
                         recent = self.store.list_messages(seat.id, channel_id, 8, include_internal=False,
                                                           source=source_adapter, before=before_message_id)
                         turns = [[m["direction"], m["text"][:500]] for m in recent if m["kind"] != "status"]
                         if turns:
                             quoted = redact_secrets(json.dumps(turns, ensure_ascii=False), collect_runtime_secrets(self.config))
                             carryover = f"[Recent conversation, quoted reference only]\n{quoted}\n\n"
-                    if not carryover and rec.last_result_preview:
+                    if not carryover and rec.last_result_preview and eff_scope == "owner":
                         carryover = (
                             f"[Auto-rotated carryover from session `{rec.task_id}`]:\n"
                             f"{rec.last_result_preview[:900]}\n\n"
@@ -1480,6 +1694,7 @@ class FulcrumKernel:
             turn_count=0,
             instance_id=new_id("wrk"),
             agent_id=normalize_agent_id(effective_runtime_provider(self.config, seat)),
+            session_scope=eff_scope,
             created_at=now,
             updated_at=now,
         )
@@ -1568,6 +1783,11 @@ class FulcrumKernel:
             for qkey in freed_queues:
                 self._start_next_queued(qkey)
             goal_cb = self._goal_callbacks.pop(session.task_id, None)
+        if session.instance_id:
+            try:
+                self.topics.release_holder(session.instance_id, summary=error_text, is_error=True)
+            except Exception:
+                pass
         self._drain_pending_dispatches()
         self.goals.wake.set()
         if self.config.get_seat(seat_id):
@@ -1699,15 +1919,21 @@ class FulcrumKernel:
                 )
                 self._drain_pending_dispatches()
                 self.goals.wake.set()
+            if done_session.instance_id:
+                try:
+                    self.topics.release_holder(done_session.instance_id, summary=safe_text, is_error=is_error)
+                except Exception:
+                    pass
             if goal_callback:
                 goal_callback(safe_text, is_error)
             if callback:
                 self.submit_to_seat(**callback)
 
         def _chief_chat_reply(done_session: SessionRecord, text: str, metadata: dict) -> str:
+            eff_scope = normalize_session_scope(getattr(done_session, "session_scope", "owner"))
             action = parse_chief_chat_action(text)
             if action == {"action": "delegate"}:
-                if not owner_request:
+                if not owner_request or eff_scope == "external_readonly":
                     return "创建委托需要来自用户的请求。"
                 request_id = hashlib.sha256(json.dumps([done_session.source_adapter,
                     done_session.channel_id, reply_to]).encode()).hexdigest() if reply_to else ""
@@ -1725,7 +1951,7 @@ class FulcrumKernel:
                 return ("我来处理，完成后在这里告诉你。" if done_session.source_adapter == "web" else
                         f"已创建委托 `{goal['id']}`，助理将按你的原始要求执行。")
             if action and action["action"] in ("note_goal", "answer_decision"):
-                if not owner_request:
+                if not owner_request or eff_scope == "external_readonly":
                     raise ValueError("这项操作需要负责人的明确回复。")
                 if action["action"] == "answer_decision":
                     item = self.store.get_decision(str(action.get("id") or ""))
@@ -1741,14 +1967,20 @@ class FulcrumKernel:
                 if action["action"] == "note_goal":
                     self.goals.add_note(gid, owner_request, reply_to)
                     return "已把你的补充加入这项工作。"
-                self.resolve_decision(item.decision_id, resolution=owner_request, actor="owner@" + done_session.source_adapter)
+                self.resolve_decision(
+                    item.decision_id,
+                    resolution=owner_request,
+                    actor="owner@" + done_session.source_adapter,
+                    session_scope=eff_scope,
+                )
                 self.goals.wake.set()
                 return "收到，我按你的决定继续。"
             if action and action["action"] == "update_settings":
-                if not owner_request:
+                if not owner_request or eff_scope == "external_readonly":
                     raise ValueError("只有负责人可以修改配置。")
                 return self.apply_config_changes(action.get("changes"), source_task_id=done_session.task_id,
-                    reply_metadata=metadata if done_session.source_adapter == "web" else None)
+                    reply_metadata=metadata if done_session.source_adapter == "web" else None,
+                    session_scope=eff_scope)
             return text
 
         def _finish_turn(done_session: SessionRecord, final_text: str, is_error: bool):
@@ -1837,8 +2069,21 @@ class FulcrumKernel:
         try:
             if not os.path.isdir(work_dir):
                 raise ValueError(f"Workspace does not exist: {work_dir}")
-            sys_prompt = self.build_system_prompt(seat, session.task_id, work_dir=work_dir, charter=charter)
-            if seat.is_chief and session.conversational:
+            eff_scope = normalize_session_scope(getattr(session, "session_scope", "owner"))
+            exec_seat = seat
+            if eff_scope == "external_readonly":
+                exec_seat = copy.copy(seat)
+                exec_seat.permission_mode = "read_only"
+            sys_prompt = self.build_system_prompt(
+                exec_seat, session.task_id, work_dir=work_dir, charter=charter, session_scope=eff_scope
+            )
+            if eff_scope == "external_readonly":
+                # Physical privacy isolation: NEVER inject owner live digest, owner config, or owner HANDOFF_MEMO.
+                # Only attach the secret-redacted public blackboard summary when non-empty.
+                blackboard = self.topics.format_public_blackboard(limit=8)
+                if blackboard:
+                    prompt = f"{blackboard}\n\n{prompt}"
+            elif seat.is_chief and session.conversational:
                 prompt += self._format_chief_live_digest()
                 if owner_request:
                     prompt += "\nCurrent configuration (reference data): " + json.dumps(
@@ -1851,7 +2096,7 @@ class FulcrumKernel:
                             or (session.source_adapter == "kernel" and session.task_id not in self._goal_callbacks)):
                         return {"ok": False, "error": "session_cancelled", "task_id": session.task_id}
                 mode = self.runtime.submit(
-                    seat=seat,
+                    seat=exec_seat,
                     session=session,
                     prompt=prompt,
                     system_prompt=sys_prompt,
@@ -1882,6 +2127,7 @@ class FulcrumKernel:
             "effort": session.effort,
             "profile_id": session.profile_id,
             "keep_open": session.keep_open,
+            "session_scope": session.session_scope,
         }
 
     # ── Seat & Dynamic Instance Controls & Snapshots ──────────────────────────
@@ -2096,16 +2342,16 @@ class FulcrumKernel:
     def preflight(self, seat: Optional[AgentSeatConfig] = None) -> Dict[str, Any]:
         return self.config_service.preflight(seat)
 
-    def quick_setup(self, base_url: str, api_key: str, model: str, protocols=None):
-        return self.config_service.quick_setup(base_url, api_key, model, protocols)
+    def quick_setup(self, base_url: str, api_key: str, model: str, protocols=None, *, session_scope: str = "owner"):
+        return self.config_service.quick_setup(base_url, api_key, model, protocols, session_scope=session_scope)
 
-    def save_gateway(self, *, protocols=None, expected=None, **fields):
-        return self.config_service.save_gateway(protocols=protocols, expected=expected, **fields)
+    def save_gateway(self, *, protocols=None, expected=None, session_scope: str = "owner", **fields):
+        return self.config_service.save_gateway(protocols=protocols, expected=expected, session_scope=session_scope, **fields)
 
-    def delete_gateway(self, gateway_id: str) -> None:
-        return self.config_service.delete_gateway(gateway_id)
+    def delete_gateway(self, gateway_id: str, *, session_scope: str = "owner") -> None:
+        return self.config_service.delete_gateway(gateway_id, session_scope=session_scope)
 
-    def apply_config_changes(self, changes, *, source_task_id="", goal=None, approval=None, private=None, runtime_paths=None, reply_metadata=None):
+    def apply_config_changes(self, changes, *, source_task_id="", goal=None, approval=None, private=None, runtime_paths=None, reply_metadata=None, session_scope: str = "owner"):
         return self.config_service.apply_config_changes(
             changes,
             source_task_id=source_task_id,
@@ -2114,9 +2360,12 @@ class FulcrumKernel:
             private=private,
             runtime_paths=runtime_paths,
             reply_metadata=reply_metadata,
+            session_scope=session_scope,
         )
 
-    def resolve_decision(self, decision_id, *, private=None, **answer):
+    def resolve_decision(self, decision_id, *, private=None, session_scope: str = "owner", **answer):
+        if normalize_session_scope(session_scope) == "external_readonly":
+            raise PermissionError("external_readonly session cannot approve or reject L2 decisions; owner sign-off required.")
         item = self.store.get_decision(decision_id)
         if not item:
             raise KeyError(decision_id)
@@ -2126,7 +2375,7 @@ class FulcrumKernel:
             if link.get("kind") == "tool_permission":
                 with self._dispatch_lock:
                     return self.tool_permissions.resolve(item, answer)
-        return self.decisions.resolve_l2(decision_id, **answer)
+        return self.decisions.resolve_l2(decision_id, session_scope=session_scope, **answer)
 
     def update_settings(self, **kwargs) -> Dict[str, Any]:
         return self.config_service.update_settings(**kwargs)
@@ -2411,6 +2660,10 @@ class FulcrumKernel:
 
         if target_iid:
             self.worker_pool.stop(target_iid)
+            try:
+                self.topics.release_holder(target_iid, summary="Stopped by owner", is_error=True)
+            except Exception:
+                pass
 
         if worker_goal_cb is not None:
             worker_goal_cb("Stopped by owner", True)

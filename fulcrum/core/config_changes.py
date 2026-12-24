@@ -340,7 +340,8 @@ def prepare_changes(cfg, changes, private=None):
         restart |= path.startswith(("adapters.", "data_dir")) or path == "fleet.chief.id"
         needs_auth |= (restart or secret_field(path) or path.startswith("gateways.pool") and not path.endswith((".model", ".label"))
                        or ".extra_env." in path or path.endswith(("_bin", ".bin", ".extra_args", "system_prompt_file"))
-                       or path == "worktrees_root" or path.endswith("permission_mode") or path.endswith("l3_guardrails"))
+                       or path == "worktrees_root" or path.endswith("permission_mode") or path.endswith("l3_guardrails")
+                       or path == "execution.multi_identity_enabled")
     if len(doc["fleet"]["workers"]) > 8 or not doc["gateways"]["pool"]:
         raise ValueError("最多支持 8 个工作席位，网关池至少保留一个条目。")
     exec_doc = doc.get("execution") or {}

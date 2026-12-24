@@ -244,7 +244,10 @@ class DecisionCenter:
         notify_chief: bool = True,
         config_handled: bool = False,
         tool_handled: bool = False,
+        session_scope: str = "owner",
     ) -> DecisionItem:
+        if (session_scope or "owner").strip().lower() == "external_readonly":
+            raise PermissionError("external_readonly session cannot approve or reject L2 decisions; owner sign-off required.")
         existing = self.store.get_decision(decision_id)
         if not existing:
             raise KeyError(f"Decision not found: {decision_id}")

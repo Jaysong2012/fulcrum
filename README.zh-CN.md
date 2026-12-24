@@ -54,7 +54,18 @@ CLI 按 `--config`、`FULCRUM_CONFIG`、已有的 `./config.json`、`~/.fulcrum/
     "max_concurrent_workers": 3,
     "default_agent": "claude",
     "idle_warm_sec": 300,
-    "auto_release": true
+    "auto_release": true,
+    "detached_workers": true,
+    "worker_idle_timeout_sec": 900,
+    "worker_max_wall_sec": 3600,
+    "multi_identity_enabled": false,
+    "waterline": {
+      "hot_compact_tokens": 160000,
+      "hot_rollover_tokens": 260000,
+      "cache_hot_window_sec": 270,
+      "cold_idle_sec": 2700,
+      "overnight_idle_sec": 14400
+    }
   },
   "profiles": {
     "reviewer": {
@@ -81,7 +92,7 @@ CLI 按 `--config`、`FULCRUM_CONFIG`、已有的 `./config.json`、`~/.fulcrum/
 ```
 
 - **`agents.<id>`**：配置内置（`claude`、`codex`、`gemini`）或自定义 CLI 适配器的启用状态、二进制路径、默认模型、托管网关协议及额外参数（`extra_args`）。
-- **`execution`**：控制动态 `WorkerPool` 并发预算（`max_concurrent_workers`）、默认引擎（`default_agent`）、空闲保温窗口（`idle_warm_sec`）和空闲自动释放（`auto_release`）。
+- **`execution`**：控制动态 `WorkerPool` 并发预算（`max_concurrent_workers`）、默认引擎（`default_agent`）、空闲保温窗口（`idle_warm_sec`）、空闲自动释放（`auto_release`）、Detached 独立监督器（`detached_workers`）、双阈值看门狗（`worker_idle_timeout_sec` / `worker_max_wall_sec`）、可选多身份隔离开关（`multi_identity_enabled`，默认 `false`）以及 `waterline` 上下文 Token 水位阈值。
 - **`profiles.<id>`**：可选的可复用角色预设（`agent`、`model`、`effort`、`permission_mode`、`role`、`workspace`、`system_prompt`、`system_prompt_file`、`gateway_id`）。内联 `system_prompt` 留空时读取 `system_prompt_file`，两者均留空则只使用内置内核规则；均支持 `{seat_name}` 与 `{task_id}` 占位符。
 - **`gateways.pool`**：有序 N-Gateway 容灾池，自动服务于声明了 `messages` / `responses` 协议的 CLI。
 - **旧配置无损自动迁移**：已有使用 `fleet.workers` 或 `runtime.claude_bin`/`codex_bin` 的配置无需手动改写——`max_concurrent_workers` 自动继承旧工作席位数量，`default_agent` 自动归一 `runtime.provider`，未显式配置 `profiles` 时旧 worker 自动派生为同名 `profiles.<id>`，SQLite 数据库启动时幂等追加新列、零数据丢失。
@@ -125,6 +136,7 @@ CLI 按 `--config`、`FULCRUM_CONFIG`、已有的 `./config.json`、`~/.fulcrum/
 | `python3 -m fulcrum dispatch --title <t> --prompt <p> [--agent ...] [--profile ...] [--worktree ...]` | 直接派发独立工单（保留回调助理语义）。 |
 | `python3 -m fulcrum worktree --task-id <id> --repo <r> [--branch <b>]` / `worktree-clean --task-id <id> [--force]` | 为任务挂载或清理隔离的 Git 工作树。 |
 | `python3 -m fulcrum todo` / `decision log-l1\|ask-l2\|resolve-l2` / `gateway [auto\|<id>]` | 查看待决项、记录/签批决策，或探测/固定网关路由。 |
+| `python3 -m fulcrum automation list\|add\|run\|runs\|rm` | 管理标准库 5 字段 `cron`、`interval` 与签名 `webhook` 自动化规则（支持 0-Token `--precheck` 前置门控）。 |
 
 ### 常用示例
 
@@ -164,9 +176,13 @@ python3 -m fulcrum worker release <instance_id>
 | `/agents` / `/agents probe` | 查看已注册 Agent CLI 状态，或触发实时探活。 |
 | `/goal <目标> \| <范围>` | 直接从当前聊天渠道提交一份持久化委托。 |
 | `/goals` | 查看近期委托的状态、工单完成数及待答复请求 ID。 |
-| `/todo` | 列出所有待处理的 L2 决策、任务级 Gate 与授权请求。 |
+| `/items [status]` | 查看四态事项分流列表（`needs_you` / `in_progress` / `waiting` / `done`）。 |
+| `/topics` | 查看 `TopicCoordinator` 活跃在途读任务、独占写锁、订阅者与脱敏公共黑板。 |
+| `/todo` | 列出所有待处理的 L2 决策、任务级 Gate 与授权请求（附 `#N` 快捷编号）。 |
+| `#N 1` / `#N 2` / `#N 拒绝 <原因>` | 按稳定短编号 `#N` 0-Token 秒批 5 段自包含 L2 决策卡片。 |
 | `/approve <id> [说明]` | 批准待决项（不填说明时默认采用助理建议）。 |
 | `/reject <id> [原因]` | 拒绝待决项（委托级 Gate 终止委托；任务级 Gate 仅失败该子任务，不影响并行兄弟任务）。 |
+| `/inject <instance_id> <指令>` | 0-Token 向在途 Worker 热注入指令（直接回复活进度卡也可触发）。 |
 | `/gateway` / `/gateway auto` / `/gateway <id>` | 探测网关、恢复自动故障切换，或将兼容协议固定到指定网关。 |
 | `/stop` | 停止当前对话的运行任务并清空队列。 |
 | `/new` | 停止当前任务、清空队列，并在当前渠道开启新会话。 |
@@ -193,7 +209,11 @@ python3 -m fulcrum worker release <instance_id>
 | `POST /api/instances/<id>/stop` | 停止运行中的动态实例。 |
 | `POST /api/instances/<id>/release` | 取消 `keep_open`、终止并释放该动态实例槽位。 |
 | `POST /api/instances/<id>/keep-open` | 切换空闲回收保护（`{"enabled": true\|false}`）。 |
-| `POST /api/dispatch` | 动态派发任务，支持 `title`、`prompt`，以及可选 `agent`、`model`、`effort`、`profile`、`worktree`（`none`\|`inherit_goal`\|`new_child`\|`existing_path`）、`repo`、`branch`、`workspace`、`permission_mode`、`keep_open`、`callback_chief`。 |
+| `POST /api/dispatch` | 动态派发任务，支持 `title`、`prompt`，以及可选 `agent`、`model`、`effort`、`profile`、`worktree`（`none`\|`inherit_goal`\|`new_child`\|`existing_path`）、`repo`、`branch`、`workspace`、`permission_mode`、`keep_open`、`callback_chief`、`session_scope`、`topic_key`、`topic_mode`、`exclusive_write`。 |
+| `GET\|POST /api/automations`、`POST /api/automations/<id>/run`、`GET /api/automations/<id>/runs`、`DELETE /api/automations/<id>` | 创建、查看、手动运行、查日志与删除 Cron/Interval/Webhook 自动化规则。 |
+| `POST /api/webhooks/<id>` | 签名入站 Webhook 触发端点（校验 `X-Fulcrum-Token` 或 HMAC-SHA256 `X-Fulcrum-Signature`）。 |
+| `GET\|POST /api/items`、`POST /api/items/<id>` | 查询、创建与 CAS 乐观锁更新四态事项分流（`in_progress` / `waiting` / `needs_you` / `done`）。 |
+| `GET /api/topics` | 查询 `TopicCoordinator` 活跃议题、在途订阅与脱敏公共黑板。 |
 
 所有接口严格限制本机回环访问，全量校验 `Host`、`Origin` 并拒绝代理转发头；配置 `adapters.web.auth_token` 后需携带 `Authorization: Bearer <token>`。
 
@@ -247,6 +267,10 @@ python3 -m fulcrum serve
 | 多渠道独立排队 | 助理对话按 `(source_adapter, channel_id)` 独立隔离并持久化至 SQLite `pending_chats`，外部渠道回复经 `delivery_outbox` 有序退避重试。 |
 | 有序 N-Gateway 容灾池 | 网关通过 `protocols` 声明支持的协议（`messages` 对应 Claude Code，`responses` 对应 Codex）。自动模式识别 401/429/5xx、网络异常及伪装成 HTTP 200 的配额提示，整点限流自动冷却至下个整点 `:00:15`，冷却期满后探测高优先级端点，并在具备续接条件时安全故障切换重试一次。 |
 | L1 / L2 / L3 与任务级非阻塞 Gate | L1 静默记录自治审计；L2 区分 `goal` 委托级、`task` 任务级非阻塞 Gate（仅暂停受阻单个工单，同批并行兄弟 Worker 继续执行）与 Claude `tool` 原生工具授权卡；L3 在 Claude Code 上通过原生 `PreToolUse` 执行前同步拦截，在非 Hook CLI（Codex / Gemini / 第三方插件）自动降级为流式监控 + 进程组终止，全引擎统一做密钥脱敏。 |
+| Detached Runner 与双阈值看门狗 | `detached_runner.py` 在 `<data_dir>/runs/<instance_id>/` 独立托管 Worker，内核重启自动重连存活进程并补采离线 `result.json`；独立空闲超时（`worker_idle_timeout_sec`）与最大墙钟超时（`worker_max_wall_sec`）使用 `CLOCK_UPTIME_RAW` 并在工具授权等待时暂停计时。 |
+| 真实 `ctx_tokens` 三态水位 | 统一提取 Claude/Codex/Gemini 真实 `ctx_tokens`：热缓存窗内支持 `hot_compact` 与温热 `HANDOFF_MEMO` 轮转；冷缓存窗外直接走 **0-Token** 本地 SQLite 冷轮转，绝不唤醒大模型做无效压缩。 |
+| 自动化、四态事项与 0-Token 交互 | 内置 5 字段 Cron、Interval、签名 Webhook 与 0-Token `--precheck` 门控；四态 `Items`（带 CAS 乐观锁）避免常规进度污染 `needs_you`；支持活进度卡原地编辑、5 段自包含 L2 卡片、`#N` 快捷秒批与 `/inject` / 回复进度卡热注入。 |
+| 可选 `SessionScope` 与 `TopicCoordinator` | 默认单主人零侵入模式（`multi_identity_enabled: false`）；`external_readonly` 强制收敛 `read_only` 并通过只读 `PreToolUse` Hook/流式强杀阻断写工具与密钥读取、物理隔离主人 `HANDOFF_MEMO`（仅注入脱敏公共黑板）、拒绝改配置与代批 L2。`TopicCoordinator` 实现在途读任务订阅复用（`subscribed_inflight` + 完工广播）、可选独占写锁（`write_locked`）与僵尸锁自愈。 |
 | 工作树、持久化与有界上下文 | 支持 `inherit_goal`、`new_child`、`existing_path`、`none` 四种工作树策略，带 GC 安全快照引用与跨批次无损回并。SQLite WAL 持久化全部状态，完整工单报告落盘至 `reports/<job_id>/report.md`（`0600`），长任务自动提供分级摘要。 |
 
 用户在助理对话中交代执行任务时，助理可直接创建持久化委托。每份委托默认最多连续规划 15 轮（`runtime.max_planning_turns`），达到上限时保留工件并暂停，核查恢复后授予新一轮预算。
@@ -269,7 +293,7 @@ python3 -m fulcrum serve
 
 ## 使用限制
 
-- **重启恢复。** 委托、排队聊天、待投递出箱与待决项均持久化在 SQLite。重启前正在执行的步骤标记为 `interrupted`，核查现场后可恢复；排队中的对话与任务在重启后自动继续派发。
+- **重启恢复。** 启用 `execution.detached_workers=true` 后，动态 Worker 在控制面重启期间继续运行并在重启后自动重连（离线完工的 `result.json` 自动补采）；委托、排队聊天、待投递出箱、自动化规则、四态事项、议题与待决项均持久化在 SQLite。
 - **日志与归档。** 每个会话保留最多两段各 4 MiB 的原始 CLI 事件流。SQLite 对话、委托、决定、审计与归档 `report.md` 持续保留；长期运行需归档时，停止内核并备份数据目录及外部工作树即可。
 - **权限与安全边界。** 用户的业务签批不会提升 CLI 沙箱等级。Claude Code 通过 `PreToolUse` 在危险操作前同步阻断；非 Hook CLI 基于流式事件触发进程组终止，触发 `l3_blocked` 后需核查已发生的副作用。写入执行记录与 stderr 日志的已识别密钥均会自动脱敏。
 
@@ -281,9 +305,9 @@ python3 -m fulcrum serve
 python3 -m unittest discover -s tests -v
 ```
 
-测试套件覆盖 `AgentCliAdapter` SPI 与注册表（`test_cli_adapters.py`）、`WorkerPool` 并发预算/回收/`keep_open`（`test_worker_pool.py`）、动态派发/工作树策略/任务级非阻塞 Gate（`test_dynamic_dispatch.py`）、委托全链路（`test_goal_workflow.py`）、网关容灾（`test_gateway.py`）、Web API（`test_web_api.py`）、并发锁与回归保护（`test_review_regressions.py`），以及模拟 Claude、Codex、Gemini 和第三方自定义 CLI 真实子进程的端到端测试（`test_end_to_end_scenarios.py`）。本机已安装 Claude Code 时，`test_claude_permissions.py` 还会通过回环端点验证原生权限与 Hook 拒绝恢复，全程无需付费模型调用。
+全套 21 个测试模块覆盖 `AgentCliAdapter` SPI 与注册表（`test_cli_adapters.py`）、`WorkerPool` 并发预算/回收/`keep_open`（`test_worker_pool.py`）、Detached Runner 重连与双阈值看门狗（`test_detached_runner.py`）、真实 `ctx_tokens` 三态水位与 0-Token 冷轮转（`test_waterline.py`）、Cron/Webhook/`--precheck` 与四态 `Items`（`test_automations.py`）、活进度卡/5 段 L2 卡/`#N` 秒批/热注入（`test_interactive_ux.py`）、`SessionScope` 隔离与 `TopicCoordinator`（`test_topic_coordinator.py`）、动态派发/工作树策略/任务级非阻塞 Gate（`test_dynamic_dispatch.py`）、委托全链路（`test_goal_workflow.py`）、网关容灾（`test_gateway.py`）、Web API（`test_web_api.py`）、并发锁与回归保护（`test_review_regressions.py`），以及模拟 Claude、Codex、Gemini 和第三方自定义 CLI 真实子进程的端到端测试（`test_end_to_end_scenarios.py`）。本机已安装 Claude Code 时，`test_claude_permissions.py` 还会通过回环端点验证原生权限与 Hook 拒绝恢复，全程无需付费模型调用。
 
-当前实现面向单工作站，Web、微信与飞书共享同一内核。多工作站节点协同、定时任务（Cron）与 Webhook 外部触发器属于后续规划。详见 [架构说明（英文）](docs/ARCHITECTURE.md) 与 [助理内核设计与能力盘点](docs/ASSISTANT_KERNEL.zh-CN.md)。
+当前实现面向单工作站，已内置 Cron/Interval/签名 Webhook 自动化，Web、微信与飞书共享同一内核。多工作站节点联邦协同属于后续规划。详见 [架构说明（英文）](docs/ARCHITECTURE.md) 与 [助理内核设计与能力盘点](docs/ASSISTANT_KERNEL.zh-CN.md)。
 
 ## 许可证
 
