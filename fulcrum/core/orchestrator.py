@@ -17,12 +17,15 @@ from typing import Any, Deque, Dict, List, Optional, Tuple
 from fulcrum.adapters.base import ChannelAdapter, ChannelDelivery
 from fulcrum.config import AgentSeatConfig, FulcrumConfig, legacy_provider_name, normalize_agent_id
 from fulcrum.core import commands as _commands
+from fulcrum.core.automations import AutomationEngine
 from fulcrum.core.config_changes import PROTOCOL, config_document, public_value
 from fulcrum.core.config_service import ConfigService
 from fulcrum.core.decision import DecisionCenter
+from fulcrum.core.detached_runner import INBOX_FILE, RESULT_FILE, append_jsonl_line
 from fulcrum.core.event_bus import EventBus
 from fulcrum.core.gateway import GatewayManager
 from fulcrum.core.goals import GoalEngine, normalize_worktree_strategy, parse_chief_chat_action
+from fulcrum.core.items import ItemManager
 from fulcrum.core.guardrails import (
     check_protected_file_path,
     collect_protected_paths,
@@ -136,6 +139,11 @@ class FulcrumKernel:
         self.worker_pool.on_slot_freed = self._on_worker_slot_freed
         self.config_service = ConfigService(self)
         self.goals = GoalEngine(self)
+        self.items = ItemManager(self.store, self.event_bus, self.decisions)
+        self.automations = AutomationEngine(self)
+        self._progress_lock = threading.Lock()
+        self._progress_msg_to_instance: Dict[str, str] = {}
+        self._progress_cards: Dict[str, Dict[str, Any]] = {}
 
         # Wire decision & audit events to all registered adapters
         self.event_bus.subscribe_callback("decision.created", self._broadcast_decision)
@@ -186,6 +194,7 @@ class FulcrumKernel:
                 for qkey in list(self._pending_by_queue):
                     self._start_next_queued(qkey)
             self.goals.start()
+            self.automations.start()
         except Exception:
             self.stop()
             raise
@@ -364,6 +373,7 @@ class FulcrumKernel:
         self._started = False
         self._closing = True
         keep_det = bool(preserve_detached or self.reload_requested.is_set())
+        self.automations.stop()
         self.goals.stop()
         for delivery in self._deliveries.values():
             delivery.close()
@@ -483,9 +493,16 @@ class FulcrumKernel:
         chat = dict(seat_id=seat.id, prompt=text, source_adapter=msg.source, channel_id=msg.channel_id,
                     reply_to=msg.message_id, owner_request=text if seat.is_chief and msg.is_owner else "",
                     conversational=True, callback_chief=False, pending_id=msg.message_id)
-        command = msg.is_owner and text.startswith("/")
+        is_slash = msg.is_owner and text.startswith("/")
+        is_shorthand_decision = msg.is_owner and bool(_commands._SHORTHAND_DECISION_RE.match(text))
+        reply_target_iid = (
+            self.resolve_progress_card_instance(msg.reply_to)
+            if (msg.is_owner and msg.reply_to and not is_slash and not is_shorthand_decision)
+            else ""
+        )
+        zero_token_candidate = is_slash or is_shorthand_decision or bool(reply_target_iid)
         inserted = self.store.append_message(
-            pending_chat=None if command else chat,
+            pending_chat=None if zero_token_candidate else chat,
             message_id=msg.message_id,
             direction="in",
             source=msg.source,
@@ -508,15 +525,50 @@ class FulcrumKernel:
                 "seat_id": seat.id,
                 "sender_name": msg.sender_name,
                 "text": text,
+                "reply_to": msg.reply_to,
                 "created_at": msg.created_at,
             },
         )
 
         # 0-Token Slash Command Interception
-        if msg.is_owner and text.startswith("/"):
+        if is_slash:
             cmd_reply = self._try_handle_slash_command(msg, seat, text)
             if cmd_reply is not None:
                 return cmd_reply
+
+        # 0-Token `#N <choice_or_action>` L2 Decision Fast-Path
+        if is_shorthand_decision:
+            dec_reply = _commands.try_handle_shorthand_decision(self, msg, seat, text)
+            if dec_reply is not None:
+                return dec_reply
+
+        # 0-Token Reply-to Progress Card Direct Live Worker Injection
+        if reply_target_iid:
+            inj = self.inject_worker_live(reply_target_iid, text, sender=f"owner@{msg.source}")
+            if inj.get("ok"):
+                _commands._try_react(self, msg, "⚡")
+                ack = f"⚡ 已 0-Token 热注入到在途 Worker **`{inj['instance_id']}`**（方式：`{inj['method']}`）。"
+            else:
+                ack = f"⚠️ 进度卡关联的 Worker `{reply_target_iid}` 当前不可热注入（{inj.get('error', 'inactive')}）。"
+            self._emit_outbound(
+                OutboundMessage(
+                    target_adapter=msg.source,
+                    channel_id=msg.channel_id,
+                    seat_id=seat.id,
+                    seat_name=seat.name,
+                    text=ack,
+                    reply_to=msg.message_id,
+                    kind="status",
+                    metadata={"live_inject": bool(inj.get("ok")), "instance_id": reply_target_iid},
+                )
+            )
+            return {
+                "ok": bool(inj.get("ok")),
+                "mode": "live_inject",
+                "instance_id": reply_target_iid,
+                "method": inj.get("method", ""),
+                "reply_to": msg.reply_to,
+            }
 
         # Guard: if using live local CLI runtime and prerequisites are incomplete, guide user cleanly instead of crashing
         if isinstance(self.runtime, (ClaudeCodeRuntime, CodexRuntime, CompositeRuntime)):
@@ -1605,6 +1657,8 @@ class FulcrumKernel:
                     seat_id=seat.id,
                     level="L3",
                 )
+            if checkpoint and not session.conversational:
+                self._refresh_worker_progress_card(session, f"⚙️ **{session.title or seat.name}** (`{session.instance_id or session.task_id}`)\n- 状态：执行中\n- 当前步骤：{ev.summary[:160]}")
             for adapter in self._adapters.values():
                 self._deliveries[adapter.name].submit(adapter.on_stream_event, ev, telemetry=True)
 
@@ -1628,6 +1682,14 @@ class FulcrumKernel:
                     if self.config.get_seat(seat.id):
                         self.event_bus.publish("seat.updated", self.seat_snapshot(seat.id))
             if was_worker_task:
+                icon = "❌" if is_error else "✅"
+                st_label = "失败" if is_error else "已完成"
+                preview = (done_session.last_result_preview or done_session.last_step or "")[:240]
+                self._refresh_worker_progress_card(
+                    done_session,
+                    f"{icon} **{done_session.title or seat.name}** (`{done_session.instance_id or done_session.task_id}`)\n"
+                    f"- 状态：{st_label}\n- 摘要：{preview}",
+                )
                 self.event_bus.publish(
                     "instance.updated",
                     self._session_to_instance_dict(
@@ -2446,6 +2508,220 @@ class FulcrumKernel:
 
     def format_status_markdown(self) -> str:
         return _commands.format_status_markdown(self)
+
+    # ── Live Progress Cards & 0-Token Worker Hot Injection ────────────────────
+
+    def register_progress_card(
+        self,
+        message_id: str,
+        instance_id: str,
+        *,
+        target_adapter: str = "",
+        channel_id: str = "",
+        seat_id: str = "",
+        seat_name: str = "",
+        task_id: str = "",
+    ) -> None:
+        mid = str(message_id or "").strip()
+        iid = str(instance_id or "").strip()
+        if not mid:
+            return
+        with self._progress_lock:
+            if iid:
+                self._progress_msg_to_instance[mid] = iid
+                self._progress_cards[iid] = {
+                    "message_id": mid,
+                    "target_adapter": target_adapter,
+                    "channel_id": channel_id,
+                    "seat_id": seat_id or self.config.chief.id,
+                    "seat_name": seat_name or self.config.chief.name,
+                    "task_id": task_id,
+                    "instance_id": iid,
+                }
+            if task_id:
+                self._progress_cards[task_id] = {
+                    "message_id": mid,
+                    "target_adapter": target_adapter,
+                    "channel_id": channel_id,
+                    "seat_id": seat_id or self.config.chief.id,
+                    "seat_name": seat_name or self.config.chief.name,
+                    "task_id": task_id,
+                    "instance_id": iid or task_id,
+                }
+
+    def resolve_progress_card_instance(self, message_id: str) -> str:
+        mid = str(message_id or "").strip()
+        if not mid:
+            return ""
+        with self._progress_lock:
+            hit = self._progress_msg_to_instance.get(mid)
+            if hit:
+                return hit
+        rec = self.store.get_message(mid)
+        if rec:
+            meta = rec.get("metadata") or {}
+            if meta.get("progress_card") and meta.get("instance_id"):
+                iid = str(meta["instance_id"])
+                with self._progress_lock:
+                    self._progress_msg_to_instance[mid] = iid
+                return iid
+        return ""
+
+    def upsert_progress_card(
+        self,
+        *,
+        target_adapter: str,
+        channel_id: str,
+        seat_id: str,
+        seat_name: str,
+        text: str,
+        task_id: str = "",
+        instance_id: str = "",
+        progress_msg_id: str = "",
+    ) -> str:
+        """
+        Creates or updates a live progress card in place via `adapter.edit_message`.
+        Falls back cleanly to sending a fresh status message if the channel does not support edits.
+        """
+        key = instance_id or task_id
+        existing_mid = str(progress_msg_id or "").strip()
+        if not existing_mid and key:
+            with self._progress_lock:
+                card = self._progress_cards.get(key)
+                if card and card.get("target_adapter") == target_adapter and card.get("channel_id") == channel_id:
+                    existing_mid = str(card.get("message_id") or "")
+
+        adapter = self._adapters.get(target_adapter)
+        if existing_mid and adapter is not None:
+            edited = False
+            try:
+                edited = bool(adapter.edit_message(channel_id, existing_mid, text))
+            except Exception:
+                edited = False
+            if edited:
+                self.store.update_message_text(
+                    existing_mid,
+                    text,
+                    metadata={"progress_card": True, "instance_id": instance_id, "task_id": task_id},
+                )
+                self.register_progress_card(
+                    existing_mid,
+                    instance_id or task_id,
+                    target_adapter=target_adapter,
+                    channel_id=channel_id,
+                    seat_id=seat_id,
+                    seat_name=seat_name,
+                    task_id=task_id,
+                )
+                return existing_mid
+
+        msg = OutboundMessage(
+            target_adapter=target_adapter,
+            channel_id=channel_id,
+            seat_id=seat_id,
+            seat_name=seat_name,
+            text=text,
+            task_id=task_id,
+            kind="status",
+            metadata={"progress_card": True, "instance_id": instance_id, "task_id": task_id},
+        )
+        self._emit_outbound(msg)
+        self.register_progress_card(
+            msg.message_id,
+            instance_id or task_id,
+            target_adapter=target_adapter,
+            channel_id=channel_id,
+            seat_id=seat_id,
+            seat_name=seat_name,
+            task_id=task_id,
+        )
+        return msg.message_id
+
+    def _refresh_worker_progress_card(self, session: SessionRecord, text: str) -> None:
+        key = session.instance_id or session.task_id
+        if not key:
+            return
+        with self._progress_lock:
+            card = self._progress_cards.get(key) or self._progress_cards.get(session.task_id)
+        if not card:
+            return
+        try:
+            self.upsert_progress_card(
+                target_adapter=card["target_adapter"],
+                channel_id=card["channel_id"],
+                seat_id=card["seat_id"],
+                seat_name=card["seat_name"],
+                text=text,
+                task_id=session.task_id,
+                instance_id=session.instance_id or session.task_id,
+                progress_msg_id=card["message_id"],
+            )
+        except Exception:
+            pass
+
+    def inject_worker_live(
+        self,
+        instance_id: str,
+        instruction: str,
+        *,
+        sender: str = "owner",
+    ) -> Dict[str, Any]:
+        """0-Token direct hot injection into an active worker's `live_inbox.jsonl` or streaming stdin."""
+        text = str(instruction or "").strip()
+        if not text:
+            return {"ok": False, "error": "empty_instruction", "instance_id": instance_id}
+
+        pool_inst, rec = self._find_instance_records(instance_id)
+        target_iid = (
+            pool_inst.instance_id
+            if pool_inst is not None
+            else (rec.instance_id if (rec is not None and rec.instance_id) else instance_id)
+        )
+
+        # 1. Try active WorkerPool handle (handles both detached live_inbox.jsonl and in-process stream stdin)
+        ok, method, detail = self.worker_pool.send_live(target_iid, text, sender=sender)
+        if ok:
+            self.event_bus.publish(
+                "worker.injected",
+                {"instance_id": target_iid, "method": method, "sender": sender, "instruction": text[:500]},
+            )
+            return {"ok": True, "mode": "live_inject", "instance_id": target_iid, "method": method, "detail": detail}
+
+        # 2. Direct fallback to detached run directory `<data_dir>/runs/<instance_id>/live_inbox.jsonl`
+        run_dir = os.path.join(self.config.data_dir, "runs", target_iid)
+        if os.path.isdir(run_dir) and not os.path.exists(os.path.join(run_dir, RESULT_FILE)):
+            inbox_path = os.path.join(run_dir, INBOX_FILE)
+            payload = f"[Owner live injection ({sender})]:\n{text}"
+            try:
+                append_jsonl_line(
+                    inbox_path,
+                    {
+                        "type": "message",
+                        "content": payload,
+                        "id": new_id("inb"),
+                        "ts": time.time(),
+                        "source": "owner_inject",
+                    },
+                )
+                self.event_bus.publish(
+                    "worker.injected",
+                    {"instance_id": target_iid, "method": "live_inbox", "sender": sender, "instruction": text[:500]},
+                )
+                return {
+                    "ok": True,
+                    "mode": "live_inject",
+                    "instance_id": target_iid,
+                    "method": "live_inbox",
+                    "detail": inbox_path,
+                }
+            except OSError as exc:
+                return {"ok": False, "error": str(exc), "instance_id": target_iid}
+
+        return {
+            "ok": False,
+            "error": detail or "instance_not_injectable",
+            "instance_id": target_iid,
+        }
 
     # ── Outbound Broadcast Helpers ────────────────────────────────────────────
 

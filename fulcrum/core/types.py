@@ -86,6 +86,11 @@ class DecisionItem:
     links: List[Dict[str, str]] = field(default_factory=list)
     scope: str = "goal"  # task | goal | tool
     dispatch_id: str = ""
+    short_no: int = 0
+    initiator: str = ""
+    source_channel: str = ""
+    origin_quote: str = ""
+    impact_summary: str = ""
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
 

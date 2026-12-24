@@ -697,7 +697,7 @@ class GoalEngine:
             text="\n".join(lines),
             task_id=goal["id"],
             kind="decision",
-            metadata={"decision_id": request["id"]},
+            metadata={"decision_id": request["id"], "render_l2_card": True},
         )
 
     def _advance_locked(self, goal: Dict[str, Any]) -> Optional[Tuple[Any, ...]]:

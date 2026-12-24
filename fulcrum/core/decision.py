@@ -19,6 +19,68 @@ def _slug(text: str) -> str:
     return s[:48] or new_id("dec")
 
 
+def parse_decision_options(item: DecisionItem) -> List[str]:
+    """Extracts ordered choices: option 1 is `recommend`, options 2..N come from `alternatives`."""
+    options: List[str] = []
+    rec = (item.recommend or "").strip()
+    if rec:
+        options.append(rec)
+    raw_alt = (item.alternatives or "").strip()
+    if raw_alt:
+        for part in re.split(r"[|;；\n]+", raw_alt):
+            cleaned = re.sub(r"^\s*(?:\d+[.)、]\s*|[-*•]\s*)", "", part).strip()
+            if cleaned and cleaned not in options:
+                options.append(cleaned)
+    return options
+
+
+def format_l2_card(item: DecisionItem, *, include_slash_hint: bool = True) -> str:
+    """Formats a self-contained 5-section L2 decision card with stable `#N` 0-token quick-reply hints."""
+    tag = f"#{item.short_no}" if item.short_no > 0 else item.decision_id
+    initiator = (item.initiator or item.source_seat or "chief").strip()
+    channel = (item.source_channel or "local").strip()
+
+    # Section 1: Title & stable short number
+    sections: List[str] = [f"【待拍板 {tag}】{item.title or item.question}"]
+
+    # Section 2: Initiator, source channel & original quote
+    sec2 = [f"1. 发起与来源：{initiator} · {channel}"]
+    if item.origin_quote:
+        sec2.append(f"   原话：「{item.origin_quote.strip()}」")
+    sections.append("\n".join(sec2))
+
+    # Section 3: Verified facts / question & context
+    sec3 = [f"2. 核查事实：{item.question}"]
+    if item.context and item.context.strip() != item.question.strip():
+        sec3.append(f"   背景：{item.context.strip()}")
+    sections.append("\n".join(sec3))
+
+    # Section 4: Options & impact summary
+    options = parse_decision_options(item)
+    sec4 = ["3. 可选方案与影响："]
+    if options:
+        sec4.append(f"   - 方案 1（推荐）：{options[0]}")
+        for idx, alt in enumerate(options[1:], 2):
+            sec4.append(f"   - 方案 {idx}：{alt}")
+    elif item.recommend:
+        sec4.append(f"   - 建议：{item.recommend}")
+    if item.impact_summary:
+        sec4.append(f"   - 影响评估：{item.impact_summary.strip()}")
+    sections.append("\n".join(sec4))
+
+    # Section 5: 0-token quick reply hint
+    if item.short_no > 0:
+        alt_hint = f" / #{item.short_no} 2" if len(options) >= 2 else ""
+        reply_line = f"4. 快捷回复：回复 #{item.short_no} 1{alt_hint} / #{item.short_no} 拒绝 原因"
+    else:
+        reply_line = f"4. 快捷回复：回复 /approve {item.decision_id} 或 /reject {item.decision_id} 原因"
+    if include_slash_hint:
+        reply_line += f"\n   （兼容指令：/approve {item.decision_id} [说明] 或 /reject {item.decision_id} [原因]）"
+    sections.append(reply_line)
+
+    return "\n\n".join(sections)
+
+
 class DecisionCenter:
     """
     Separates signal from noise across all connected adapters:
@@ -74,6 +136,10 @@ class DecisionCenter:
         message: Optional[OutboundMessage] = None,
         scope: str = "goal",
         dispatch_id: str = "",
+        initiator: str = "",
+        source_channel: str = "",
+        origin_quote: str = "",
+        impact_summary: str = "",
     ) -> DecisionItem:
         now = time.time()
         norm_scope = (scope or "goal").strip().lower()
@@ -85,22 +151,29 @@ class DecisionCenter:
             raise ValueError("Decision links must be objects")
         if any("source_task_id" in link for link in links):
             raise ValueError("Specify the originating session with source_task_id")
+
+        eff_initiator = (initiator or "").strip()
+        eff_source_channel = (source_channel or "").strip()
+        auto_origin = None
         if source_task_id:
             origin = self.store.get_session(source_task_id)
             if not origin or origin.source_adapter == "kernel":
                 raise ValueError("Standalone decision requires a channel session")
             source_seat = origin.seat_id
+            if not eff_initiator:
+                eff_initiator = origin.seat_name or origin.seat_id
+            if not eff_source_channel:
+                eff_source_channel = f"{origin.source_adapter}:{origin.channel_id}"
             links.append({"source_task_id": origin.task_id})
             if (message is None and origin.source_adapter != "internal"
                     and not any(link.get("kind") == "config_change" for link in links)):
-                text = question + "\n建议 · " + recommend
-                if origin.source_adapter != "web":
-                    if alternatives:
-                        text += "\n备选 · " + alternatives
-                    text += f"\n/approve {did} [说明] 或 /reject {did} [原因]"
-                message = OutboundMessage(target_adapter=origin.source_adapter, channel_id=origin.channel_id,
-                    seat_id=origin.seat_id, seat_name=origin.seat_name, kind="decision",
-                    text=text, metadata={"decision_id": did})
+                auto_origin = origin
+
+        if not eff_initiator:
+            eff_initiator = source_seat or "chief"
+        if not eff_source_channel and message is not None:
+            eff_source_channel = f"{message.target_adapter}:{message.channel_id}"
+
         item = DecisionItem(
             decision_id=did,
             title=title.strip(),
@@ -114,17 +187,51 @@ class DecisionCenter:
             links=list(links or []),
             scope=norm_scope,
             dispatch_id=(dispatch_id or "").strip(),
+            short_no=0,
+            initiator=eff_initiator,
+            source_channel=eff_source_channel,
+            origin_quote=(origin_quote or "").strip(),
+            impact_summary=(impact_summary or "").strip(),
             created_at=now,
             updated_at=now,
         )
-        if not self.store.upsert_decision(item, create_only=True, message=message):
+
+        final_message_holder: List[Optional[OutboundMessage]] = [message]
+
+        def _build_outbound(persisted: DecisionItem) -> Optional[OutboundMessage]:
+            if auto_origin is not None:
+                card_text = format_l2_card(persisted, include_slash_hint=(auto_origin.source_adapter != "web"))
+                built = OutboundMessage(
+                    target_adapter=auto_origin.source_adapter,
+                    channel_id=auto_origin.channel_id,
+                    seat_id=auto_origin.seat_id,
+                    seat_name=auto_origin.seat_name,
+                    kind="decision",
+                    text=card_text,
+                    metadata={"decision_id": did, "short_no": persisted.short_no},
+                )
+                final_message_holder[0] = built
+                return built
+            if message is not None:
+                message.metadata = dict(message.metadata or {}, decision_id=did, short_no=persisted.short_no)
+                if message.metadata.pop("render_l2_card", False):
+                    message.text = format_l2_card(
+                        persisted,
+                        include_slash_hint=(message.target_adapter != "web"),
+                    )
+                final_message_holder[0] = message
+                return message
+            return None
+
+        if not self.store.upsert_decision(item, create_only=True, message_factory=_build_outbound):
             existing = self.store.get_decision(did)
             if existing and existing.question == item.question and existing.links == item.links:
                 return existing
             raise ValueError("Decision ID already belongs to another request")
         self.event_bus.publish("decision.created", item.to_dict())
-        if message and self.publish_outbound:
-            self.publish_outbound(message)
+        out_msg = final_message_holder[0]
+        if out_msg and self.publish_outbound:
+            self.publish_outbound(out_msg)
         return item
 
     def resolve_l2(
@@ -190,9 +297,12 @@ class DecisionCenter:
         page = f"（列出最近 {len(pending)} 项）" if count > len(pending) else ""
         lines.append(f"\n有 {count} 项需要你答复。{page}")
         for idx, item in enumerate(pending, 1):
-            lines.append(f"\n**{idx}. {item.title}** (`{item.decision_id}`)")
+            short_tag = f"#{item.short_no} " if item.short_no > 0 else ""
+            lines.append(f"\n**{idx}. {short_tag}{item.title}** (`{item.decision_id}`)")
             lines.append(f"   - **问题**　 {item.question}")
             lines.append(f"   - **建议**　 {item.recommend}")
             if item.alternatives:
                 lines.append(f"   - **其他选择**　 {item.alternatives}")
+            if item.short_no > 0:
+                lines.append(f"   - **快捷回复**　 `#{item.short_no} 1` / `#{item.short_no} 拒绝 原因`")
         return "\n".join(lines)

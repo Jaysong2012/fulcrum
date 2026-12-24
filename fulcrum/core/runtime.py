@@ -2087,6 +2087,49 @@ class WorkerPool:
             self._notify_slot_freed()
         return inst
 
+    def send_live(self, instance_id: str, content: str, *, sender: str = "owner") -> Tuple[bool, str, str]:
+        """0-token hot injection into an active worker via detached `live_inbox.jsonl` or streaming stdin."""
+        text = str(content or "").strip()
+        if not text:
+            return False, "", "empty_instruction"
+        with self._lock:
+            h = self._handles.get(instance_id)
+        if h is None:
+            return False, "", "instance_not_found"
+        payload = f"[Owner live injection ({sender})]:\n{text}"
+        with h.lock:
+            if h.instance.status in ("released", "stopped"):
+                return False, "", f"instance_{h.instance.status}"
+            if h.detached and h.detached_run_dir and not os.path.exists(os.path.join(h.detached_run_dir, RESULT_FILE)):
+                inbox_path = os.path.join(h.detached_run_dir, INBOX_FILE)
+                try:
+                    append_jsonl_line(
+                        inbox_path,
+                        {
+                            "type": "message",
+                            "content": payload,
+                            "id": new_id("inb"),
+                            "ts": time.time(),
+                            "source": "owner_inject",
+                        },
+                    )
+                    h.instance.last_active_at = time.time()
+                    h.last_output_mono = awake_clock()
+                    return True, "live_inbox", inbox_path
+                except OSError as exc:
+                    return False, "", str(exc)
+            if (
+                h.adapter.capabilities.supports_stream_stdin
+                and h.proc
+                and h.proc.poll() is None
+                and not h.done_ev.is_set()
+            ):
+                if self._write_handle_stdin_unlocked(h, payload):
+                    h.instance.last_active_at = time.time()
+                    h.last_output_mono = awake_clock()
+                    return True, "stream_stdin", instance_id
+        return False, "", "instance_not_streaming"
+
     def stop(self, instance_id: str) -> bool:
         with self._lock:
             h = self._handles.get(instance_id)

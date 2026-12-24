@@ -11,6 +11,7 @@ import queue
 import re
 import socket
 import threading
+import time
 import urllib.parse
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -20,6 +21,7 @@ from fulcrum.adapters.base import ChannelAdapter
 from fulcrum.adapters.mobile import MobileChannel
 from fulcrum.config import gateway_base_url, local_web_host
 from fulcrum.core.gateway import gateway_credentials, probe_endpoint
+from fulcrum.core.items import ItemVersionConflictError
 from fulcrum.core.types import AuditLogEntry, DecisionItem, InboundMessage, OutboundMessage, StreamEvent
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
@@ -335,13 +337,66 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/worktrees":
             self._send_json({"worktrees": k.list_worktrees()})
             return
+        if path == "/api/automations":
+            self._send_json({"automations": k.automations.list_automations()})
+            return
+        if resource == "automations" and action == "runs":
+            try:
+                limit = min(200, max(1, int((qs.get("limit") or ["50"])[0])))
+            except ValueError:
+                self._send_json({"error": "Invalid limit"}, HTTPStatus.BAD_REQUEST)
+                return
+            try:
+                self._send_json({"runs": k.automations.list_runs(item_id, limit=limit)})
+            except KeyError as exc:
+                self._send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+            return
+        if path == "/api/items":
+            st = (qs.get("status") or [""])[0].strip() or None
+            try:
+                limit = min(200, max(1, int((qs.get("limit") or ["100"])[0])))
+                items = k.items.list_items(status=st, limit=limit)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                return
+            self._send_json({"items": items})
+            return
 
         self._send_json({"error": "not_found"}, HTTPStatus.NOT_FOUND)
+
+    def _read_raw_body(self) -> bytes:
+        length = int(self.headers.get("Content-Length") or "0")
+        if length <= 0:
+            return b""
+        if length > 2 * 1024 * 1024:
+            raise ValueError("Request body exceeds 2 MiB limit")
+        return self.rfile.read(length)
 
     def do_POST(self) -> None:
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
         resource, item_id, action = _resource_route(path)
+        k = self.adapter.kernel
+
+        # Inbound signed Webhook endpoint: validates Host + X-Fulcrum-Token / X-Fulcrum-Signature (HMAC-SHA256)
+        if resource == "webhooks" and action is None:
+            sec_err = self._check_host_and_origin(require_json_ct=False)
+            if sec_err:
+                self._send_json({"error": sec_err}, HTTPStatus.FORBIDDEN)
+                return
+            try:
+                raw_body = self._read_raw_body()
+            except Exception as exc:
+                self._send_json({"error": f"bad_request: {exc}"}, HTTPStatus.BAD_REQUEST)
+                return
+            status_code, payload = k.automations.handle_webhook(
+                item_id,
+                headers=dict(self.headers.items()),
+                raw_body=raw_body,
+            )
+            self._send_json(payload, status_code)
+            return
+
         sec_err = self._check_host_and_origin(require_json_ct=True)
         if sec_err:
             self._send_json({"error": sec_err}, HTTPStatus.FORBIDDEN)
@@ -356,7 +411,6 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": f"bad_request: {exc}"}, HTTPStatus.BAD_REQUEST)
             return
 
-        k = self.adapter.kernel
         try:
             if resource == "channels":
                 channel = k._adapters.get(item_id)
@@ -399,6 +453,7 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                     sender_id="owner",
                     sender_name=str(body.get("sender_name") or "Owner"),
                     is_owner=True,
+                    reply_to=str(body.get("reply_to") or ""),
                 )
                 res = self.adapter.emit_inbound(msg)
                 self._send_json(res)
@@ -491,6 +546,10 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                     source_seat=str(body.get("source_seat") or k.config.chief.id),
                     source_task_id=str(body.get("source_task_id") or ""),
                     links=body.get("links") or [],
+                    initiator=str(body.get("initiator") or ""),
+                    source_channel=str(body.get("source_channel") or ""),
+                    origin_quote=str(body.get("origin_quote") or ""),
+                    impact_summary=str(body.get("impact_summary") or ""),
                 )
                 self._send_json({"ok": True, "decision": item.to_dict()}, HTTPStatus.CREATED)
                 return
@@ -616,7 +675,82 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "gateway": st})
                 return
 
+            if path == "/api/automations":
+                created = k.automations.create_automation(
+                    automation_id=str(body.get("automation_id") or ""),
+                    name=str(body.get("name") or ""),
+                    trigger_type=str(body.get("trigger_type") or ""),
+                    schedule_expr=str(body.get("schedule_expr") or ""),
+                    webhook_secret_env=str(body.get("webhook_secret_env") or ""),
+                    precheck_cmd=str(body.get("precheck_cmd") or ""),
+                    precheck_timeout_sec=int(body.get("precheck_timeout_sec") or 60),
+                    prompt=str(body.get("prompt") or ""),
+                    agent_id=str(body.get("agent_id") or ""),
+                    profile_id=str(body.get("profile_id") or ""),
+                    item_id=str(body.get("item_id") or ""),
+                    enabled=bool(body.get("enabled", True)),
+                )
+                self._send_json({"ok": True, "automation": created}, HTTPStatus.CREATED)
+                return
+
+            if resource == "automations" and action == "run":
+                bypass = bool(body.get("bypass_precheck", True))
+                payload = body.get("payload") if isinstance(body.get("payload"), dict) else None
+                run = k.automations.run_now(
+                    item_id,
+                    bypass_precheck=bypass,
+                    payload=payload,
+                    trigger_source="manual",
+                )
+                self._send_json({"ok": True, "run": run})
+                return
+
+            if path == "/api/items":
+                created = k.items.create_item(
+                    item_id=str(body.get("item_id") or ""),
+                    title=str(body.get("title") or ""),
+                    done_means=str(body.get("done_means") or ""),
+                    status=str(body.get("status") or "in_progress"),
+                    waiting_note=str(body.get("waiting_note") or ""),
+                    automation_id=str(body.get("automation_id") or ""),
+                    decision_id=str(body.get("decision_id") or ""),
+                    links=body.get("links") if "links" in body else None,
+                    note=str(body.get("note") or ""),
+                )
+                self._send_json({"ok": True, "item": created}, HTTPStatus.CREATED)
+                return
+
+            if resource == "items" and action is None:
+                exp_ver = body.get("expected_version")
+                if exp_ver is not None and not isinstance(exp_ver, int):
+                    raise ValueError("expected_version must be an integer")
+                updated = k.items.update_item(
+                    item_id,
+                    expected_version=exp_ver,
+                    title=body["title"] if "title" in body else None,
+                    done_means=body["done_means"] if "done_means" in body else None,
+                    status=body["status"] if "status" in body else None,
+                    waiting_note=body["waiting_note"] if "waiting_note" in body else None,
+                    automation_id=body["automation_id"] if "automation_id" in body else None,
+                    decision_id=body["decision_id"] if "decision_id" in body else None,
+                    links=body["links"] if "links" in body else None,
+                    note=body["note"] if "note" in body else None,
+                )
+                self._send_json({"ok": True, "item": updated})
+                return
+
             self._send_json({"error": "not_found"}, HTTPStatus.NOT_FOUND)
+        except ItemVersionConflictError as exc:
+            self._send_json(
+                {
+                    "error": "version_conflict",
+                    "item_id": exc.item_id,
+                    "expected_version": exc.expected_version,
+                    "actual_version": exc.actual_version,
+                    "detail": str(exc),
+                },
+                HTTPStatus.CONFLICT,
+            )
         except KeyError as exc:
             self._send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
         except ValueError as exc:
@@ -661,6 +795,10 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                     self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
                     return
                 self._send_json({"ok": True, "task_id": tid, "worktrees": k.list_worktrees()})
+                return
+            if resource == "automations" and action is None:
+                k.automations.delete_automation(item_id)
+                self._send_json({"ok": True, "automation_id": item_id})
                 return
             self._send_json({"error": "not_found"}, HTTPStatus.NOT_FOUND)
         except KeyError as exc:
@@ -714,6 +852,33 @@ class WebCockpitAdapter(ChannelAdapter):
     def send_message(self, msg: OutboundMessage) -> None:
         # Web UI receives outbound messages in real time via EventBus SSE (`message.outbound`).
         return
+
+    def edit_message(self, channel_id: str, message_id: str, text: str) -> bool:
+        """Updates a live progress card in SQLite and pushes `message.updated` over SSE."""
+        updated = self.kernel.store.update_message_text(message_id, text)
+        self.kernel.event_bus.publish(
+            "message.updated",
+            {
+                "message_id": message_id,
+                "channel_id": channel_id,
+                "text": text,
+                "updated_at": time.time(),
+            },
+        )
+        return bool(updated) or True
+
+    def react_message(self, channel_id: str, message_id: str, emoji: str) -> bool:
+        """Publishes a lightweight emoji receipt over SSE (`message.reaction`)."""
+        self.kernel.event_bus.publish(
+            "message.reaction",
+            {
+                "message_id": message_id,
+                "channel_id": channel_id,
+                "emoji": str(emoji or ""),
+                "created_at": time.time(),
+            },
+        )
+        return True
 
     def on_stream_event(self, event: StreamEvent) -> None:
         return

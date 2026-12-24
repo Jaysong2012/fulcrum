@@ -710,6 +710,168 @@ def cmd_gateway(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_cli_trigger(raw_trigger: str, schedule: str, secret_env: str) -> tuple[str, str, str]:
+    trig = str(raw_trigger or "").strip()
+    sched = str(schedule or "").strip()
+    sec = str(secret_env or "").strip()
+    if ":" in trig:
+        kind, val = trig.split(":", 1)
+        kind = kind.strip().lower()
+        val = val.strip()
+        if kind in ("cron", "interval"):
+            return kind, sched or val, sec
+        if kind == "webhook":
+            return kind, sched, sec or val
+    return trig.lower(), sched, sec
+
+
+def cmd_automation(args: argparse.Namespace) -> int:
+    from fulcrum.core.automations import compute_next_run, normalize_secret_env_spec
+    from fulcrum.core.types import new_id
+    import time as _time
+
+    cfg = load_config(args.config)
+    subcmd = args.auto_cmd
+
+    if subcmd == "list":
+        live = _api_request(cfg, "GET", "/api/automations")
+        if live is not None:
+            items = live.get("automations") or []
+        else:
+            store = StateStore(cfg.db_path)
+            try:
+                items = store.list_automations()
+            finally:
+                store.close()
+        if args.json:
+            print(json.dumps({"automations": items}, ensure_ascii=False, indent=2))
+            return 0
+        if not items:
+            print("No automations configured.")
+            return 0
+        for a in items:
+            flag = "enabled" if a.get("enabled") else "disabled"
+            spec = a.get("schedule_expr") or a.get("webhook_secret_env") or "-"
+            pre = f" precheck={a['precheck_cmd'][:32]}" if a.get("precheck_cmd") else ""
+            print(f"[{a['automation_id']}] {a['name']} ({a['trigger_type']}:{spec}, {flag}){pre}")
+        return 0
+
+    if subcmd == "add":
+        ttype, sched, sec_env = _parse_cli_trigger(args.trigger, args.schedule, args.secret_env)
+        name = (args.name or "").strip() or f"{ttype}-automation"
+        payload = {
+            "name": name,
+            "trigger_type": ttype,
+            "schedule_expr": sched,
+            "webhook_secret_env": sec_env,
+            "precheck_cmd": args.precheck or "",
+            "precheck_timeout_sec": int(args.precheck_timeout or 60),
+            "prompt": args.prompt,
+            "agent_id": args.agent or "",
+            "profile_id": args.profile or "",
+            "item_id": args.item or "",
+            "enabled": not bool(args.disabled),
+        }
+        live = _api_request(cfg, "POST", "/api/automations", payload)
+        if live is not None:
+            created = live.get("automation", live)
+        else:
+            if ttype not in ("cron", "interval", "webhook"):
+                raise ValueError(f"Invalid trigger_type: {ttype}")
+            if ttype in ("cron", "interval") and not sched:
+                raise ValueError(f"--schedule (or --trigger {ttype}:<expr>) is required")
+            norm_sec = normalize_secret_env_spec(sec_env)
+            if ttype == "webhook" and not norm_sec:
+                raise ValueError("--secret-env (or --trigger webhook:<ENV_VAR>) is required for webhook trigger")
+            now_ts = _time.time()
+            next_run = compute_next_run(ttype, sched, now_ts) if payload["enabled"] and ttype in ("cron", "interval") else 0.0
+            store = StateStore(cfg.db_path)
+            try:
+                created = store.upsert_automation(
+                    {
+                        **payload,
+                        "automation_id": new_id("auto"),
+                        "webhook_secret_env": norm_sec,
+                        "last_run_at": 0.0,
+                        "next_run_at": next_run,
+                        "created_at": now_ts,
+                    }
+                )
+            finally:
+                store.close()
+        if args.json:
+            print(json.dumps({"ok": True, "automation": created}, ensure_ascii=False, indent=2))
+        else:
+            print(f"Created automation {created['automation_id']} ({created['name']})")
+        return 0
+
+    if subcmd == "run":
+        bypass = not bool(args.respect_precheck)
+        live = _api_request(
+            cfg,
+            "POST",
+            f"/api/automations/{urllib.parse.quote(args.automation_id, safe='')}/run",
+            {"bypass_precheck": bypass},
+        )
+        if live is None:
+            print("Fulcrum server is not running. Start it with `python3 -m fulcrum serve`.", file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps(live, ensure_ascii=False, indent=2))
+        else:
+            run = live.get("run") or {}
+            print(f"Run {run.get('run_id', '')}: {run.get('status', '')} (exit={run.get('exit_code', 0)}) — {run.get('summary', '')}")
+        return 0
+
+    if subcmd == "runs":
+        live = _api_request(
+            cfg,
+            "GET",
+            f"/api/automations/{urllib.parse.quote(args.automation_id, safe='')}/runs?limit={int(args.limit)}",
+        )
+        if live is not None:
+            runs = live.get("runs") or []
+        else:
+            store = StateStore(cfg.db_path)
+            try:
+                if not store.get_automation(args.automation_id):
+                    raise ValueError(f"Automation not found: {args.automation_id}")
+                runs = store.list_automation_runs(args.automation_id, limit=int(args.limit))
+            finally:
+                store.close()
+        if args.json:
+            print(json.dumps({"runs": runs}, ensure_ascii=False, indent=2))
+            return 0
+        if not runs:
+            print(f"No runs recorded for {args.automation_id}.")
+            return 0
+        for r in runs:
+            print(f"[{r['run_id']}] {r['status']} (exit={r['exit_code']}) — {r['summary']}")
+        return 0
+
+    if subcmd == "rm":
+        live = _api_request(
+            cfg,
+            "DELETE",
+            f"/api/automations/{urllib.parse.quote(args.automation_id, safe='')}",
+        )
+        if live is None:
+            store = StateStore(cfg.db_path)
+            try:
+                if not store.delete_automation(args.automation_id):
+                    raise ValueError(f"Automation not found: {args.automation_id}")
+                live = {"ok": True, "automation_id": args.automation_id}
+            finally:
+                store.close()
+        if args.json:
+            print(json.dumps(live, ensure_ascii=False, indent=2))
+        else:
+            print(f"Removed automation {args.automation_id}")
+        return 0
+
+    return 1
+
+
 def cmd_setup(args: argparse.Namespace) -> int:
     """Runs the interactive bootstrapper script to install Claude Code / Codex CLI and write ~/.fulcrum/config.json."""
     import subprocess
@@ -927,6 +1089,49 @@ def build_parser() -> argparse.ArgumentParser:
     p_gw.add_argument("mode", nargs="?", default=None, help="auto | <gateway_id>")
     p_gw.add_argument("--no-probe", action="store_true")
     p_gw.set_defaults(func=cmd_gateway)
+
+    p_auto = sub.add_parser("automation", help="Manage declarative cron, interval, and webhook automations")
+    autosub = p_auto.add_subparsers(dest="auto_cmd", required=True)
+
+    p_alist_auto = autosub.add_parser("list", help="List configured automations")
+    p_alist_auto.add_argument("--json", action="store_true")
+    p_alist_auto.set_defaults(func=cmd_automation)
+
+    p_aadd = autosub.add_parser("add", help="Create a cron, interval, or webhook automation")
+    p_aadd.add_argument("--name", default="", help="Human-friendly automation name")
+    p_aadd.add_argument(
+        "--trigger",
+        required=True,
+        help="Trigger type or shorthand: cron|interval|webhook or cron:<expr>|interval:<expr>|webhook:<ENV>",
+    )
+    p_aadd.add_argument("--schedule", default="", help="5-field cron expression or interval (e.g. 5m, 60s)")
+    p_aadd.add_argument("--secret-env", default="", help="Env var name or ${ENV_VAR} for webhook signing secret")
+    p_aadd.add_argument("--precheck", default="", help="Shell precheck command (non-zero skips with 0 LLM tokens)")
+    p_aadd.add_argument("--precheck-timeout", type=int, default=60, help="Precheck timeout in seconds (default: 60)")
+    p_aadd.add_argument("--prompt", required=True, help="Prompt dispatched when automation fires")
+    p_aadd.add_argument("--agent", default="", help="Optional target agent CLI ID")
+    p_aadd.add_argument("--profile", default="", help="Optional worker profile ID")
+    p_aadd.add_argument("--item", default="", help="Optional linked triage Item ID")
+    p_aadd.add_argument("--disabled", action="store_true", help="Create in disabled state")
+    p_aadd.add_argument("--json", action="store_true")
+    p_aadd.set_defaults(func=cmd_automation)
+
+    p_arun = autosub.add_parser("run", help="Trigger an automation immediately")
+    p_arun.add_argument("automation_id")
+    p_arun.add_argument("--respect-precheck", action="store_true", help="Run precheck instead of bypassing it")
+    p_arun.add_argument("--json", action="store_true")
+    p_arun.set_defaults(func=cmd_automation)
+
+    p_aruns = autosub.add_parser("runs", help="List recent runs for an automation")
+    p_aruns.add_argument("automation_id")
+    p_aruns.add_argument("--limit", type=int, default=20)
+    p_aruns.add_argument("--json", action="store_true")
+    p_aruns.set_defaults(func=cmd_automation)
+
+    p_arm = autosub.add_parser("rm", help="Delete an automation and its run history")
+    p_arm.add_argument("automation_id")
+    p_arm.add_argument("--json", action="store_true")
+    p_arm.set_defaults(func=cmd_automation)
 
     p_doc = sub.add_parser("doctor", help="Check local environment readiness")
     p_doc.set_defaults(func=cmd_doctor)

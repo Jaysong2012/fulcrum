@@ -14,8 +14,13 @@ from fulcrum.adapters import feishu_auth as auth
 from fulcrum.adapters.mobile import ChannelError, MobileChannel, qr_image, request_json, require_module
 
 
-def feishu_api(path, body, token=None):
-    response = request_json(auth.API + path, body, headers={"Authorization": "Bearer " + token} if token else {})
+def feishu_api(path, body, token=None, *, method=None):
+    response = request_json(
+        auth.API + path,
+        body,
+        headers={"Authorization": "Bearer " + token} if token else {},
+        method=method,
+    )
     if response.get("code") != 0:
         raise ChannelError(f"飞书拒绝了请求（错误码 {response.get('code')}），请检查应用凭据、权限及发布状态。")
     return response
@@ -28,6 +33,7 @@ class FeishuAdapter(MobileChannel):
         super().__init__(kernel, settings)
         self.proc = None
         self.access = None
+        self._remote_message_ids = {}
 
     def status(self):
         return dict(super().status(), organization_available=all(auth.organization()))
@@ -180,7 +186,32 @@ class FeishuAdapter(MobileChannel):
                 and (not account.get("chat") or event["chat"] == account["chat"])
                 and not event["text"].strip().startswith("/bind ")):
             self.notice = ""
-            self.deliver_inbound(account, event["id"], event["text"])
+            parent = str(event.get("parent_id") or "")
+            mapped_reply = self._reverse_message_id(parent) if parent else ""
+            self.deliver_inbound(account, event["id"], event["text"], reply_to=mapped_reply or parent)
+
+    def _on_message_sent(self, local_message_id, remote_message_id):
+        with self.changed:
+            self._remote_message_ids[local_message_id] = remote_message_id
+            if len(self._remote_message_ids) > 512:
+                oldest = next(iter(self._remote_message_ids))
+                self._remote_message_ids.pop(oldest, None)
+
+    def _reverse_message_id(self, remote_message_id):
+        with self.changed:
+            for local_id, remote_id in self._remote_message_ids.items():
+                if remote_id == remote_message_id:
+                    return local_id
+        return ""
+
+    def _resolve_remote_message_id(self, message_id):
+        with self.changed:
+            mapped = self._remote_message_ids.get(message_id)
+        if mapped:
+            return mapped
+        if isinstance(message_id, str) and message_id.startswith("om_"):
+            return message_id
+        return ""
 
     def send_text(self, account, text, part_id):
         token = self._token(account)
@@ -190,12 +221,55 @@ class FeishuAdapter(MobileChannel):
                 "receive_id": account.get("chat") or account["owner"], "msg_type": "text",
                 "content": json.dumps({"text": text}, ensure_ascii=False), "uuid": part_id,
             }, token)
-            if not (receipt.get("data") or {}).get("message_id"):
+            remote_id = (receipt.get("data") or {}).get("message_id")
+            if not remote_id:
                 raise ChannelError("飞书未返回消息回执，将重试投递。")
+            return remote_id
         except ValueError:
             with self.changed:
                 self.access = None
             raise
+
+    def edit_message(self, channel_id, message_id, text):
+        """In-place message update via Feishu `im.v1.message.patch`; degrades cleanly to False when unavailable."""
+        with self.changed:
+            account = self.account
+            if self.closed or not account or not account.get("owner") or channel_id != account.get("route"):
+                return False
+        remote_id = self._resolve_remote_message_id(message_id)
+        if not remote_id:
+            return False
+        try:
+            token = self._token(account)
+            feishu_api(
+                f"/im/v1/messages/{remote_id}",
+                {"content": json.dumps({"text": str(text)[:1800]}, ensure_ascii=False)},
+                token,
+                method="PATCH",
+            )
+            return True
+        except Exception:
+            return False
+
+    def react_message(self, channel_id, message_id, emoji):
+        """Adds an emoji reaction via Feishu message reactions API; degrades cleanly to False when unavailable."""
+        with self.changed:
+            account = self.account
+            if self.closed or not account or not account.get("owner") or channel_id != account.get("route"):
+                return False
+        remote_id = self._resolve_remote_message_id(message_id)
+        if not remote_id or not emoji:
+            return False
+        try:
+            token = self._token(account)
+            feishu_api(
+                f"/im/v1/messages/{remote_id}/reactions",
+                {"reaction_type": {"emoji_type": str(emoji)}},
+                token,
+            )
+            return True
+        except Exception:
+            return False
 
 
 def _listen_child():
@@ -219,6 +293,7 @@ def _listen_child():
         if msg.chat_type != "p2p" or msg.message_type != "text" or sender.sender_type != "user":
             return
         event = {"id": msg.message_id, "chat": msg.chat_id, "chat_type": msg.chat_type,
+                 "parent_id": getattr(msg, "parent_id", "") or "",
                  "app_id": data.header.app_id, "tenant_key": sender.tenant_key or data.header.tenant_key,
                  "message_type": msg.message_type, "sender": sender.sender_id.open_id,
                  "sender_type": sender.sender_type, "text": json.loads(msg.content).get("text")}

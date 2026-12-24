@@ -1108,6 +1108,31 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
           }
         }
         if (state.view === "chat" && state.activeSeatId === sid) renderMessages();
+      } else if (topic === "message.updated" && data && data.message_id) {
+        let hit = false;
+        Object.keys(state.messagesBySeat).forEach((sid) => {
+          const list = state.messagesBySeat[sid] || [];
+          const found = list.find((m) => m.message_id === data.message_id);
+          if (found) {
+            found.text = data.text;
+            hit = true;
+          }
+        });
+        if (hit && state.view === "chat") renderMessages();
+      } else if (topic === "message.reaction" && data && data.message_id && data.emoji) {
+        let hit = false;
+        Object.keys(state.messagesBySeat).forEach((sid) => {
+          const list = state.messagesBySeat[sid] || [];
+          const found = list.find((m) => m.message_id === data.message_id);
+          if (found) {
+            if (!found.metadata) found.metadata = {};
+            const listR = Array.isArray(found.metadata.reactions) ? found.metadata.reactions : [];
+            if (!listR.includes(data.emoji)) listR.push(data.emoji);
+            found.metadata.reactions = listR;
+            hit = true;
+          }
+        });
+        if (hit && state.view === "chat") renderMessages();
       } else if (topic === "instance.updated" && data) {
         const idx = state.instances.findIndex((x) => x.instance_id === data.instance_id);
         if (idx >= 0) state.instances[idx] = data;
