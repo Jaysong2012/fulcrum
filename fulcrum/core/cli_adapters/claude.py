@@ -23,9 +23,11 @@ from fulcrum.core.cli_adapters.base import (
 from fulcrum.core.guardrails import (
     collect_protected_paths,
     normalize_permission_mode,
+    normalize_session_scope,
     write_claude_pretool_hook,
 )
 from fulcrum.core.types import StreamEvent
+from fulcrum.core.waterline import extract_usage_from_event, extract_usage_from_events
 
 if TYPE_CHECKING:
     from fulcrum.config import FulcrumConfig, GatewayProfile
@@ -137,11 +139,15 @@ class ClaudeCodeAdapter(AgentCliAdapter):
         permission_mode: str = "full_auto",
         l3_guardrails: bool = True,
         readable_reports: str = "",
+        session_scope: str = "owner",
     ) -> str:
-        """Writes `.claude/runtime_gateway_settings.json` with optional gateway env, safe allowlist, and L3 hook."""
+        """Writes `.claude/runtime_gateway_settings.json` with optional gateway env, safe allowlist, and L3/readonly hook."""
         cdir = os.path.join(run_dir, ".claude")
         os.makedirs(cdir, mode=0o700, exist_ok=True)
         settings_path = os.path.join(cdir, "runtime_gateway_settings.json")
+        norm_scope = normalize_session_scope(session_scope)
+        is_ext_ro = norm_scope == "external_readonly"
+        eff_perm = "read_only" if is_ext_ro else normalize_permission_mode(permission_mode)
         settings_payload: Dict[str, Any] = {}
         if gw:
             gw_env = {
@@ -154,11 +160,17 @@ class ClaudeCodeAdapter(AgentCliAdapter):
             for key in (*self.excluded_env_keys, "FULCRUM_FEISHU_APP_SECRET"):
                 gw_env.pop(key, None)
             settings_payload.update(env=gw_env, model=gw.model, autoCompactWindow=500000)
-        if normalize_permission_mode(permission_mode) == "safe":
+        if eff_perm == "safe":
             settings_payload["permissions"] = {"allow": [f"Bash({cmd})" for cmd in _SAFE_BASH_ALLOWLIST]}
-        if l3_guardrails:
+        if l3_guardrails or is_ext_ro:
             protected = collect_protected_paths(config) if config is not None else []
-            hook_path = write_claude_pretool_hook(cdir, protected, readable_reports=readable_reports)
+            hook_path = write_claude_pretool_hook(
+                cdir,
+                protected,
+                readable_reports="" if is_ext_ro else readable_reports,
+                session_scope=norm_scope,
+                read_only=is_ext_ro,
+            )
             hook_cmd = f"{shlex.quote(sys.executable)} {shlex.quote(hook_path)}"
             settings_payload["hooks"] = {
                 "PreToolUse": [{"hooks": [{"type": "command", "command": hook_cmd}]}]
@@ -216,7 +228,8 @@ class ClaudeCodeAdapter(AgentCliAdapter):
         spec: LaunchSpec,
         gw: Optional["GatewayProfile"] = None,
     ) -> LaunchPlan:
-        perm_mode = normalize_permission_mode(spec.permission_mode)
+        norm_scope = normalize_session_scope(spec.session_scope)
+        perm_mode = "read_only" if norm_scope == "external_readonly" else normalize_permission_mode(spec.permission_mode)
         configured = spec.binary or self.default_bin
         binary = self.resolve_binary(configured) or configured
 
@@ -344,6 +357,7 @@ class ClaudeCodeAdapter(AgentCliAdapter):
         if etype == "assistant":
             msg_obj = ev.get("message") or {}
             msg_id = str(msg_obj.get("id") or "")
+            msg_usage = extract_usage_from_event(ev)
             for blk in msg_obj.get("content") or []:
                 if not isinstance(blk, dict):
                     continue
@@ -367,6 +381,7 @@ class ClaudeCodeAdapter(AgentCliAdapter):
                                 "input": inp,
                                 "command": cmd_str,
                                 "message_id": msg_id,
+                                **({"usage": msg_usage.to_dict()} if msg_usage else {}),
                             },
                         )
                     )
@@ -380,7 +395,11 @@ class ClaudeCodeAdapter(AgentCliAdapter):
                                 task_id=task_id,
                                 kind="text",
                                 summary=txt[:180],
-                                detail={"text": txt, "message_id": msg_id},
+                                detail={
+                                    "text": txt,
+                                    "message_id": msg_id,
+                                    **({"usage": msg_usage.to_dict()} if msg_usage else {}),
+                                },
                             )
                         )
                 elif btype == "thinking" and blk.get("thinking"):
@@ -422,6 +441,7 @@ class ClaudeCodeAdapter(AgentCliAdapter):
         if etype == "result":
             r_txt = str(ev.get("result") or "").strip()
             is_err = bool(ev.get("is_error"))
+            res_usage = extract_usage_from_event(ev)
             events.append(
                 StreamEvent(
                     seat_id=seat_id,
@@ -435,6 +455,7 @@ class ClaudeCodeAdapter(AgentCliAdapter):
                         "session_id": str(ev.get("session_id") or ""),
                         "num_turns": ev.get("num_turns"),
                         "queued_turn_count": ev.get("queued_turn_count"),
+                        **({"usage": res_usage.to_dict()} if res_usage else {}),
                         "raw_event": ev,
                     },
                 )
@@ -477,6 +498,7 @@ class ClaudeCodeAdapter(AgentCliAdapter):
                     results.append(r_txt)
 
         final_text = "\n\n".join(results) if results else (texts[-1] if texts else "")
+        usage = extract_usage_from_events(events, fallback_text=final_text)
         return TurnOutcome(
             text=final_text,
             is_error=is_error or not turn_completed,
@@ -487,4 +509,5 @@ class ClaudeCodeAdapter(AgentCliAdapter):
             assistant_msg_id=assistant_msg_id,
             raw_result_event=raw_result_event,
             queued_turn_count=queued_turn_count,
+            usage=usage.to_dict(),
         )

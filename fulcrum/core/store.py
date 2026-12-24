@@ -126,6 +126,76 @@ CREATE TABLE IF NOT EXISTS stream_events (
     timestamp REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_stream_events_seat_id ON stream_events(seat_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS automations (
+    automation_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    trigger_type TEXT NOT NULL DEFAULT 'interval',
+    schedule_expr TEXT NOT NULL DEFAULT '',
+    webhook_secret_env TEXT NOT NULL DEFAULT '',
+    precheck_cmd TEXT NOT NULL DEFAULT '',
+    precheck_timeout_sec INTEGER NOT NULL DEFAULT 60,
+    prompt TEXT NOT NULL DEFAULT '',
+    agent_id TEXT NOT NULL DEFAULT '',
+    profile_id TEXT NOT NULL DEFAULT '',
+    item_id TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    last_run_at REAL NOT NULL DEFAULT 0,
+    next_run_at REAL NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_automations_enabled_next ON automations(enabled, next_run_at);
+
+CREATE TABLE IF NOT EXISTS automation_runs (
+    run_id TEXT PRIMARY KEY,
+    automation_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'running',
+    exit_code INTEGER NOT NULL DEFAULT 0,
+    summary TEXT NOT NULL DEFAULT '',
+    started_at REAL NOT NULL,
+    finished_at REAL NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_automation_runs_auto_started ON automation_runs(automation_id, started_at DESC);
+
+CREATE TABLE IF NOT EXISTS items (
+    item_id TEXT PRIMARY KEY,
+    number INTEGER NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    done_means TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'in_progress',
+    version INTEGER NOT NULL DEFAULT 1,
+    waiting_note TEXT NOT NULL DEFAULT '',
+    automation_id TEXT NOT NULL DEFAULT '',
+    decision_id TEXT NOT NULL DEFAULT '',
+    links_json TEXT NOT NULL DEFAULT '[]',
+    note TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_items_status_updated ON items(status, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS topics (
+    topic_key TEXT PRIMARY KEY,
+    mode TEXT NOT NULL DEFAULT 'settled',
+    holder_instance_id TEXT NOT NULL DEFAULT '',
+    repo_branch_key TEXT NOT NULL DEFAULT '',
+    public_summary TEXT NOT NULL DEFAULT '',
+    session_scope TEXT NOT NULL DEFAULT 'owner',
+    is_public INTEGER NOT NULL DEFAULT 0,
+    expires_at REAL NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_topics_mode_updated ON topics(mode, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS topic_subscribers (
+    topic_key TEXT NOT NULL,
+    subscriber_key TEXT NOT NULL,
+    channel_id TEXT NOT NULL DEFAULT '',
+    adapter_name TEXT NOT NULL DEFAULT '',
+    subscribed_at REAL NOT NULL,
+    PRIMARY KEY (topic_key, subscriber_key)
+);
+CREATE INDEX IF NOT EXISTS idx_topic_subscribers_topic ON topic_subscribers(topic_key, subscribed_at ASC);
 """
 
 
@@ -157,6 +227,9 @@ class StateStore:
             ("effort", "TEXT NOT NULL DEFAULT ''"),
             ("keep_open", "INTEGER NOT NULL DEFAULT 0"),
             ("profile_id", "TEXT NOT NULL DEFAULT ''"),
+            ("ctx_tokens", "INTEGER NOT NULL DEFAULT 0"),
+            ("compact_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("session_scope", "TEXT NOT NULL DEFAULT 'owner'"),
         )
         for col, ddl in session_additions:
             if col not in session_cols:
@@ -169,6 +242,11 @@ class StateStore:
         decision_additions = (
             ("scope", "TEXT NOT NULL DEFAULT 'goal'"),
             ("dispatch_id", "TEXT NOT NULL DEFAULT ''"),
+            ("short_no", "INTEGER NOT NULL DEFAULT 0"),
+            ("initiator", "TEXT NOT NULL DEFAULT ''"),
+            ("source_channel", "TEXT NOT NULL DEFAULT ''"),
+            ("origin_quote", "TEXT NOT NULL DEFAULT ''"),
+            ("impact_summary", "TEXT NOT NULL DEFAULT ''"),
         )
         for col, ddl in decision_additions:
             if col not in decision_cols:
@@ -176,6 +254,18 @@ class StateStore:
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_decisions_dispatch_id ON decisions(dispatch_id, status)"
         )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_decisions_short_no ON decisions(short_no)"
+        )
+
+        topic_cols = {row[1] for row in self._conn.execute("PRAGMA table_info(topics)").fetchall()}
+        topic_additions = (
+            ("session_scope", "TEXT NOT NULL DEFAULT 'owner'"),
+            ("is_public", "INTEGER NOT NULL DEFAULT 0"),
+        )
+        for col, ddl in topic_additions:
+            if col not in topic_cols:
+                self._conn.execute(f"ALTER TABLE topics ADD COLUMN {col} {ddl}")
 
     def close(self) -> None:
         with self._lock:
@@ -266,8 +356,9 @@ class StateStore:
                     status, conversational, callback_chief, initialized, sticky_closed,
                     turn_count, worktrees_json, last_step, last_result_preview, gateway_slot,
                     instance_id, agent_id, model, effort, keep_open, profile_id,
+                    ctx_tokens, compact_count, session_scope,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(task_id) DO UPDATE SET
                     seat_id=excluded.seat_id,
                     seat_name=excluded.seat_name,
@@ -291,6 +382,9 @@ class StateStore:
                     effort=excluded.effort,
                     keep_open=excluded.keep_open,
                     profile_id=excluded.profile_id,
+                    ctx_tokens=excluded.ctx_tokens,
+                    compact_count=excluded.compact_count,
+                    session_scope=excluded.session_scope,
                     updated_at=excluded.updated_at
                 """,
                 (
@@ -317,6 +411,9 @@ class StateStore:
                     rec.effort,
                     int(rec.keep_open),
                     rec.profile_id,
+                    int(rec.ctx_tokens or 0),
+                    int(rec.compact_count or 0),
+                    rec.session_scope or "owner",
                     rec.created_at,
                     rec.updated_at,
                 ),
@@ -348,6 +445,9 @@ class StateStore:
             effort=row["effort"] if "effort" in keys else "",
             keep_open=bool(row["keep_open"]) if "keep_open" in keys else False,
             profile_id=row["profile_id"] if "profile_id" in keys else "",
+            ctx_tokens=int(row["ctx_tokens"]) if "ctx_tokens" in keys else 0,
+            compact_count=int(row["compact_count"]) if "compact_count" in keys else 0,
+            session_scope=(row["session_scope"] or "owner") if "session_scope" in keys else "owner",
             created_at=float(row["created_at"]),
             updated_at=float(row["updated_at"]),
         )
@@ -373,12 +473,29 @@ class StateStore:
             ).fetchall()
             return [self._row_to_session(r) for r in rows]
 
-    def latest_channel_session(self, seat_id: str, source: str, channel_id: str, conversational: bool) -> Optional[SessionRecord]:
+    def latest_channel_session(
+        self,
+        seat_id: str,
+        source: str,
+        channel_id: str,
+        conversational: bool,
+        *,
+        session_scope: Optional[str] = None,
+    ) -> Optional[SessionRecord]:
         with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM sessions WHERE seat_id=? AND source_adapter=? AND channel_id=? AND conversational=? "
-                "ORDER BY updated_at DESC, rowid DESC LIMIT 1", (seat_id, source, channel_id, conversational)
-            ).fetchone()
+            if session_scope:
+                row = self._conn.execute(
+                    "SELECT * FROM sessions WHERE seat_id=? AND source_adapter=? AND channel_id=? "
+                    "AND conversational=? AND session_scope=? "
+                    "ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+                    (seat_id, source, channel_id, conversational, session_scope),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT * FROM sessions WHERE seat_id=? AND source_adapter=? AND channel_id=? AND conversational=? "
+                    "ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+                    (seat_id, source, channel_id, conversational),
+                ).fetchone()
             return self._row_to_session(row) if row else None
 
     def list_sessions(self, seat_id: Optional[str] = None, limit: int = 50, *, include_planners: bool = True) -> List[SessionRecord]:
@@ -413,19 +530,35 @@ class StateStore:
         with self._lock, self._conn:
             self._conn.execute(query, args)
 
-    def recover_interrupted_sessions(self) -> int:
+    def recover_interrupted_sessions(self, *, exclude_task_ids: Optional[Any] = None) -> int:
+        excluded = [str(tid) for tid in (exclude_task_ids or ()) if str(tid)]
         with self._lock:
-            cur = self._conn.execute(
-                """
-                UPDATE sessions
-                SET status = CASE status WHEN 'warm_standby' THEN 'done' ELSE 'interrupted' END,
-                    last_step = CASE status WHEN 'warm_standby' THEN 'Idle process released on restart'
-                                ELSE 'Interrupted by kernel restart; verify progress before resuming' END,
-                    updated_at = ?
-                WHERE status IN ('starting', 'running', 'warm_standby')
-                """,
-                (time.time(),),
-            )
+            if excluded:
+                placeholders = ",".join("?" for _ in excluded)
+                cur = self._conn.execute(
+                    f"""
+                    UPDATE sessions
+                    SET status = CASE status WHEN 'warm_standby' THEN 'done' ELSE 'interrupted' END,
+                        last_step = CASE status WHEN 'warm_standby' THEN 'Idle process released on restart'
+                                    ELSE 'Interrupted by kernel restart; verify progress before resuming' END,
+                        updated_at = ?
+                    WHERE status IN ('starting', 'running', 'warm_standby')
+                      AND task_id NOT IN ({placeholders})
+                    """,
+                    (time.time(), *excluded),
+                )
+            else:
+                cur = self._conn.execute(
+                    """
+                    UPDATE sessions
+                    SET status = CASE status WHEN 'warm_standby' THEN 'done' ELSE 'interrupted' END,
+                        last_step = CASE status WHEN 'warm_standby' THEN 'Idle process released on restart'
+                                    ELSE 'Interrupted by kernel restart; verify progress before resuming' END,
+                        updated_at = ?
+                    WHERE status IN ('starting', 'running', 'warm_standby')
+                    """,
+                    (time.time(),),
+                )
             self._conn.commit()
             return cur.rowcount
 
@@ -522,6 +655,57 @@ class StateStore:
         with self._lock, self._conn:
             return self._insert_outbound(msg, deliver=deliver)
 
+    def get_message(self, message_id: str) -> Optional[Dict[str, Any]]:
+        if not message_id:
+            return None
+        with self._lock:
+            r = self._conn.execute("SELECT * FROM messages WHERE message_id = ?", (message_id,)).fetchone()
+            if not r:
+                return None
+            return {
+                "message_id": r["message_id"],
+                "direction": r["direction"],
+                "source": r["source"],
+                "channel_id": r["channel_id"],
+                "seat_id": r["seat_id"],
+                "sender_name": r["sender_name"],
+                "text": r["text"],
+                "task_id": r["task_id"],
+                "kind": r["kind"],
+                "reply_to": r["reply_to"],
+                "metadata": json.loads(r["metadata_json"] or "{}"),
+                "created_at": float(r["created_at"]),
+            }
+
+    def update_message_text(
+        self,
+        message_id: str,
+        text: str,
+        *,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        if not message_id:
+            return False
+        with self._lock, self._conn:
+            if metadata is not None:
+                row = self._conn.execute(
+                    "SELECT metadata_json FROM messages WHERE message_id = ?", (message_id,)
+                ).fetchone()
+                if not row:
+                    return False
+                merged = json.loads(row["metadata_json"] or "{}")
+                merged.update(metadata)
+                cur = self._conn.execute(
+                    "UPDATE messages SET text = ?, metadata_json = ? WHERE message_id = ?",
+                    (text, json.dumps(merged, ensure_ascii=False), message_id),
+                )
+            else:
+                cur = self._conn.execute(
+                    "UPDATE messages SET text = ? WHERE message_id = ?",
+                    (text, message_id),
+                )
+            return bool(cur.rowcount)
+
     def list_messages(self, seat_id: Optional[str] = None, channel_id: Optional[str] = None, limit: int = 100,
                       include_internal: bool = True, *, source: str = "", before: str = "") -> List[Dict[str, Any]]:
         with self._lock:
@@ -569,20 +753,43 @@ class StateStore:
 
     # ── Decisions (L2 Inbox Zero) ─────────────────────────────────────────────
 
-    def upsert_decision(self, item: DecisionItem, *, create_only: bool = False,
-                        message: Optional[OutboundMessage] = None) -> bool:
+    def upsert_decision(
+        self,
+        item: DecisionItem,
+        *,
+        create_only: bool = False,
+        message: Optional[OutboundMessage] = None,
+        message_factory: Optional[Callable[[DecisionItem], Optional[OutboundMessage]]] = None,
+    ) -> bool:
         with self._lock, self._conn:
+            existing_row = self._conn.execute(
+                "SELECT short_no FROM decisions WHERE decision_id = ?", (item.decision_id,)
+            ).fetchone()
+            if existing_row is not None:
+                if create_only:
+                    return False
+                if item.short_no <= 0:
+                    item.short_no = int(existing_row["short_no"] or 0)
+            if item.short_no <= 0:
+                max_row = self._conn.execute("SELECT COALESCE(MAX(short_no), 0) FROM decisions").fetchone()
+                item.short_no = int(max_row[0] or 0) + 1
+
             changed = self._conn.execute(
                 """
                 INSERT INTO decisions (
                     decision_id, title, question, recommend, alternatives, context,
-                    status, resolution, source_seat, links_json, scope, dispatch_id, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    status, resolution, source_seat, links_json, scope, dispatch_id,
+                    short_no, initiator, source_channel, origin_quote, impact_summary,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(decision_id) DO UPDATE SET
                     title=excluded.title, question=excluded.question, recommend=excluded.recommend,
                     alternatives=excluded.alternatives, context=excluded.context, status=excluded.status,
                     resolution=excluded.resolution, source_seat=excluded.source_seat,
                     links_json=excluded.links_json, scope=excluded.scope, dispatch_id=excluded.dispatch_id,
+                    short_no=CASE WHEN decisions.short_no > 0 THEN decisions.short_no ELSE excluded.short_no END,
+                    initiator=excluded.initiator, source_channel=excluded.source_channel,
+                    origin_quote=excluded.origin_quote, impact_summary=excluded.impact_summary,
                     updated_at=excluded.updated_at
                 WHERE ? = 0
                 """,
@@ -599,13 +806,20 @@ class StateStore:
                     json.dumps(item.links, ensure_ascii=False),
                     item.scope or "goal",
                     item.dispatch_id or "",
+                    int(item.short_no),
+                    item.initiator or "",
+                    item.source_channel or "",
+                    item.origin_quote or "",
+                    item.impact_summary or "",
                     item.created_at,
                     item.updated_at,
                     int(create_only),
                 ),
             )
-            if changed.rowcount and message:
-                self._insert_outbound(message)
+            if changed.rowcount:
+                final_msg = message_factory(item) if message_factory is not None else message
+                if final_msg:
+                    self._insert_outbound(final_msg)
             return bool(changed.rowcount)
 
     def _row_to_decision(self, row: sqlite3.Row) -> DecisionItem:
@@ -623,6 +837,11 @@ class StateStore:
             links=json.loads(row["links_json"] or "[]"),
             scope=row["scope"] if "scope" in keys else "goal",
             dispatch_id=row["dispatch_id"] if "dispatch_id" in keys else "",
+            short_no=int(row["short_no"] or 0) if "short_no" in keys else 0,
+            initiator=row["initiator"] if "initiator" in keys else "",
+            source_channel=row["source_channel"] if "source_channel" in keys else "",
+            origin_quote=row["origin_quote"] if "origin_quote" in keys else "",
+            impact_summary=row["impact_summary"] if "impact_summary" in keys else "",
             created_at=float(row["created_at"]),
             updated_at=float(row["updated_at"]),
         )
@@ -631,6 +850,14 @@ class StateStore:
         with self._lock:
             row = self._conn.execute(
                 "SELECT * FROM decisions WHERE decision_id = ?", (decision_id,)
+            ).fetchone()
+            return self._row_to_decision(row) if row else None
+
+    def get_decision_by_short_no(self, short_no: int) -> Optional[DecisionItem]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM decisions WHERE short_no = ? ORDER BY created_at DESC LIMIT 1",
+                (int(short_no),),
             ).fetchone()
             return self._row_to_decision(row) if row else None
 
@@ -809,3 +1036,449 @@ class StateStore:
             ]
             items.reverse()
             return items
+
+    # ── Automations & Runs ────────────────────────────────────────────────────
+
+    @staticmethod
+    def _row_to_automation(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            "automation_id": row["automation_id"],
+            "name": row["name"],
+            "trigger_type": row["trigger_type"],
+            "schedule_expr": row["schedule_expr"],
+            "webhook_secret_env": row["webhook_secret_env"],
+            "precheck_cmd": row["precheck_cmd"],
+            "precheck_timeout_sec": int(row["precheck_timeout_sec"]),
+            "prompt": row["prompt"],
+            "agent_id": row["agent_id"],
+            "profile_id": row["profile_id"],
+            "item_id": row["item_id"],
+            "enabled": bool(row["enabled"]),
+            "last_run_at": float(row["last_run_at"]),
+            "next_run_at": float(row["next_run_at"]),
+            "created_at": float(row["created_at"]),
+        }
+
+    def upsert_automation(self, auto: Dict[str, Any]) -> Dict[str, Any]:
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO automations (
+                    automation_id, name, trigger_type, schedule_expr, webhook_secret_env,
+                    precheck_cmd, precheck_timeout_sec, prompt, agent_id, profile_id,
+                    item_id, enabled, last_run_at, next_run_at, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(automation_id) DO UPDATE SET
+                    name=excluded.name,
+                    trigger_type=excluded.trigger_type,
+                    schedule_expr=excluded.schedule_expr,
+                    webhook_secret_env=excluded.webhook_secret_env,
+                    precheck_cmd=excluded.precheck_cmd,
+                    precheck_timeout_sec=excluded.precheck_timeout_sec,
+                    prompt=excluded.prompt,
+                    agent_id=excluded.agent_id,
+                    profile_id=excluded.profile_id,
+                    item_id=excluded.item_id,
+                    enabled=excluded.enabled,
+                    last_run_at=excluded.last_run_at,
+                    next_run_at=excluded.next_run_at
+                """,
+                (
+                    auto["automation_id"],
+                    auto["name"],
+                    auto["trigger_type"],
+                    auto.get("schedule_expr", ""),
+                    auto.get("webhook_secret_env", ""),
+                    auto.get("precheck_cmd", ""),
+                    int(auto.get("precheck_timeout_sec", 60)),
+                    auto.get("prompt", ""),
+                    auto.get("agent_id", ""),
+                    auto.get("profile_id", ""),
+                    auto.get("item_id", ""),
+                    int(bool(auto.get("enabled", True))),
+                    float(auto.get("last_run_at", 0.0)),
+                    float(auto.get("next_run_at", 0.0)),
+                    float(auto.get("created_at", time.time())),
+                ),
+            )
+            row = self._conn.execute(
+                "SELECT * FROM automations WHERE automation_id = ?", (auto["automation_id"],)
+            ).fetchone()
+            return self._row_to_automation(row)
+
+    def get_automation(self, automation_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM automations WHERE automation_id = ?", (automation_id,)
+            ).fetchone()
+            return self._row_to_automation(row) if row else None
+
+    def list_automations(self, *, enabled_only: bool = False) -> List[Dict[str, Any]]:
+        with self._lock:
+            sql = "SELECT * FROM automations"
+            if enabled_only:
+                sql += " WHERE enabled = 1"
+            sql += " ORDER BY created_at DESC, automation_id"
+            rows = self._conn.execute(sql).fetchall()
+            return [self._row_to_automation(r) for r in rows]
+
+    def list_due_automations(self, now: float) -> List[Dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM automations
+                WHERE enabled = 1
+                  AND trigger_type IN ('interval', 'cron')
+                  AND next_run_at > 0
+                  AND next_run_at <= ?
+                ORDER BY next_run_at ASC
+                """,
+                (float(now),),
+            ).fetchall()
+            return [self._row_to_automation(r) for r in rows]
+
+    def update_automation_schedule(self, automation_id: str, *, last_run_at: float, next_run_at: float) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE automations SET last_run_at = ?, next_run_at = ? WHERE automation_id = ?",
+                (float(last_run_at), float(next_run_at), automation_id),
+            )
+
+    def delete_automation(self, automation_id: str) -> bool:
+        with self._lock, self._conn:
+            cur = self._conn.execute("DELETE FROM automations WHERE automation_id = ?", (automation_id,))
+            self._conn.execute("DELETE FROM automation_runs WHERE automation_id = ?", (automation_id,))
+            return bool(cur.rowcount)
+
+    @staticmethod
+    def _row_to_automation_run(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            "run_id": row["run_id"],
+            "automation_id": row["automation_id"],
+            "status": row["status"],
+            "exit_code": int(row["exit_code"]),
+            "summary": row["summary"],
+            "started_at": float(row["started_at"]),
+            "finished_at": float(row["finished_at"]),
+        }
+
+    def upsert_automation_run(self, run: Dict[str, Any]) -> Dict[str, Any]:
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO automation_runs (
+                    run_id, automation_id, status, exit_code, summary, started_at, finished_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(run_id) DO UPDATE SET
+                    status=excluded.status,
+                    exit_code=excluded.exit_code,
+                    summary=excluded.summary,
+                    finished_at=excluded.finished_at
+                """,
+                (
+                    run["run_id"],
+                    run["automation_id"],
+                    run["status"],
+                    int(run.get("exit_code", 0)),
+                    str(run.get("summary", ""))[:2000],
+                    float(run.get("started_at", time.time())),
+                    float(run.get("finished_at", 0.0)),
+                ),
+            )
+            row = self._conn.execute("SELECT * FROM automation_runs WHERE run_id = ?", (run["run_id"],)).fetchone()
+            return self._row_to_automation_run(row)
+
+    def list_automation_runs(self, automation_id: str, limit: int = 50) -> List[Dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM automation_runs WHERE automation_id = ? ORDER BY started_at DESC, run_id DESC LIMIT ?",
+                (automation_id, max(1, int(limit))),
+            ).fetchall()
+            return [self._row_to_automation_run(r) for r in rows]
+
+    # ── Items (4-State Decision Triage) ───────────────────────────────────────
+
+    @staticmethod
+    def _row_to_item(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            "item_id": row["item_id"],
+            "number": int(row["number"]),
+            "title": row["title"],
+            "done_means": row["done_means"],
+            "status": row["status"],
+            "version": int(row["version"]),
+            "waiting_note": row["waiting_note"],
+            "automation_id": row["automation_id"],
+            "decision_id": row["decision_id"],
+            "links": json.loads(row["links_json"] or "[]"),
+            "note": row["note"],
+            "created_at": float(row["created_at"]),
+            "updated_at": float(row["updated_at"]),
+        }
+
+    def create_item(self, item: Dict[str, Any]) -> Dict[str, Any]:
+        now = float(item.get("created_at") or time.time())
+        with self._lock, self._conn:
+            max_no = self._conn.execute("SELECT COALESCE(MAX(number), 0) FROM items").fetchone()[0]
+            number = int(item.get("number") or 0) or (int(max_no or 0) + 1)
+            self._conn.execute(
+                """
+                INSERT INTO items (
+                    item_id, number, title, done_means, status, version,
+                    waiting_note, automation_id, decision_id, links_json, note,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    item["item_id"],
+                    number,
+                    item["title"],
+                    item.get("done_means", ""),
+                    item.get("status", "in_progress"),
+                    int(item.get("version", 1)),
+                    item.get("waiting_note", ""),
+                    item.get("automation_id", ""),
+                    item.get("decision_id", ""),
+                    json.dumps(item.get("links") or [], ensure_ascii=False),
+                    item.get("note", ""),
+                    now,
+                    float(item.get("updated_at") or now),
+                ),
+            )
+            row = self._conn.execute("SELECT * FROM items WHERE item_id = ?", (item["item_id"],)).fetchone()
+            return self._row_to_item(row)
+
+    def get_item(self, item_ref: str) -> Optional[Dict[str, Any]]:
+        ref = str(item_ref or "").strip()
+        if not ref:
+            return None
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM items WHERE item_id = ?", (ref,)).fetchone()
+            if not row:
+                num_str = ref[1:] if ref.startswith("#") else ref
+                if num_str.isdigit():
+                    row = self._conn.execute("SELECT * FROM items WHERE number = ?", (int(num_str),)).fetchone()
+            return self._row_to_item(row) if row else None
+
+    def list_items(
+        self,
+        *,
+        status: Optional[str] = None,
+        decision_id: Optional[str] = None,
+        automation_id: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        clauses: List[str] = []
+        params: List[Any] = []
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        if decision_id:
+            clauses.append("decision_id = ?")
+            params.append(decision_id)
+        if automation_id:
+            clauses.append("automation_id = ?")
+            params.append(automation_id)
+        where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+        params.append(max(1, int(limit)))
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM items {where}ORDER BY "
+                "CASE status WHEN 'needs_you' THEN 0 WHEN 'in_progress' THEN 1 WHEN 'waiting' THEN 2 WHEN 'done' THEN 3 ELSE 4 END, "
+                "updated_at DESC, number DESC LIMIT ?",
+                params,
+            ).fetchall()
+            return [self._row_to_item(r) for r in rows]
+
+    def update_item_cas(
+        self,
+        item_id: str,
+        *,
+        expected_version: Optional[int],
+        fields: Dict[str, Any],
+    ) -> tuple[Optional[Dict[str, Any]], Optional[int]]:
+        """Atomic compare-and-swap item update. Returns (updated_item, None) or (None, actual_version)."""
+        with self._lock, self._conn:
+            row = self._conn.execute("SELECT * FROM items WHERE item_id = ?", (item_id,)).fetchone()
+            if not row:
+                raise KeyError(f"Item not found: {item_id}")
+            current = self._row_to_item(row)
+            if expected_version is not None and current["version"] != int(expected_version):
+                return None, current["version"]
+            new_version = current["version"] + 1
+            merged = dict(current)
+            merged.update(fields)
+            merged["version"] = new_version
+            merged["updated_at"] = time.time()
+            cur = self._conn.execute(
+                """
+                UPDATE items
+                SET title = ?, done_means = ?, status = ?, version = ?,
+                    waiting_note = ?, automation_id = ?, decision_id = ?,
+                    links_json = ?, note = ?, updated_at = ?
+                WHERE item_id = ? AND version = ?
+                """,
+                (
+                    merged["title"],
+                    merged["done_means"],
+                    merged["status"],
+                    new_version,
+                    merged["waiting_note"],
+                    merged["automation_id"],
+                    merged["decision_id"],
+                    json.dumps(merged.get("links") or [], ensure_ascii=False),
+                    merged["note"],
+                    merged["updated_at"],
+                    item_id,
+                    current["version"],
+                ),
+            )
+            if cur.rowcount == 0:
+                latest = self._conn.execute("SELECT version FROM items WHERE item_id = ?", (item_id,)).fetchone()
+                return None, int(latest["version"]) if latest else current["version"]
+            updated = self._conn.execute("SELECT * FROM items WHERE item_id = ?", (item_id,)).fetchone()
+            return self._row_to_item(updated), None
+
+    # ── Topics & Subscribers (TopicCoordinator) ───────────────────────────────
+
+    @staticmethod
+    def _row_to_topic(row: sqlite3.Row) -> Dict[str, Any]:
+        keys = set(row.keys())
+        return {
+            "topic_key": row["topic_key"],
+            "mode": row["mode"],
+            "holder_instance_id": row["holder_instance_id"],
+            "repo_branch_key": row["repo_branch_key"],
+            "public_summary": row["public_summary"],
+            "session_scope": row["session_scope"] if "session_scope" in keys else "owner",
+            "is_public": bool(row["is_public"]) if "is_public" in keys else False,
+            "expires_at": float(row["expires_at"]),
+            "updated_at": float(row["updated_at"]),
+        }
+
+    @staticmethod
+    def _row_to_topic_subscriber(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            "topic_key": row["topic_key"],
+            "subscriber_key": row["subscriber_key"],
+            "channel_id": row["channel_id"],
+            "adapter_name": row["adapter_name"],
+            "subscribed_at": float(row["subscribed_at"]),
+        }
+
+    def upsert_topic(self, topic: Dict[str, Any]) -> Dict[str, Any]:
+        now = float(topic.get("updated_at") or time.time())
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO topics (
+                    topic_key, mode, holder_instance_id, repo_branch_key,
+                    public_summary, session_scope, is_public, expires_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(topic_key) DO UPDATE SET
+                    mode=excluded.mode,
+                    holder_instance_id=excluded.holder_instance_id,
+                    repo_branch_key=excluded.repo_branch_key,
+                    public_summary=excluded.public_summary,
+                    session_scope=excluded.session_scope,
+                    is_public=excluded.is_public,
+                    expires_at=excluded.expires_at,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    topic["topic_key"],
+                    topic.get("mode", "settled"),
+                    topic.get("holder_instance_id", ""),
+                    topic.get("repo_branch_key", ""),
+                    topic.get("public_summary", ""),
+                    str(topic.get("session_scope") or "owner"),
+                    int(bool(topic.get("is_public", False))),
+                    float(topic.get("expires_at", 0.0)),
+                    now,
+                ),
+            )
+            row = self._conn.execute("SELECT * FROM topics WHERE topic_key = ?", (topic["topic_key"],)).fetchone()
+            return self._row_to_topic(row)
+
+    def get_topic(self, topic_key: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM topics WHERE topic_key = ?", (topic_key,)).fetchone()
+            return self._row_to_topic(row) if row else None
+
+    def list_topics(
+        self,
+        *,
+        mode: Optional[str] = None,
+        holder_instance_id: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        clauses: List[str] = []
+        params: List[Any] = []
+        if mode:
+            clauses.append("mode = ?")
+            params.append(mode)
+        if holder_instance_id:
+            clauses.append("holder_instance_id = ?")
+            params.append(holder_instance_id)
+        where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+        params.append(max(1, int(limit)))
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM topics {where}ORDER BY updated_at DESC, topic_key ASC LIMIT ?",
+                params,
+            ).fetchall()
+            return [self._row_to_topic(r) for r in rows]
+
+    def delete_topic(self, topic_key: str) -> bool:
+        with self._lock, self._conn:
+            cur = self._conn.execute("DELETE FROM topics WHERE topic_key = ?", (topic_key,))
+            self._conn.execute("DELETE FROM topic_subscribers WHERE topic_key = ?", (topic_key,))
+            return bool(cur.rowcount)
+
+    def add_topic_subscriber(
+        self,
+        topic_key: str,
+        subscriber_key: str,
+        *,
+        channel_id: str = "",
+        adapter_name: str = "",
+        subscribed_at: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        ts = float(subscribed_at or time.time())
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO topic_subscribers (
+                    topic_key, subscriber_key, channel_id, adapter_name, subscribed_at
+                ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(topic_key, subscriber_key) DO UPDATE SET
+                    channel_id=excluded.channel_id,
+                    adapter_name=excluded.adapter_name,
+                    subscribed_at=excluded.subscribed_at
+                """,
+                (topic_key, subscriber_key, channel_id, adapter_name, ts),
+            )
+            row = self._conn.execute(
+                "SELECT * FROM topic_subscribers WHERE topic_key = ? AND subscriber_key = ?",
+                (topic_key, subscriber_key),
+            ).fetchone()
+            return self._row_to_topic_subscriber(row)
+
+    def list_topic_subscribers(self, topic_key: str) -> List[Dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM topic_subscribers WHERE topic_key = ? ORDER BY subscribed_at ASC",
+                (topic_key,),
+            ).fetchall()
+            return [self._row_to_topic_subscriber(r) for r in rows]
+
+    def clear_topic_subscribers(self, topic_key: str) -> List[Dict[str, Any]]:
+        with self._lock, self._conn:
+            rows = self._conn.execute(
+                "SELECT * FROM topic_subscribers WHERE topic_key = ? ORDER BY subscribed_at ASC",
+                (topic_key,),
+            ).fetchall()
+            subs = [self._row_to_topic_subscriber(r) for r in rows]
+            if subs:
+                self._conn.execute("DELETE FROM topic_subscribers WHERE topic_key = ?", (topic_key,))
+            return subs

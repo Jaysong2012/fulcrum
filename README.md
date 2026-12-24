@@ -54,7 +54,18 @@ The CLI resolves configuration in order: `--config`, `FULCRUM_CONFIG`, an existi
     "max_concurrent_workers": 3,
     "default_agent": "claude",
     "idle_warm_sec": 300,
-    "auto_release": true
+    "auto_release": true,
+    "detached_workers": true,
+    "worker_idle_timeout_sec": 900,
+    "worker_max_wall_sec": 3600,
+    "multi_identity_enabled": false,
+    "waterline": {
+      "hot_compact_tokens": 160000,
+      "hot_rollover_tokens": 260000,
+      "cache_hot_window_sec": 270,
+      "cold_idle_sec": 2700,
+      "overnight_idle_sec": 14400
+    }
   },
   "profiles": {
     "reviewer": {
@@ -81,7 +92,7 @@ The CLI resolves configuration in order: `--config`, `FULCRUM_CONFIG`, an existi
 ```
 
 - **`agents.<id>`**: Enable/disable built-in (`claude`, `codex`, `gemini`) or custom registered CLI adapters, set binary paths, default models, managed gateway protocols, and `extra_args`.
-- **`execution`**: Controls the dynamic `WorkerPool` budget (`max_concurrent_workers`), fallback engine (`default_agent`), warm standby idle window (`idle_warm_sec`), and idle auto-release (`auto_release`).
+- **`execution`**: Controls the dynamic `WorkerPool` budget (`max_concurrent_workers`), fallback engine (`default_agent`), warm standby idle window (`idle_warm_sec`), idle auto-release (`auto_release`), detached runner mode (`detached_workers`), dual-threshold watchdog (`worker_idle_timeout_sec`, `worker_max_wall_sec`), optional multi-identity isolation (`multi_identity_enabled`, default `false`), and `waterline` token thresholds.
 - **`profiles.<id>`**: Optional reusable presets (`agent`, `model`, `effort`, `permission_mode`, `role`, `workspace`, `system_prompt`, `system_prompt_file`, `gateway_id`). Empty inline `system_prompt` falls back to `system_prompt_file`, and leaving both empty uses built-in kernel rules alone. Both accept `{seat_name}` and `{task_id}`.
 - **`gateways.pool`**: Ordered N-gateway failover pool for CLIs that declare `gateway_protocols` (`messages` / `responses`).
 - **Automatic legacy migration**: Existing configurations using `fleet.workers` or `runtime.claude_bin`/`codex_bin` load losslessly—`max_concurrent_workers` inherits the legacy worker count, `default_agent` normalizes `runtime.provider`, legacy workers are projected into `profiles.<id>` when `profiles` is omitted, and SQLite tables upgrade automatically in place without data loss.
@@ -125,6 +136,7 @@ With Python 3.9+ from the repository root (or after `python3 -m pip install -e .
 | `python3 -m fulcrum dispatch --title <t> --prompt <p> [--agent ...] [--profile ...] [--worktree ...]` | Dispatch a standalone work order (retains callback semantics to chief). |
 | `python3 -m fulcrum worktree --task-id <id> --repo <r> [--branch <b>]` / `worktree-clean --task-id <id> [--force]` | Attach or clean up isolated Git worktrees for a task. |
 | `python3 -m fulcrum todo` / `decision log-l1\|ask-l2\|resolve-l2` / `gateway [auto\|<id>]` | Inspect pending L2 items, record/resolve decisions, or inspect/pin the gateway pool. |
+| `python3 -m fulcrum automation list\|add\|run\|runs\|rm` | Manage stdlib 5-field `cron`, `interval`, and signed `webhook` automations with optional 0-token `--precheck` gates. |
 
 ### Examples
 
@@ -164,9 +176,13 @@ Messages from the verified owner across Web, WeChat and Feishu support these ins
 | `/agents` / `/agents probe` | List registered Agent CLI adapters or trigger live probes. |
 | `/goal <brief> \| <scope>` | Delegate a new durable goal from the current chat channel. |
 | `/goals` | List recent delegated goals, task progress and pending decision IDs. |
-| `/todo` | List all pending L2 decisions, task gates and authorization requests. |
+| `/items [status]` | List 4-state triage items (`needs_you` / `in_progress` / `waiting` / `done`). |
+| `/topics` | Show active `TopicCoordinator` inflight reads, exclusive write locks, subscribers and redacted public blackboard. |
+| `/todo` | List all pending L2 decisions, task gates and authorization requests (with `#N` quick-reply numbers). |
+| `#N 1` / `#N 2` / `#N 拒绝 <reason>` | 0-token shorthand sign-off for a 5-section L2 decision card by stable short number `#N`. |
 | `/approve <id> [note]` | Sign off on a pending L2 item (defaults to the assistant's recommendation). |
 | `/reject <id> [reason]` | Reject a pending L2 item (terminates a goal gate, or fails only the blocked task on a task-level gate). |
+| `/inject <instance_id> <instruction>` | 0-token live hot injection into an active worker (also triggered by replying directly to a live progress card). |
 | `/gateway` / `/gateway auto` / `/gateway <id>` | Probe gateways, restore automatic failover, or pin compatible protocols to a gateway ID. |
 | `/stop` | Stop the active turn in the current seat/conversation and clear its queue. |
 | `/new` | Stop the active turn, clear its queue and start a fresh session in the current channel. |
@@ -193,7 +209,11 @@ The loopback Web Cockpit (`http://127.0.0.1:7788`) includes **5 navigation views
 | `POST /api/instances/<id>/stop` | Stop a running instance cleanly. |
 | `POST /api/instances/<id>/release` | Clear `keep_open`, terminate and release an instance slot. |
 | `POST /api/instances/<id>/keep-open` | Toggle idle-reclamation protection (`{"enabled": true\|false}`). |
-| `POST /api/dispatch` | Dynamically dispatch a worker task with `title`, `prompt`, and optional `agent`, `model`, `effort`, `profile`, `worktree` (`none`\|`inherit_goal`\|`new_child`\|`existing_path`), `repo`, `branch`, `workspace`, `permission_mode`, `keep_open`, `callback_chief`. |
+| `POST /api/dispatch` | Dynamically dispatch a worker task with `title`, `prompt`, and optional `agent`, `model`, `effort`, `profile`, `worktree` (`none`\|`inherit_goal`\|`new_child`\|`existing_path`), `repo`, `branch`, `workspace`, `permission_mode`, `keep_open`, `callback_chief`, `session_scope`, `topic_key`, `topic_mode`, `exclusive_write`. |
+| `GET\|POST /api/automations`, `POST /api/automations/<id>/run`, `GET /api/automations/<id>/runs`, `DELETE /api/automations/<id>` | Create, inspect, run, and delete Cron/Interval/Webhook automations and run logs. |
+| `POST /api/webhooks/<id>` | Signed inbound Webhook trigger (`X-Fulcrum-Token` or HMAC-SHA256 `X-Fulcrum-Signature`). |
+| `GET\|POST /api/items`, `POST /api/items/<id>` | Query, create, and CAS-update 4-state triage items (`in_progress` / `waiting` / `needs_you` / `done`). |
+| `GET /api/topics` | List active `TopicCoordinator` locks, inflight subscribers, and redacted public blackboard. |
 
 All API routes enforce strict loopback binding, `Host`/`Origin` verification, and proxy-header rejection; set `adapters.web.auth_token` to require `Authorization: Bearer <token>`.
 
@@ -247,6 +267,10 @@ To connect another messaging service, implement `ChannelAdapter` (`fulcrum/adapt
 | Per-channel isolation | Coordinator chats queue independently per `(source_adapter, channel_id)` in SQLite `pending_chats`, while external replies retry reliably through `delivery_outbox`. |
 | Ordered N-Gateway pool | Gateways declare supported `protocols` (`messages` for Claude Code, `responses` for Codex). Automatic mode detects 401/429/5xx, transport errors and disguised HTTP 200 quota banners, cools down hourly quota walls to `:00:15`, probes recovered primary endpoints, and safely retries once on failover. |
 | L1 / L2 / L3 & non-blocking Task Gates | L1 logs silent audits. L2 separates `goal`-level approvals, non-blocking `task`-level Gates (pausing only the blocked job while sibling workers keep running), and Claude `tool`-level permission cards. L3 uses synchronous `PreToolUse` hooks on Claude Code and degrades to stream-event monitoring + process-group termination on non-hook CLIs (Codex, Gemini, custom plugins), with secret redaction across all runtimes. |
+| Detached Runner & Dual Watchdog | `detached_runner.py` supervises workers in `<data_dir>/runs/<instance_id>/` so kernel restarts seamlessly reattach live runs and collect offline `result.json`. Independent idle (`worker_idle_timeout_sec`) and max wall-time (`worker_max_wall_sec`) watchdogs use `CLOCK_UPTIME_RAW` and pause during tool permission waits. |
+| 3-State `ctx_tokens` Waterline | Tracks real per-turn `ctx_tokens` across Claude/Codex/Gemini: hot-cache turns compact or write a `<=1500`-char `HANDOFF_MEMO`; cold-cache sessions perform **0-token** local SQLite rollover without waking the LLM. |
+| Automations, 4-State Items & 0-Token UX | Built-in 5-field Cron, Interval, signed Webhook, and 0-token `--precheck` gates; 4-state triage `Items` with CAS locking; in-place live progress cards, 5-section L2 cards with `#N` quick sign-off, and `/inject` / reply-to hot injection. |
+| Optional `SessionScope` & `TopicCoordinator` | Default single-owner mode (`multi_identity_enabled: false`) rejects non-owner `external_readonly` sessions (`multi_identity_disabled` / HTTP `403`). When enabled, `external_readonly` hard-converges to `read_only`, blocks write/wrapper/interpreter tools & sensitive path reads via readonly `PreToolUse` hook or stream kill, isolates owner `HANDOFF_MEMO` and private slash commands (injecting only explicitly public redacted blackboard entries), and denies config mutations, live injection, or L2 sign-off. `TopicCoordinator` deduplicates same-scope inflight reads (`subscribed_inflight` + broadcast), guards optional exclusive writes (`write_locked`), and self-heals zombie locks lock-free. |
 | Worktrees, storage & bounded context | Four worktree strategies (`inherit_goal`, `new_child`, `existing_path`, `none`) with GC-safe snapshot refs and lossless cross-batch integration. SQLite WAL stores all state; full worker outputs archive to `0600` files under `reports/<job_id>/report.md` with bounded summaries fed to the assistant. |
 
 The assistant can convert an owner's chat message into a durable goal without shell access. Each goal pauses after `runtime.max_planning_turns` turns (default `15`) and grants a fresh budget when resumed.
@@ -269,7 +293,7 @@ The service account uses `/var/lib/fulcrum/.fulcrum/config.json` and `/var/lib/f
 
 ## Operational limits
 
-- **Restart recovery.** Goals, pending chats, outbox deliveries and decisions persist in SQLite. Steps interrupted mid-execution are marked `interrupted` for inspection before resuming; queued chats and dispatches resume cleanly after restart.
+- **Restart recovery.** Detached workers (`execution.detached_workers=true`) survive kernel restarts and reattach automatically via `<data_dir>/runs/<instance_id>/`; finished offline runs have their `result.json` collected on boot. Goals, pending chats, outbox deliveries, automations, items, topics and decisions persist in SQLite.
 - **Retention.** Each session retains two raw CLI event segments up to 4 MiB each. Conversations, goals, decisions, audits and archived `report.md` files persist indefinitely until you stop the kernel and archive/rotate the data directory.
 - **Permissions and logs.** Owner answers never escalate the configured CLI sandbox. Claude's `PreToolUse` hook denies matching calls before execution; non-hook CLIs react to stream events and kill the process group, so verify side effects after an `l3_blocked` event. Recognized secrets are scrubbed from transcripts and stderr logs.
 
@@ -281,9 +305,9 @@ The service account uses `/var/lib/fulcrum/.fulcrum/config.json` and `/var/lib/f
 python3 -m unittest discover -s tests -v
 ```
 
-The test suite covers the `AgentCliAdapter` SPI and registry (`test_cli_adapters.py`), `WorkerPool` budgeting/reclamation/`keep_open` (`test_worker_pool.py`), dynamic dispatch/worktree strategies/non-blocking task gates (`test_dynamic_dispatch.py`), goal workflows (`test_goal_workflow.py`), gateway failover (`test_gateway.py`), Web APIs (`test_web_api.py`), concurrency/lock regressions (`test_review_regressions.py`), and end-to-end subprocess scenarios simulating Claude, Codex, Gemini, and custom third-party CLIs (`test_end_to_end_scenarios.py`). When Claude Code is installed locally, `test_claude_permissions.py` also exercises its native permission engine against a loopback endpoint without paid model calls.
+The 21-module test suite covers the `AgentCliAdapter` SPI and registry (`test_cli_adapters.py`), `WorkerPool` budgeting/reclamation/`keep_open` (`test_worker_pool.py`), detached runner reattach & dual-threshold watchdogs (`test_detached_runner.py`), 3-state `ctx_tokens` waterline & 0-token cold rollover (`test_waterline.py`), Cron/Webhook/`--precheck` & 4-state `Items` (`test_automations.py`), live progress cards/5-section L2 cards/`#N` sign-off/hot injection (`test_interactive_ux.py`), `SessionScope` isolation & `TopicCoordinator` (`test_topic_coordinator.py`), dynamic dispatch/worktree strategies/non-blocking task gates (`test_dynamic_dispatch.py`), goal workflows (`test_goal_workflow.py`), gateway failover (`test_gateway.py`), Web APIs (`test_web_api.py`), concurrency/lock regressions (`test_review_regressions.py`), and end-to-end subprocess scenarios simulating Claude, Codex, Gemini, and custom third-party CLIs (`test_end_to_end_scenarios.py`). When Claude Code is installed locally, `test_claude_permissions.py` also exercises its native permission engine against a loopback endpoint without paid model calls.
 
-The current kernel runs on a single workstation. Multi-workstation federation, scheduled Cron jobs, and Webhook triggers are planned next. See [Architecture Design](docs/ARCHITECTURE.md) and [Assistant Kernel Design (Chinese)](docs/ASSISTANT_KERNEL.zh-CN.md).
+The current kernel runs on a single workstation with built-in Cron, Interval and signed Webhook automations. Multi-workstation federation is planned next. See [Architecture Design](docs/ARCHITECTURE.md) and [Assistant Kernel Design (Chinese)](docs/ASSISTANT_KERNEL.zh-CN.md).
 
 ## License
 

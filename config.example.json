@@ -28,7 +28,23 @@
     "max_concurrent_workers": 3,
     "default_agent": "claude",
     "idle_warm_sec": 300,
-    "auto_release": true
+    "auto_release": true,
+    "detached_workers": true,
+    "worker_idle_timeout_sec": 900,
+    "worker_max_wall_sec": 3600,
+    "multi_identity_enabled": false,
+    "waterline": {
+      "hot_compact_tokens": 160000,
+      "hot_compact_turns": 45,
+      "max_hot_compacts": 2,
+      "hot_rollover_tokens": 260000,
+      "hot_rollover_turns": 80,
+      "hot_rollover_size_mb": 15.0,
+      "cache_hot_window_sec": 270,
+      "cold_idle_sec": 2700,
+      "cold_idle_tokens": 140000,
+      "overnight_idle_sec": 14400
+    }
   },
   "profiles": {
     "reviewer": {

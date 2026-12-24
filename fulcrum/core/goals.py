@@ -221,18 +221,42 @@ class GoalEngine:
         self.thread: Optional[threading.Thread] = None
         self._launch_pool: Optional[concurrent.futures.ThreadPoolExecutor] = None
 
-    def recover_interrupted(self):
+    def recover_interrupted(self, *, exclude_task_ids=None):
+        excluded = {str(x) for x in (exclude_task_ids or ()) if str(x)}
         self.store.migrate_goal_reports(self._compact_legacy_reports)
         with self.lock:
             for goal in self.store.list_goals(("running", "working")):
-                interrupted = goal["status"] == "running"
+                interrupted = goal["status"] == "running" and goal.get("active_run") not in excluded
                 for job in goal["tasks"]:
-                    if job["status"] == "running":
+                    if job["status"] == "running" and job["id"] not in excluded:
                         job.update(status="interrupted", result="Kernel restarted during execution")
                         interrupted = True
                 if interrupted:
                     goal.update(status="interrupted", result="Kernel restarted. Verify previous work before continuing.")
                     self._save(goal, notify=True)
+
+    def reconcile_detached_job_result(self, task_id: str, text: str, failed: bool) -> bool:
+        """Applies a recovered or reattached detached worker result back into its owning goal."""
+        if not task_id:
+            return False
+        report_path = _write_worker_report(self.kernel.config.reports_dir, task_id, text)
+        with self.lock:
+            for goal in self.store.list_goals(("running", "working")):
+                current = next((j for j in goal.get("tasks", []) if j.get("id") == task_id), None)
+                if not current or current.get("status") != "running":
+                    continue
+                current.update(status="failed" if failed else "done", result=text)
+                if report_path:
+                    current["report_path"] = report_path
+                    current.update(_compact_task_for_context(current, char_limit=_RECENT_REPORT_CHAR_LIMIT))
+                session = self.store.get_session(task_id)
+                if session and session.worktrees:
+                    current["worktrees"] = session.worktrees
+                if all(j.get("status") not in ("queued", "running", "waiting_gate") for j in goal.get("tasks", [])):
+                    goal["status"] = "queued"
+                self._save(goal)
+                return True
+        return False
 
     def _compact_legacy_reports(self, goal):
         changed, archived = False, True
@@ -673,7 +697,7 @@ class GoalEngine:
             text="\n".join(lines),
             task_id=goal["id"],
             kind="decision",
-            metadata={"decision_id": request["id"]},
+            metadata={"decision_id": request["id"], "render_l2_card": True},
         )
 
     def _advance_locked(self, goal: Dict[str, Any]) -> Optional[Tuple[Any, ...]]:

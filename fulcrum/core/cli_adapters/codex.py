@@ -18,8 +18,9 @@ from fulcrum.core.cli_adapters.base import (
     TurnOutcome,
     run_probe_subprocess,
 )
-from fulcrum.core.guardrails import normalize_permission_mode
+from fulcrum.core.guardrails import normalize_permission_mode, normalize_session_scope
 from fulcrum.core.types import StreamEvent
+from fulcrum.core.waterline import extract_usage_from_event, extract_usage_from_events
 
 if TYPE_CHECKING:
     from fulcrum.config import GatewayProfile
@@ -165,7 +166,8 @@ class CodexAdapter(AgentCliAdapter):
         spec: LaunchSpec,
         gw: Optional["GatewayProfile"] = None,
     ) -> LaunchPlan:
-        perm_mode = normalize_permission_mode(spec.permission_mode)
+        norm_scope = normalize_session_scope(spec.session_scope)
+        perm_mode = "read_only" if norm_scope == "external_readonly" else normalize_permission_mode(spec.permission_mode)
         configured = spec.binary or self.default_bin
         binary = self.resolve_binary(configured) or configured
 
@@ -267,6 +269,7 @@ class CodexAdapter(AgentCliAdapter):
             return events
 
         if etype == "turn.completed":
+            turn_usage = extract_usage_from_event(ev)
             events.append(
                 StreamEvent(
                     seat_id=seat_id,
@@ -274,7 +277,11 @@ class CodexAdapter(AgentCliAdapter):
                     task_id=task_id,
                     kind="done",
                     summary="turn.completed",
-                    detail={"turn_completed": True, "raw_event": ev},
+                    detail={
+                        "turn_completed": True,
+                        **({"usage": turn_usage.to_dict()} if turn_usage else {}),
+                        "raw_event": ev,
+                    },
                 )
             )
             return events
@@ -384,6 +391,7 @@ class CodexAdapter(AgentCliAdapter):
             failures.append("Codex stream ended before turn.completed")
         err_detail = "\n".join(failures)
         final_text = "\n\n".join(messages) if messages else ("(completed with no text output)" if not is_error else err_detail)
+        usage = extract_usage_from_events(events, fallback_text=final_text)
         return TurnOutcome(
             text=final_text,
             is_error=is_error,
@@ -391,4 +399,5 @@ class CodexAdapter(AgentCliAdapter):
             error_detail=err_detail if is_error else "",
             used_tool=used_tool,
             turn_completed=turn_completed,
+            usage=usage.to_dict(),
         )

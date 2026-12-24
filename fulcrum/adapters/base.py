@@ -35,6 +35,14 @@ class ChannelAdapter(abc.ABC):
     def send_message(self, msg: OutboundMessage) -> None:
         """Delivers a reply/notification back to the originating channel."""
 
+    def edit_message(self, channel_id: str, message_id: str, text: str) -> bool:
+        """Optional hook: updates an existing message in place (live progress card). Returns True if updated."""
+        return False
+
+    def react_message(self, channel_id: str, message_id: str, emoji: str) -> bool:
+        """Optional hook: adds an emoji receipt on a message. Returns True if applied."""
+        return False
+
     def on_stream_event(self, event: StreamEvent) -> None:
         """Optional hook: receives live tool-use / thinking telemetry for real-time UI indicators."""
 

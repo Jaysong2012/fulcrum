@@ -43,9 +43,14 @@ def qr_image(content):
     return "data:image/svg+xml;base64," + base64.b64encode(buf.getvalue()).decode()
 
 
-def request_json(url, body=None, *, headers=None, timeout=15):
+def request_json(url, body=None, *, headers=None, timeout=15, method=None):
     data = None if body is None else json.dumps(body, ensure_ascii=False).encode()
-    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json", **(headers or {})})
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={"Content-Type": "application/json", **(headers or {})},
+        method=method,
+    )
     try:
         with urllib.request.build_opener(NoRedirect()).open(req, timeout=timeout) as res:
             return json.load(res)
@@ -187,7 +192,7 @@ class MobileChannel(ChannelAdapter):
         self.notice = ""
         self.changed.notify_all()
 
-    def deliver_inbound(self, account, message_id, text):
+    def deliver_inbound(self, account, message_id, text, *, reply_to=""):
         if not message_id or not isinstance(text, str) or not text.strip():
             return
         key = json.dumps([self.name, account["app_id"], account["owner"], str(message_id)])
@@ -195,9 +200,13 @@ class MobileChannel(ChannelAdapter):
             source=self.name, channel_id=account["route"], sender_id=account["owner"],
             sender_name="负责人", is_owner=True, target_seat=self.kernel.config.chief.id,
             message_id=self.name + "-" + hashlib.sha256(key.encode()).hexdigest(), text=text,
+            reply_to=str(reply_to or ""),
         ))
         if result.get("error") in ("kernel_stopping", "reloading_configuration") or self.kernel.reload_requested.is_set():
             raise RuntimeError("kernel restarting")
+
+    def _on_message_sent(self, local_message_id, remote_message_id):
+        """Optional hook called when the first chunk of an outbound message gets a platform receipt ID."""
 
     def send_message(self, msg):
         with self.changed:
@@ -214,4 +223,6 @@ class MobileChannel(ChannelAdapter):
                 if self.account is not account:
                     return
             part_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{msg.message_id}/{i}"))
-            self.send_text(account, msg.text[i:i + 1800], part_id)
+            remote_id = self.send_text(account, msg.text[i:i + 1800], part_id)
+            if i == 0 and remote_id:
+                self._on_message_sent(msg.message_id, str(remote_id))

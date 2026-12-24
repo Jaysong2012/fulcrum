@@ -31,7 +31,13 @@ from fulcrum.core.config_changes import (
     revision,
     validate_ready,
 )
-from fulcrum.core.guardrails import VALID_PERMISSION_MODES, check_protected_file_path, collect_protected_paths, normalize_permission_mode
+from fulcrum.core.guardrails import (
+    VALID_PERMISSION_MODES,
+    check_protected_file_path,
+    collect_protected_paths,
+    normalize_permission_mode,
+    normalize_session_scope,
+)
 from fulcrum.core.native_cli import apply_native_clis, discover_native_clis
 from fulcrum.core.runtime import effective_permission_mode, effective_runtime_provider
 from fulcrum.core.setup import configure_quick_start, prepare_gateway_runtimes, quick_gateway
@@ -48,6 +54,14 @@ class ConfigService:
 
     def __init__(self, kernel: Any) -> None:
         self.kernel = kernel
+
+    def _require_owner_scope(self, session_scope: str = "owner", *, source_task_id: str = "") -> None:
+        if normalize_session_scope(session_scope) == "external_readonly":
+            raise PermissionError("external_readonly session is not permitted to modify configuration.")
+        if source_task_id:
+            origin = self.kernel.store.get_session(source_task_id)
+            if origin is not None and normalize_session_scope(getattr(origin, "session_scope", "owner")) == "external_readonly":
+                raise PermissionError("external_readonly session is not permitted to modify configuration.")
 
     def _validate_worker_removals(self, removed: Set[str]) -> None:
         if not removed:
@@ -117,10 +131,12 @@ class ConfigService:
                 self._close_seat_sessions(s.id for s in cfg.all_seats())
                 return self._publish_config_events()
 
-    def quick_setup(self, base_url: str, api_key: str, model: str, protocols=None) -> Dict[str, Any]:
+    def quick_setup(self, base_url: str, api_key: str, model: str, protocols=None, *, session_scope: str = "owner") -> Dict[str, Any]:
+        self._require_owner_scope(session_scope)
         return configure_quick_start(self.kernel, base_url, api_key, model, protocols)
 
-    def save_gateway(self, *, protocols=None, expected=None, **fields):
+    def save_gateway(self, *, protocols=None, expected=None, session_scope: str = "owner", **fields):
+        self._require_owner_scope(session_scope)
         k = self.kernel
         with k._setup_lock:
             with k._dispatch_lock, k.gateway._lock:
@@ -150,7 +166,8 @@ class ConfigService:
                 self._publish_config_events()
                 return profile
 
-    def delete_gateway(self, gateway_id: str) -> None:
+    def delete_gateway(self, gateway_id: str, *, session_scope: str = "owner") -> None:
+        self._require_owner_scope(session_scope)
         k = self.kernel
         with k._dispatch_lock, k.gateway._lock:
             if k.reload_requested.is_set():
@@ -175,7 +192,9 @@ class ConfigService:
         private=None,
         runtime_paths=None,
         reply_metadata=None,
+        session_scope: str = "owner",
     ) -> str:
+        self._require_owner_scope(session_scope, source_task_id=source_task_id)
         k = self.kernel
         # Serialize against both the Web settings form and the gateway pool editor.
         with k._dispatch_lock, k.gateway._lock:
@@ -328,6 +347,9 @@ class ConfigService:
         if pool is not None and cfg.execution is not None:
             pool.idle_warm_sec = max(0, int(cfg.execution.idle_warm_sec))
             pool.auto_release = bool(cfg.execution.auto_release)
+            pool.detached_workers = bool(cfg.execution.detached_workers)
+            pool.worker_idle_timeout_sec = max(1.0, float(cfg.execution.worker_idle_timeout_sec))
+            pool.worker_max_wall_sec = max(1.0, float(cfg.execution.worker_max_wall_sec))
 
     def update_settings(
         self,
@@ -348,7 +370,9 @@ class ConfigService:
         chief: Optional[Dict[str, Any]] = None,
         chief_name: Optional[str] = None,
         create_workspace_dir: bool = False,
+        session_scope: str = "owner",
     ) -> Dict[str, Any]:
+        self._require_owner_scope(session_scope)
         k = self.kernel
         with k._dispatch_lock, k.gateway._lock:
             if k.reload_requested.is_set():
@@ -580,6 +604,50 @@ class ConfigService:
                     if not isinstance(execution["auto_release"], bool):
                         raise ValueError("execution.auto_release must be a boolean")
                     cfg.execution.auto_release = execution["auto_release"]
+                if "detached_workers" in execution and execution["detached_workers"] is not None:
+                    if not isinstance(execution["detached_workers"], bool):
+                        raise ValueError("execution.detached_workers must be a boolean")
+                    cfg.execution.detached_workers = execution["detached_workers"]
+                if "worker_idle_timeout_sec" in execution and execution["worker_idle_timeout_sec"] is not None:
+                    val = execution["worker_idle_timeout_sec"]
+                    if type(val) is bool or not isinstance(val, int) or val < 1:
+                        raise ValueError("execution.worker_idle_timeout_sec must be a positive integer")
+                    cfg.execution.worker_idle_timeout_sec = val
+                if "worker_max_wall_sec" in execution and execution["worker_max_wall_sec"] is not None:
+                    val = execution["worker_max_wall_sec"]
+                    if type(val) is bool or not isinstance(val, int) or val < 1:
+                        raise ValueError("execution.worker_max_wall_sec must be a positive integer")
+                    cfg.execution.worker_max_wall_sec = val
+                if "multi_identity_enabled" in execution and execution["multi_identity_enabled"] is not None:
+                    if not isinstance(execution["multi_identity_enabled"], bool):
+                        raise ValueError("execution.multi_identity_enabled must be a boolean")
+                    cfg.execution.multi_identity_enabled = execution["multi_identity_enabled"]
+                if "waterline" in execution and execution["waterline"] is not None:
+                    wl_in = execution["waterline"]
+                    if not isinstance(wl_in, dict):
+                        raise ValueError("execution.waterline must be an object")
+                    int_fields = (
+                        "hot_compact_tokens",
+                        "hot_compact_turns",
+                        "max_hot_compacts",
+                        "hot_rollover_tokens",
+                        "hot_rollover_turns",
+                        "cache_hot_window_sec",
+                        "cold_idle_sec",
+                        "cold_idle_tokens",
+                        "overnight_idle_sec",
+                    )
+                    for fname in int_fields:
+                        if fname in wl_in and wl_in[fname] is not None:
+                            v = wl_in[fname]
+                            if type(v) is bool or not isinstance(v, int) or v < 0:
+                                raise ValueError(f"execution.waterline.{fname} must be a non-negative integer")
+                            setattr(cfg.execution.waterline, fname, v)
+                    if "hot_rollover_size_mb" in wl_in and wl_in["hot_rollover_size_mb"] is not None:
+                        v = wl_in["hot_rollover_size_mb"]
+                        if type(v) is bool or not isinstance(v, (int, float)) or float(v) <= 0:
+                            raise ValueError("execution.waterline.hot_rollover_size_mb must be a positive number")
+                        cfg.execution.waterline.hot_rollover_size_mb = float(v)
 
             if cfg.execution.default_agent in cfg.agents and not cfg.agents[cfg.execution.default_agent].enabled:
                 raise ValueError(f"Default agent '{cfg.execution.default_agent}' cannot be disabled")

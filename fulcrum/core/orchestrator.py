@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import collections
+import copy
 import fcntl
 import hashlib
 import json
@@ -17,17 +18,21 @@ from typing import Any, Deque, Dict, List, Optional, Tuple
 from fulcrum.adapters.base import ChannelAdapter, ChannelDelivery
 from fulcrum.config import AgentSeatConfig, FulcrumConfig, legacy_provider_name, normalize_agent_id
 from fulcrum.core import commands as _commands
+from fulcrum.core.automations import AutomationEngine
 from fulcrum.core.config_changes import PROTOCOL, config_document, public_value
 from fulcrum.core.config_service import ConfigService
 from fulcrum.core.decision import DecisionCenter
+from fulcrum.core.detached_runner import INBOX_FILE, META_FILE, RESULT_FILE, SPEC_FILE, append_jsonl_line, read_json_file
 from fulcrum.core.event_bus import EventBus
 from fulcrum.core.gateway import GatewayManager
 from fulcrum.core.goals import GoalEngine, normalize_worktree_strategy, parse_chief_chat_action
+from fulcrum.core.items import ItemManager
 from fulcrum.core.guardrails import (
     check_protected_file_path,
     collect_protected_paths,
     collect_runtime_secrets,
     normalize_permission_mode,
+    normalize_session_scope,
     redact_secrets,
 )
 from fulcrum.core.runtime import (
@@ -44,12 +49,26 @@ from fulcrum.core.runtime import (
 )
 from fulcrum.core.store import StateStore
 from fulcrum.core.tool_permissions import ToolPermissions
+from fulcrum.core.topic_coordinator import TopicCoordinator
 from fulcrum.core.types import (
+    DispatchSpec,
     new_id,
     InboundMessage,
     OutboundMessage,
     SessionRecord,
     StreamEvent,
+)
+from fulcrum.core.waterline import (
+    HOT_COMPACT_PROMPT,
+    HOT_ROLLOVER_PROMPT,
+    TokenWaterlineConfig,
+    WaterlineDecision,
+    build_handoff_scope_key,
+    build_zero_token_handoff_memo,
+    evaluate_waterline,
+    format_handoff_injection,
+    read_handoff_memo,
+    write_handoff_memo,
 )
 from fulcrum.core.worktree import WorktreeManager
 
@@ -110,6 +129,11 @@ class FulcrumKernel:
         self._started = False
         self._closing = False
         self._goal_callbacks = {}
+        self.last_reconcile_summary: Dict[str, List[Dict[str, Any]]] = {
+            "reattached": [],
+            "recovered": [],
+            "crashed": [],
+        }
         self.tool_permissions = ToolPermissions(self)
         if isinstance(self.runtime, CompositeRuntime):
             self.runtime.set_tool_permissions(self.tool_permissions)
@@ -119,11 +143,77 @@ class FulcrumKernel:
         self.worker_pool.on_slot_freed = self._on_worker_slot_freed
         self.config_service = ConfigService(self)
         self.goals = GoalEngine(self)
+        self.items = ItemManager(self.store, self.event_bus, self.decisions)
+        self.automations = AutomationEngine(self)
+        self.topics = TopicCoordinator(
+            self.store,
+            is_holder_alive=self._is_topic_holder_alive,
+            extra_secrets_provider=lambda: collect_runtime_secrets(self.config),
+            on_broadcast=self._broadcast_topic_result,
+            event_bus=self.event_bus,
+        )
+        self._progress_lock = threading.Lock()
+        self._progress_msg_to_instance: Dict[str, str] = {}
+        self._progress_cards: Dict[str, Dict[str, Any]] = {}
 
         # Wire decision & audit events to all registered adapters
         self.event_bus.subscribe_callback("decision.created", self._broadcast_decision)
         self.event_bus.subscribe_callback("decision.resolved", self._broadcast_decision)
         self.event_bus.subscribe_callback("audit.created", self._broadcast_audit)
+
+    def is_multi_identity_enabled(self) -> bool:
+        """Returns whether external non-owner multi-identity sessions are explicitly enabled in config."""
+        return bool(getattr(getattr(self.config, "execution", None), "multi_identity_enabled", False))
+
+    def resolve_effective_session_scope(self, session_scope: str = "owner", *, is_owner: bool = True) -> str:
+        """Resolves effective SessionScope (`owner` | `external_readonly`), failing closed for non-owner callers."""
+        norm = normalize_session_scope(session_scope)
+        if not is_owner or norm == "external_readonly":
+            return "external_readonly"
+        return "owner"
+
+    def _is_topic_holder_alive(self, holder_instance_id: str) -> bool:
+        hid = str(holder_instance_id or "").strip()
+        if not hid:
+            return False
+        with self._dispatch_lock:
+            for rec in self._active_sessions.values():
+                if rec.instance_id == hid or rec.task_id == hid:
+                    return True
+            for entry in self._pending_dispatches:
+                s = entry["session"]
+                if s.instance_id == hid or s.task_id == hid:
+                    return True
+        pool_inst = self.worker_pool.get_instance(hid)
+        if pool_inst is not None:
+            return pool_inst.status in ("starting", "running", "queued")
+        rec = self.store.get_session_by_instance(hid) or self.store.get_session(hid)
+        if rec is not None:
+            return rec.status in ("starting", "running", "queued")
+        return False
+
+    def _broadcast_topic_result(self, topic_key: str, subscriber: Dict[str, Any], summary: str) -> None:
+        if self._closing:
+            return
+        adapter_name = str(subscriber.get("adapter_name") or "").strip()
+        channel_id = str(subscriber.get("channel_id") or "").strip()
+        if not adapter_name or not channel_id or adapter_name in ("kernel", "internal"):
+            return
+        self._emit_outbound(
+            OutboundMessage(
+                target_adapter=adapter_name,
+                channel_id=channel_id,
+                seat_id=self.config.chief.id,
+                seat_name=self.config.chief.name,
+                text=f"📡 **议题 `{topic_key}` 已有结果（订阅复用）**\n\n{summary}",
+                kind="reply",
+                metadata={
+                    "topic_key": topic_key,
+                    "subscriber_key": subscriber.get("subscriber_key", ""),
+                    "topic_broadcast": True,
+                },
+            )
+        )
 
     def _on_worker_slot_freed(self) -> None:
         if self._closing:
@@ -150,15 +240,21 @@ class FulcrumKernel:
         self._owner_lock = owner
         self._started = True
         try:
-            self.tool_permissions.recover_interrupted()
-            self.store.recover_interrupted_sessions()
-            self.goals.recover_interrupted()
+            alive_task_ids, alive_dispatch_ids, completed_task_ids = self._reconcile_detached_runs_on_start()
+            self.tool_permissions.recover_interrupted(exclude_dispatch_ids=alive_dispatch_ids)
+            self.store.recover_interrupted_sessions(exclude_task_ids=alive_task_ids | completed_task_ids)
+            self.goals.recover_interrupted(exclude_task_ids=alive_task_ids | completed_task_ids)
             with self._dispatch_lock:
                 queued_ids = {c["pending_id"] for q in self._pending_by_queue.values() for c in q}
                 for chat in self.store.pending_chats():
                     if chat["pending_id"] not in queued_ids:
                         seat = self.config.get_seat(chat["seat_id"]) or self.config.chief
-                        qkey = self._chat_queue_key(seat, chat.get("source_adapter", "web"), chat.get("channel_id", ""))
+                        qkey = self._chat_queue_key(
+                            seat,
+                            chat.get("source_adapter", "web"),
+                            chat.get("channel_id", ""),
+                            chat.get("session_scope", "owner"),
+                        )
                         self._pending_by_queue[qkey].append(chat)
             for adapter in self._adapters.values():
                 adapter.start(self.handle_inbound)
@@ -168,15 +264,191 @@ class FulcrumKernel:
                 for qkey in list(self._pending_by_queue):
                     self._start_next_queued(qkey)
             self.goals.start()
+            self.automations.start()
         except Exception:
             self.stop()
             raise
 
-    def stop(self) -> None:
+    def _reconcile_detached_runs_on_start(self) -> Tuple[set[str], set[str], set[str]]:
+        """Reconciles `<data_dir>/runs/*` on kernel startup: reattaches live workers, collects finished results, cleans crashes."""
+        alive_task_ids: set[str] = set()
+        alive_dispatch_ids: set[str] = set()
+        completed_task_ids: set[str] = set()
+
+        def _make_event_cb(inst: WorkerInstance, spec: Dict[str, Any]):
+            def _on_ev(ev: StreamEvent) -> None:
+                if self._closing:
+                    return
+                self.store.append_stream_event(ev)
+                self.event_bus.publish("stream.event", ev.to_dict())
+            return _on_ev
+
+        def _make_complete_cb(inst: WorkerInstance, spec: Dict[str, Any]):
+            def _on_done(done_inst: WorkerInstance, outcome: Any) -> None:
+                self._apply_detached_completion(
+                    instance_id=done_inst.instance_id,
+                    task_id=done_inst.task_id,
+                    agent_id=done_inst.agent_id,
+                    status=done_inst.status,
+                    text=outcome.text if not outcome.is_error else (outcome.error_detail or outcome.text),
+                    is_error=bool(outcome.is_error),
+                    session_id=done_inst.session_id,
+                    turn_count=done_inst.turn_count,
+                    usage=getattr(outcome, "usage", None) or {},
+                    spec=spec,
+                )
+            return _on_done
+
+        summary = self.worker_pool.reconcile_detached_runs(
+            on_event_factory=_make_event_cb,
+            on_complete_factory=_make_complete_cb,
+        )
+        self.last_reconcile_summary = summary
+
+        # 1. Track live reattached detached runs so recover_interrupted never marks them interrupted!
+        for item in summary.get("reattached", []):
+            iid = str(item["instance_id"])
+            tid = str(item["task_id"])
+            alive_task_ids.add(tid)
+            alive_dispatch_ids.add(iid)
+            rec = self.store.get_session(tid) or self.store.get_session_by_instance(iid)
+            if rec is not None:
+                with self._dispatch_lock:
+                    rec.status = "running" if item.get("status") != "warm_standby" else "warm_standby"
+                    rec.instance_id = iid
+                    rec.updated_at = time.time()
+                    self.store.upsert_session(rec)
+                    self._active_sessions[rec.task_id] = rec
+                    if not rec.conversational:
+                        self._active_worker_tasks[rec.task_id] = rec
+
+        # 2. Recover results from detached runs that completed while the control plane was offline
+        for item in summary.get("recovered", []):
+            tid = str(item["task_id"])
+            completed_task_ids.add(tid)
+            self._apply_detached_completion(
+                instance_id=str(item["instance_id"]),
+                task_id=tid,
+                agent_id=str(item["agent_id"]),
+                status=str(item["status"]),
+                text=str(item["text"] if not item["is_error"] else (item.get("error_detail") or item["text"])),
+                is_error=bool(item["is_error"]),
+                session_id=str(item.get("session_id") or ""),
+                turn_count=int(item.get("turn_count") or 0),
+                usage=item.get("usage") or {},
+                spec=item.get("spec") or {},
+            )
+
+        # 3. Clean up crashed runs (pid dead & no result.json)
+        for item in summary.get("crashed", []):
+            iid = str(item["instance_id"])
+            tid = str(item["task_id"])
+            self.tool_permissions.expire_for_dispatch(iid)
+            self.tool_permissions.expire_for_task(tid)
+            rec = self.store.get_session(tid) or self.store.get_session_by_instance(iid)
+            if rec is not None and rec.status in ("starting", "running", "warm_standby"):
+                rec.status = "interrupted"
+                rec.last_step = "Detached worker exited unexpectedly without result.json"
+                rec.updated_at = time.time()
+                self.store.upsert_session(rec)
+
+        return alive_task_ids, alive_dispatch_ids, completed_task_ids
+
+    def _apply_detached_completion(
+        self,
+        *,
+        instance_id: str,
+        task_id: str,
+        agent_id: str,
+        status: str,
+        text: str,
+        is_error: bool,
+        session_id: str,
+        turn_count: int,
+        usage: Dict[str, Any],
+        spec: Dict[str, Any],
+    ) -> None:
+        safe_text = (
+            redact_secrets(text or "", collect_runtime_secrets(self.config))
+            if self.config.runtime.get("l3_guardrails", True)
+            else (text or "")
+        )
+        # Propagate completion to owning goal first (report file I/O runs outside _dispatch_lock)
+        # so any observer seeing session.status == 'done' also sees updated goal state.
+        self.goals.reconcile_detached_job_result(task_id, safe_text, is_error)
+        callback_payload = None
+        outbound_msg = None
+        with self._dispatch_lock:
+            rec = self._active_sessions.get(task_id) or self.store.get_session(task_id) or self.store.get_session_by_instance(instance_id)
+            if rec is not None:
+                if session_id:
+                    rec.session_id = session_id
+                rec.initialized = True
+                if turn_count > 0:
+                    rec.turn_count = max(rec.turn_count, turn_count)
+                elif not is_error:
+                    rec.turn_count += 1
+                ctx = int((usage or {}).get("ctx_tokens") or 0)
+                if ctx > 0:
+                    rec.ctx_tokens = ctx
+                rec.status = status if status in ("done", "failed", "timeout", "interrupted", "warm_standby") else ("failed" if is_error else "done")
+                rec.last_result_preview = safe_text[:800]
+                rec.last_step = (
+                    f"Failed: {safe_text.splitlines()[-1][:70]}" if is_error and safe_text else (
+                        "Failed" if is_error else f"Completed turn #{rec.turn_count}"
+                    )
+                )
+                rec.updated_at = time.time()
+                self.store.upsert_session(rec)
+                self._release_session_tracking_locked(rec)
+
+                if rec.source_adapter != "kernel":
+                    outbound_msg = OutboundMessage(
+                        target_adapter=rec.source_adapter,
+                        channel_id=rec.channel_id,
+                        seat_id=rec.seat_id,
+                        seat_name=rec.seat_name,
+                        text=safe_text or "(no output)",
+                        session_id=rec.session_id,
+                        task_id=rec.task_id,
+                        kind="error" if is_error else "reply",
+                    )
+                if rec.callback_chief and rec.seat_id != self.config.chief.id:
+                    prefix = "❌ [Worker Failed Callback]" if is_error else "✅ [Worker Completed Callback]"
+                    callback_payload = dict(
+                        seat_id=self.config.chief.id,
+                        prompt=f"{prefix} {rec.seat_name} finished task `{rec.task_id}` (`{rec.title}`, status: `{rec.status}`):\n\n{safe_text[:2500]}",
+                        source_adapter="internal",
+                        channel_id=rec.channel_id,
+                        conversational=True,
+                        callback_chief=False,
+                    )
+
+        if outbound_msg is not None and not self._closing:
+            try:
+                self._emit_outbound(outbound_msg, internal=(not (rec.conversational if rec else False) or outbound_msg.target_adapter == "internal"))
+            except Exception:
+                pass
+        if instance_id:
+            try:
+                self.topics.release_holder(instance_id, summary=safe_text, is_error=is_error)
+            except Exception:
+                pass
+        self._drain_pending_dispatches()
+        self.goals.wake.set()
+        if callback_payload and self._started and not self._closing:
+            try:
+                self.submit_to_seat(**callback_payload)
+            except Exception:
+                pass
+
+    def stop(self, *, preserve_detached: bool = False) -> None:
         if self._closing:
             return
         self._started = False
         self._closing = True
+        keep_det = bool(preserve_detached or self.reload_requested.is_set())
+        self.automations.stop()
         self.goals.stop()
         for delivery in self._deliveries.values():
             delivery.close()
@@ -185,7 +457,11 @@ class FulcrumKernel:
                 adapter.stop()
             except Exception:
                 pass
-        self.runtime.shutdown()
+        if isinstance(self.runtime, CompositeRuntime):
+            self.runtime.shutdown(preserve_detached=keep_det)
+        else:
+            self.runtime.shutdown()
+            self.worker_pool.shutdown(preserve_detached=keep_det)
         with self._dispatch_lock:
             for did in list(self.tool_permissions.pending):
                 self.tool_permissions.expire(did)
@@ -230,10 +506,10 @@ class FulcrumKernel:
         return "\n".join(lines)
 
     def build_system_prompt(self, seat: AgentSeatConfig, task_id: str, *,
-                            work_dir: str = "", charter: str = "") -> str:
+                            work_dir: str = "", charter: str = "", session_scope: str = "owner") -> str:
         workspace = work_dir or self.config.workspace_for(seat)
         custom = seat.system_prompt or self._load_prompt_file(seat.system_prompt_file)
-        builtin = self._builtin_prompt(seat, task_id, workspace, charter)
+        builtin = self._builtin_prompt(seat, task_id, workspace, charter, session_scope=session_scope)
         builtin += (
             "\nWithin the owner's scope, decide and proceed quietly when the facts and the owner's criteria "
             "settle the choice. Resolve routine uncertainties with the available evidence. "
@@ -243,16 +519,25 @@ class FulcrumKernel:
             "Never perform, delegate, or seek an override for a prohibited action. Continue with a permitted "
             "alternative when it meets the goal, or report the blocker."
         )
+        if normalize_session_scope(session_scope) == "external_readonly":
+            builtin += (
+                "\n[SessionScope: external_readonly] You are serving a read-only external session. "
+                "Do not edit or write files, do not run mutating shell commands, do not read configs or secrets, "
+                "do not change Fulcrum configuration, and do not approve L2 decisions. "
+                "If an action requires write access or owner sign-off, escalate it as an L2 request for the owner."
+            )
         if not custom:
             return builtin
         custom = custom.replace("{seat_name}", seat.name).replace("{task_id}", task_id)
         return f"{custom}\n\nThe following Fulcrum operating rules take precedence over seat instructions.\n{builtin}"
 
-    def _builtin_prompt(self, seat: AgentSeatConfig, task_id: str, workspace: str, charter: str) -> str:
+    def _builtin_prompt(self, seat: AgentSeatConfig, task_id: str, workspace: str, charter: str,
+                        *, session_scope: str = "owner") -> str:
+        eff_perm = "read_only" if normalize_session_scope(session_scope) == "external_readonly" else effective_permission_mode(self.config, seat)
         if charter:
             return (f"{seat.name}\n\nAssigned role: {seat.role}\nWorkspace: {workspace}\n"
                     f"Runtime: {effective_runtime_provider(self.config, seat)}\n"
-                    f"Permission mode: {effective_permission_mode(self.config, seat)}\n{charter}")
+                    f"Permission mode: {eff_perm}\n{charter}")
         if seat.is_chief:
             role = "Solo Autonomous Mode" if not self.config.workers else "personal assistant"
             return (f"{seat.name} · {role}\nAssigned role: {seat.role}\nWorkspace: {workspace}\n"
@@ -289,12 +574,27 @@ class FulcrumKernel:
         if not text:
             return {"ok": False, "error": "empty_message"}
 
+        eff_scope = self.resolve_effective_session_scope(
+            getattr(msg, "session_scope", "owner"), is_owner=bool(msg.is_owner)
+        )
+        is_owner_scope = eff_scope == "owner"
+        if not is_owner_scope and not self.is_multi_identity_enabled():
+            return {"ok": False, "error": "multi_identity_disabled", "session_scope": eff_scope}
+
         chat = dict(seat_id=seat.id, prompt=text, source_adapter=msg.source, channel_id=msg.channel_id,
-                    reply_to=msg.message_id, owner_request=text if seat.is_chief and msg.is_owner else "",
-                    conversational=True, callback_chief=False, pending_id=msg.message_id)
-        command = msg.is_owner and text.startswith("/")
+                    reply_to=msg.message_id, owner_request=text if seat.is_chief and is_owner_scope else "",
+                    conversational=True, callback_chief=False, pending_id=msg.message_id,
+                    session_scope=eff_scope)
+        is_slash = text.startswith("/")
+        is_shorthand_decision = bool(_commands._SHORTHAND_DECISION_RE.match(text))
+        reply_target_iid = (
+            self.resolve_progress_card_instance(msg.reply_to)
+            if (msg.reply_to and not is_slash and not is_shorthand_decision)
+            else ""
+        )
+        zero_token_candidate = is_slash or is_shorthand_decision or bool(reply_target_iid)
         inserted = self.store.append_message(
-            pending_chat=None if command else chat,
+            pending_chat=None if zero_token_candidate else chat,
             message_id=msg.message_id,
             direction="in",
             source=msg.source,
@@ -317,15 +617,74 @@ class FulcrumKernel:
                 "seat_id": seat.id,
                 "sender_name": msg.sender_name,
                 "text": text,
+                "reply_to": msg.reply_to,
                 "created_at": msg.created_at,
             },
         )
 
         # 0-Token Slash Command Interception
-        if msg.is_owner and text.startswith("/"):
+        if is_slash:
             cmd_reply = self._try_handle_slash_command(msg, seat, text)
             if cmd_reply is not None:
                 return cmd_reply
+
+        # 0-Token `#N <choice_or_action>` L2 Decision Fast-Path
+        if is_shorthand_decision:
+            dec_reply = _commands.try_handle_shorthand_decision(self, msg, seat, text)
+            if dec_reply is not None:
+                return dec_reply
+
+        # 0-Token Reply-to Progress Card Direct Live Worker Injection (hard-denied at 0 tokens for external_readonly)
+        if reply_target_iid:
+            if not is_owner_scope:
+                ack = "⛔ 当前为 `external_readonly` 只读会话，无权向负责人在途 Worker 热注入指令。"
+                self._emit_outbound(
+                    OutboundMessage(
+                        target_adapter=msg.source,
+                        channel_id=msg.channel_id,
+                        seat_id=seat.id,
+                        seat_name=seat.name,
+                        text=ack,
+                        reply_to=msg.message_id,
+                        kind="status",
+                    )
+                )
+                return {
+                    "ok": False,
+                    "mode": "live_inject",
+                    "error": "readonly_scope_forbidden",
+                    "reply_to": msg.reply_to,
+                }
+            inj = self.inject_worker_live(
+                reply_target_iid,
+                text,
+                sender=f"owner@{msg.source}",
+                session_scope=eff_scope,
+            )
+            if inj.get("ok"):
+                _commands._try_react(self, msg, "⚡")
+                ack = f"⚡ 已 0-Token 热注入到在途 Worker **`{inj['instance_id']}`**（方式：`{inj['method']}`）。"
+            else:
+                ack = f"⚠️ 进度卡关联的 Worker `{reply_target_iid}` 当前不可热注入（{inj.get('error', 'inactive')}）。"
+            self._emit_outbound(
+                OutboundMessage(
+                    target_adapter=msg.source,
+                    channel_id=msg.channel_id,
+                    seat_id=seat.id,
+                    seat_name=seat.name,
+                    text=ack,
+                    reply_to=msg.message_id,
+                    kind="status",
+                    metadata={"live_inject": bool(inj.get("ok")), "instance_id": reply_target_iid},
+                )
+            )
+            return {
+                "ok": bool(inj.get("ok")),
+                "mode": "live_inject",
+                "instance_id": reply_target_iid,
+                "method": inj.get("method", ""),
+                "reply_to": msg.reply_to,
+            }
 
         # Guard: if using live local CLI runtime and prerequisites are incomplete, guide user cleanly instead of crashing
         if isinstance(self.runtime, (ClaudeCodeRuntime, CodexRuntime, CompositeRuntime)):
@@ -364,11 +723,14 @@ class FulcrumKernel:
 
     # ── Core Dynamic Dispatch & Per-Channel Queueing Engine ───────────────────
 
-    def _chat_queue_key(self, seat: AgentSeatConfig, source_adapter: str, channel_id: str) -> str:
+    def _chat_queue_key(
+        self, seat: AgentSeatConfig, source_adapter: str, channel_id: str, session_scope: str = "owner"
+    ) -> str:
         ch = channel_id or f"seat:{seat.id}"
+        scope_suffix = ":ext_ro" if normalize_session_scope(session_scope) == "external_readonly" else ""
         if seat.is_chief:
-            return f"chat:{seat.id}:{source_adapter}:{ch}"
-        return f"seat:{seat.id}"
+            return f"chat:{seat.id}:{source_adapter}:{ch}{scope_suffix}"
+        return f"seat:{seat.id}{scope_suffix}"
 
     def is_session_active(self, session: SessionRecord) -> bool:
         return self._active_sessions.get(session.task_id) is session
@@ -458,6 +820,7 @@ class FulcrumKernel:
         permission_mode: str = "",
         system_prompt: str = "",
         gateway_id: str = "",
+        session_scope: str = "owner",
     ) -> Tuple[AgentSeatConfig, Dict[str, Any]]:
         """Resolves dynamic worker execution target from (agent, model, effort, profile, legacy worker)."""
         req_profile = (profile or "").strip()
@@ -510,11 +873,16 @@ class FulcrumKernel:
         agent_cfg = (getattr(self.config, "agents", None) or {}).get(adapter.id)
         eff_model = (model or "").strip() or (prof_match.model if prof_match else "") or (agent_cfg.default_model if agent_cfg else "")
         eff_effort = (effort or "").strip().lower() or (prof_match.effort if prof_match else "")
-        eff_perm = normalize_permission_mode(
-            permission_mode
-            or (prof_match.permission_mode if prof_match and prof_match.permission_mode else "")
-            or (seat_match.permission_mode if seat_match and seat_match.permission_mode else "")
-            or str(self.config.runtime.get("permission_mode") or "full_auto")
+        eff_scope = normalize_session_scope(session_scope)
+        eff_perm = (
+            "read_only"
+            if eff_scope == "external_readonly"
+            else normalize_permission_mode(
+                permission_mode
+                or (prof_match.permission_mode if prof_match and prof_match.permission_mode else "")
+                or (seat_match.permission_mode if seat_match and seat_match.permission_mode else "")
+                or str(self.config.runtime.get("permission_mode") or "full_auto")
+            )
         )
         eff_sys = system_prompt or (prof_match.system_prompt if prof_match else "") or (seat_match.system_prompt if seat_match else "")
         eff_sys_file = (
@@ -564,9 +932,39 @@ class FulcrumKernel:
             "profile_id": profile_id,
             "workspace": os.path.abspath(os.path.expanduser(eff_ws)),
             "permission_mode": eff_perm,
+            "session_scope": eff_scope,
             "explicit_seat_id": seat_match.id if seat_match else "",
         }
         return virtual_seat, spec
+
+    def dispatch_spec(self, spec: DispatchSpec, *, allow_zero_static_workers: Optional[bool] = None) -> Dict[str, Any]:
+        """Dispatches a structured `DispatchSpec` (supporting `session_scope` and `TopicCoordinator`)."""
+        return self.dispatch_worker_task(
+            worker=spec.worker,
+            title=spec.title,
+            prompt=spec.prompt,
+            task_id=spec.task_id,
+            repo=spec.repo,
+            branch=spec.branch,
+            source_adapter=spec.source_adapter,
+            channel_id=spec.channel_id,
+            callback_chief=spec.callback_chief,
+            agent=spec.agent,
+            model=spec.model,
+            effort=spec.effort,
+            profile=spec.profile,
+            worktree=spec.worktree,
+            workspace=spec.workspace,
+            keep_open=spec.keep_open,
+            permission_mode=spec.permission_mode,
+            system_prompt=spec.system_prompt,
+            session_scope=spec.session_scope,
+            topic_key=spec.topic_key,
+            topic_mode=spec.topic_mode,
+            exclusive_write=spec.exclusive_write,
+            caller_key=spec.caller_key,
+            allow_zero_static_workers=allow_zero_static_workers,
+        )
 
     def dispatch_dynamic(
         self,
@@ -588,6 +986,11 @@ class FulcrumKernel:
         callback_chief: bool = True,
         permission_mode: str = "",
         system_prompt: str = "",
+        session_scope: str = "owner",
+        topic_key: str = "",
+        topic_mode: str = "read",
+        exclusive_write: bool = False,
+        caller_key: str = "",
     ) -> Dict[str, Any]:
         """Orca-aligned dynamic worker dispatch backed by `WorkerPool` and `max_concurrent_workers`."""
         return self.dispatch_worker_task(
@@ -609,6 +1012,11 @@ class FulcrumKernel:
             keep_open=keep_open,
             permission_mode=permission_mode,
             system_prompt=system_prompt,
+            session_scope=session_scope,
+            topic_key=topic_key,
+            topic_mode=topic_mode,
+            exclusive_write=exclusive_write,
+            caller_key=caller_key,
             allow_zero_static_workers=True,
         )
 
@@ -633,9 +1041,22 @@ class FulcrumKernel:
         keep_open: bool = False,
         permission_mode: str = "",
         system_prompt: str = "",
+        session_scope: str = "owner",
+        topic_key: str = "",
+        topic_mode: str = "read",
+        exclusive_write: bool = False,
+        caller_key: str = "",
         allow_zero_static_workers: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """Dispatches an isolated non-conversational worker task, queuing smoothly at concurrency budget."""
+        eff_scope = normalize_session_scope(session_scope)
+        if eff_scope == "external_readonly" and not self.is_multi_identity_enabled():
+            return {"ok": False, "error": "multi_identity_disabled", "session_scope": eff_scope}
+        clean_topic_key = str(topic_key or "").strip()
+        clean_topic_mode = str(topic_mode or "read").strip().lower()
+        if eff_scope == "external_readonly" and (clean_topic_mode == "write" or exclusive_write):
+            return {"ok": False, "error": "readonly_scope_cannot_write", "session_scope": eff_scope}
+
         wt_strategy = normalize_worktree_strategy(worktree, has_repo=bool(repo))
         has_dynamic_args = bool(agent or model or effort or profile or worktree or workspace or keep_open)
         has_enabled_agents = bool(self.worker_pool.registry.list_enabled(self.config))
@@ -649,105 +1070,156 @@ class FulcrumKernel:
         if self.active_worker_count() >= self.max_concurrent_workers():
             self.worker_pool.reclaim_one_idle()
 
-        with self._dispatch_lock:
-            if self._closing:
-                return {"ok": False, "error": "kernel_stopping"}
-            if not self.config.workers and not allow_zero:
-                return {"ok": False, "error": "no_workers_configured"}
+        tid = _slugify(task_id) if task_id else f"{_slugify(title)[:22]}-{uuid.uuid4().hex[:10]}"
+        iid = new_id("wrk")
 
-            seat, spec = self.resolve_dynamic_target(
-                agent=agent,
-                model=model,
-                effort=effort,
-                profile=profile,
-                worker=worker,
-                workspace=workspace,
-                permission_mode=permission_mode,
-                system_prompt=system_prompt,
+        # Execute TopicCoordinator strictly OUTSIDE `_dispatch_lock` to eliminate AB-BA lock inversion.
+        coord_acquired = False
+        if clean_topic_key:
+            eff_caller = (caller_key or "").strip() or f"{source_adapter}:{channel_id}:{tid}"
+            coord = self.topics.coordinate(
+                topic_key=clean_topic_key,
+                mode=clean_topic_mode,
+                caller_key=eff_caller,
+                repo=repo,
+                branch=branch,
+                holder_instance_id=iid,
+                exclusive_write=bool(exclusive_write),
+                channel_id=channel_id or f"seat:{self.config.chief.id}",
+                adapter_name=source_adapter,
+                session_scope=eff_scope,
             )
-            if wt_strategy == "existing_path":
-                existing_dir = spec["workspace"]
-                if repo and not workspace:
-                    expanded_repo = os.path.abspath(os.path.expanduser(repo))
-                    if os.path.isdir(expanded_repo):
-                        existing_dir = expanded_repo
-                if not os.path.isdir(existing_dir):
-                    raise ValueError(f"Existing worktree path does not exist: {existing_dir}")
-            tid = _slugify(task_id) if task_id else f"{_slugify(title)[:22]}-{uuid.uuid4().hex[:10]}"
-            if self.store.get_session(tid):
-                return {"ok": False, "error": "task_id_already_exists", "task_id": tid}
-
-            iid = new_id("wrk")
-            now = time.time()
-            rec = SessionRecord(
-                task_id=tid,
-                seat_id=seat.id,
-                seat_name=seat.name,
-                session_id=str(uuid.uuid4()),
-                title=title.strip()[:120],
-                source_adapter=source_adapter,
-                channel_id=channel_id or f"seat:{seat.id}",
-                status="running",
-                conversational=False,
-                callback_chief=callback_chief,
-                initialized=False,
-                sticky_closed=False,
-                turn_count=0,
-                worktrees={},
-                last_step=f"Dispatched: {title[:60]}",
-                instance_id=iid,
-                agent_id=spec["agent_id"],
-                model=spec["model"],
-                effort=spec["effort"],
-                keep_open=bool(keep_open),
-                profile_id=spec["profile_id"],
-                created_at=now,
-                updated_at=now,
-            )
-
-            explicit_seat = spec["explicit_seat_id"]
-            seat_qkey = f"seat:{explicit_seat}" if explicit_seat else ""
-            seat_busy = bool(seat_qkey and seat_qkey in self._active_by_queue)
-            over_budget = self.active_worker_count() >= self.max_concurrent_workers()
-
-            if over_budget or seat_busy:
-                rec.status = "queued"
-                rec.last_step = "Queued awaiting worker concurrency budget"
-                self.store.upsert_session(rec)
-                entry = {
-                    "seat": seat,
-                    "spec": spec,
-                    "session": rec,
-                    "prompt": prompt,
-                    "repo": repo,
-                    "branch": branch,
-                    "worktree": wt_strategy,
-                    "workspace_explicit": bool(workspace),
-                    "seat_qkey": seat_qkey,
-                }
-                self._pending_dispatches.append(entry)
-                qpos = len(self._pending_dispatches)
-                self.event_bus.publish("instance.updated", self._session_to_instance_dict(rec))
+            if coord.decision == "subscribed_inflight":
                 return {
                     "ok": True,
-                    "mode": "queued",
-                    "seat_id": seat.id,
-                    "seat_name": seat.name,
-                    "task_id": tid,
-                    "instance_id": iid,
-                    "agent_id": spec["agent_id"],
-                    "model": spec["model"],
-                    "effort": spec["effort"],
-                    "profile_id": spec["profile_id"],
-                    "keep_open": bool(keep_open),
-                    "queue_position": qpos,
+                    "mode": "subscribed_inflight",
+                    "decision": "subscribed_inflight",
+                    "topic_key": coord.topic_key,
+                    "holder_instance_id": coord.holder_instance_id,
+                    "subscriber_count": coord.subscriber_count,
+                    "session_scope": eff_scope,
                 }
+            if coord.decision == "write_locked":
+                return {
+                    "ok": False,
+                    "mode": "write_locked",
+                    "decision": "write_locked",
+                    "error": "topic_write_locked",
+                    "topic_key": coord.topic_key,
+                    "holder_instance_id": coord.holder_instance_id,
+                    "session_scope": eff_scope,
+                }
+            coord_acquired = coord.mode in ("read_inflight", "write_locked")
 
-            self.store.upsert_session(rec)
-            self._active_sessions[tid] = rec
-            self._active_worker_tasks[tid] = rec
-            if seat_qkey:
-                self._active_by_queue[seat_qkey] = rec
+        registered = False
+        try:
+            with self._dispatch_lock:
+                if self._closing:
+                    return {"ok": False, "error": "kernel_stopping"}
+                if not self.config.workers and not allow_zero:
+                    return {"ok": False, "error": "no_workers_configured"}
+
+                seat, spec = self.resolve_dynamic_target(
+                    agent=agent,
+                    model=model,
+                    effort=effort,
+                    profile=profile,
+                    worker=worker,
+                    workspace=workspace,
+                    permission_mode=permission_mode,
+                    system_prompt=system_prompt,
+                    session_scope=eff_scope,
+                )
+                if wt_strategy == "existing_path":
+                    existing_dir = spec["workspace"]
+                    if repo and not workspace:
+                        expanded_repo = os.path.abspath(os.path.expanduser(repo))
+                        if os.path.isdir(expanded_repo):
+                            existing_dir = expanded_repo
+                    if not os.path.isdir(existing_dir):
+                        raise ValueError(f"Existing worktree path does not exist: {existing_dir}")
+                if self.store.get_session(tid):
+                    return {"ok": False, "error": "task_id_already_exists", "task_id": tid}
+
+                now = time.time()
+                rec = SessionRecord(
+                    task_id=tid,
+                    seat_id=seat.id,
+                    seat_name=seat.name,
+                    session_id=str(uuid.uuid4()),
+                    title=title.strip()[:120],
+                    source_adapter=source_adapter,
+                    channel_id=channel_id or f"seat:{seat.id}",
+                    status="running",
+                    conversational=False,
+                    callback_chief=callback_chief and (eff_scope == "owner"),
+                    initialized=False,
+                    sticky_closed=False,
+                    turn_count=0,
+                    worktrees={},
+                    last_step=f"Dispatched: {title[:60]}",
+                    instance_id=iid,
+                    agent_id=spec["agent_id"],
+                    model=spec["model"],
+                    effort=spec["effort"],
+                    keep_open=bool(keep_open),
+                    profile_id=spec["profile_id"],
+                    session_scope=eff_scope,
+                    created_at=now,
+                    updated_at=now,
+                )
+
+                explicit_seat = spec["explicit_seat_id"]
+                seat_qkey = f"seat:{explicit_seat}" if explicit_seat else ""
+                seat_busy = bool(seat_qkey and seat_qkey in self._active_by_queue)
+                over_budget = self.active_worker_count() >= self.max_concurrent_workers()
+
+                if over_budget or seat_busy:
+                    rec.status = "queued"
+                    rec.last_step = "Queued awaiting worker concurrency budget"
+                    self.store.upsert_session(rec)
+                    entry = {
+                        "seat": seat,
+                        "spec": spec,
+                        "session": rec,
+                        "prompt": prompt,
+                        "repo": repo,
+                        "branch": branch,
+                        "worktree": wt_strategy,
+                        "workspace_explicit": bool(workspace),
+                        "seat_qkey": seat_qkey,
+                    }
+                    self._pending_dispatches.append(entry)
+                    registered = True
+                    qpos = len(self._pending_dispatches)
+                    self.event_bus.publish("instance.updated", self._session_to_instance_dict(rec))
+                    return {
+                        "ok": True,
+                        "mode": "queued",
+                        "seat_id": seat.id,
+                        "seat_name": seat.name,
+                        "task_id": tid,
+                        "instance_id": iid,
+                        "agent_id": spec["agent_id"],
+                        "model": spec["model"],
+                        "effort": spec["effort"],
+                        "profile_id": spec["profile_id"],
+                        "keep_open": bool(keep_open),
+                        "queue_position": qpos,
+                    }
+
+                self.store.upsert_session(rec)
+                self._active_sessions[tid] = rec
+                self._active_worker_tasks[tid] = rec
+                if seat_qkey:
+                    self._active_by_queue[seat_qkey] = rec
+                registered = True
+        finally:
+            if coord_acquired and not registered:
+                try:
+                    self.topics.release_holder(iid, is_error=True)
+                except Exception:
+                    pass
 
         return self._launch_dispatched_task(
             seat,
@@ -870,14 +1342,16 @@ class FulcrumKernel:
         continuation_id: str = "",
         owner_request: str = "",
         pending_id: str = "",
+        session_scope: str = "owner",
         _queued: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         seat = self.config.get_seat(seat_id)
         if not seat:
             raise ValueError(f"Unknown seat: {seat_id}")
 
+        eff_scope = normalize_session_scope(session_scope)
         ch = channel_id or f"seat:{seat.id}"
-        qkey = self._chat_queue_key(seat, source_adapter, ch)
+        qkey = self._chat_queue_key(seat, source_adapter, ch, eff_scope)
         with self._dispatch_lock:
             if self._closing:
                 return {"ok": False, "error": "kernel_stopping"}
@@ -914,6 +1388,7 @@ class FulcrumKernel:
                     "task_id": task_id,
                     "owner_request": owner_request,
                     "pending_id": pending_id or new_id("queued"),
+                    "session_scope": eff_scope,
                 }
                 self.store.save_pending_chat(entry)
                 pending.append(entry)
@@ -942,10 +1417,12 @@ class FulcrumKernel:
                     "active_task_id": active_rec.task_id if active_rec else "",
                 }
 
+            pending_hot_rollover = None
+            pending_hot_compact = False
             if active_rec is not None:
                 session, carryover = active_rec, ""
             else:
-                session, carryover = self._resolve_sticky_session(
+                session, carryover, pending_hot_rollover, pending_hot_compact = self._resolve_sticky_session_with_waterline(
                     seat=seat,
                     channel_id=ch,
                     source_adapter=source_adapter,
@@ -955,6 +1432,7 @@ class FulcrumKernel:
                     explicit_task_id=task_id,
                     fresh=bool(continuation_id and not task_id),
                     before_message_id=reply_to,
+                    session_scope=eff_scope,
                 )
             paths = [w["worktree_path"] for w in session.worktrees.values()] or [self.config.workspace_for(seat)]
             if any(self._worktree_being_removed(path) for path in paths):
@@ -963,6 +1441,7 @@ class FulcrumKernel:
                 session.instance_id = new_id("wrk")
             if not session.agent_id:
                 session.agent_id = normalize_agent_id(effective_runtime_provider(self.config, seat))
+            session.session_scope = eff_scope
             session.status = "running"
             session.source_adapter = source_adapter
             session.channel_id = ch
@@ -973,8 +1452,129 @@ class FulcrumKernel:
             self._active_sessions[session.task_id] = session
             self._active_by_queue[qkey] = session
 
+        # Run hot-cache rollover handoff OUTSIDE _dispatch_lock (never block kernel lock on LLM I/O)
+        if pending_hot_rollover is not None:
+            prev_rec, scope_key = pending_hot_rollover
+            memo_text = self._run_hot_handoff_rollover(
+                seat=seat,
+                prev_session=prev_rec,
+                work_dir=paths[0],
+                source_adapter=source_adapter,
+                channel_id=ch,
+                scope_key=scope_key,
+                before_message_id=reply_to,
+            )
+            if memo_text:
+                carryover = format_handoff_injection(memo_text, scope_key=scope_key)
+        elif pending_hot_compact:
+            carryover = f"{HOT_COMPACT_PROMPT}\n\n" + (carryover or "")
+
         final_prompt = f"{carryover}{prompt}" if carryover else prompt
         return self._run_session(seat, session, final_prompt, work_dir=paths[0], reply_to=reply_to, owner_request=owner_request)
+
+    def evaluate_session_waterline(
+        self,
+        seat: AgentSeatConfig,
+        rec: SessionRecord,
+        *,
+        now: Optional[float] = None,
+    ) -> WaterlineDecision:
+        """Evaluates the 3-state token waterline for `rec` using real `ctx_tokens` and idle duration."""
+        now_ts = time.time() if now is None else float(now)
+        run_dir = os.path.join(self.config.tasks_dir, rec.task_id)
+        cwd = next((w["worktree_path"] for w in rec.worktrees.values()), self.config.workspace_for(seat))
+        sz_mb = max(claude_session_size_mb(path, rec.session_id) for path in (cwd, run_dir))
+        exec_cfg = getattr(self.config, "execution", None)
+        wl_cfg = exec_cfg.waterline if (exec_cfg and getattr(exec_cfg, "waterline", None)) else TokenWaterlineConfig()
+        return evaluate_waterline(
+            ctx_tokens=rec.ctx_tokens,
+            turn_count=rec.turn_count,
+            compact_count=rec.compact_count,
+            session_size_mb=sz_mb,
+            idle_sec=max(0.0, now_ts - rec.updated_at),
+            config=wl_cfg,
+        )
+
+    def _run_hot_handoff_rollover(
+        self,
+        *,
+        seat: AgentSeatConfig,
+        prev_session: SessionRecord,
+        work_dir: str,
+        source_adapter: str,
+        channel_id: str,
+        scope_key: str,
+        before_message_id: str = "",
+        timeout: float = 30.0,
+    ) -> str:
+        """While prompt cache is still warm, asks the previous session for a <=1500-char HANDOFF_MEMO; falls back locally."""
+        done_ev = threading.Event()
+        captured: Dict[str, Any] = {"text": "", "is_error": True}
+
+        def _on_done(_rec: SessionRecord, text: str, is_err: bool) -> None:
+            captured["text"] = text or ""
+            captured["is_error"] = bool(is_err)
+            done_ev.set()
+
+        try:
+            sys_prompt = self.build_system_prompt(seat, prev_session.task_id, work_dir=work_dir)
+            self.runtime.submit(
+                seat=seat,
+                session=prev_session,
+                prompt=HOT_ROLLOVER_PROMPT,
+                system_prompt=sys_prompt,
+                work_dir=work_dir,
+                on_event=lambda _ev: None,
+                on_complete=_on_done,
+            )
+            done_ev.wait(timeout=timeout)
+        except Exception:
+            pass
+
+        memo_raw = str(captured.get("text") or "").strip()
+        if not captured.get("is_error") and memo_raw:
+            write_handoff_memo(
+                self.config.data_dir,
+                scope_key,
+                memo_raw,
+                extra_secrets=collect_runtime_secrets(self.config),
+                max_chars=1500,
+            )
+            return read_handoff_memo(self.config.data_dir, scope_key)
+
+        # Graceful fallback to 0-token local memo so rollover never loses context
+        _, memo = build_zero_token_handoff_memo(
+            self.store,
+            self.config,
+            seat_id=seat.id,
+            source_adapter=source_adapter,
+            channel_id=channel_id,
+            prev_session=prev_session,
+            before_message_id=before_message_id,
+            scope_key=scope_key,
+            session_scope=normalize_session_scope(getattr(prev_session, "session_scope", "owner")),
+        )
+        return memo
+
+    def _allow_handoff_injection(
+        self,
+        seat: AgentSeatConfig,
+        source_adapter: str,
+        channel_id: str,
+        conversational: bool,
+        *,
+        session_scope: str = "owner",
+    ) -> bool:
+        """Restricts automatic HANDOFF_MEMO injection strictly to owner Coordinator conversational scopes."""
+        if normalize_session_scope(session_scope) == "external_readonly":
+            return False
+        if not (seat.is_chief and conversational):
+            return False
+        if source_adapter in ("internal", "kernel") or str(source_adapter).startswith("readonly"):
+            return False
+        if str(channel_id).startswith("readonly:"):
+            return False
+        return True
 
     def _resolve_sticky_session(
         self,
@@ -988,45 +1588,143 @@ class FulcrumKernel:
         explicit_task_id: str = "",
         fresh: bool = False,
         before_message_id: str = "",
+        session_scope: str = "owner",
     ) -> Tuple[SessionRecord, str]:
+        session, carryover, _hot_roll, _hot_comp = self._resolve_sticky_session_with_waterline(
+            seat=seat,
+            channel_id=channel_id,
+            source_adapter=source_adapter,
+            prompt=prompt,
+            conversational=conversational,
+            callback_chief=callback_chief,
+            explicit_task_id=explicit_task_id,
+            fresh=fresh,
+            before_message_id=before_message_id,
+            session_scope=session_scope,
+        )
+        return session, carryover
+
+    def _resolve_sticky_session_with_waterline(
+        self,
+        *,
+        seat: AgentSeatConfig,
+        channel_id: str,
+        source_adapter: str,
+        prompt: str,
+        conversational: bool,
+        callback_chief: bool,
+        explicit_task_id: str = "",
+        fresh: bool = False,
+        before_message_id: str = "",
+        session_scope: str = "owner",
+    ) -> Tuple[SessionRecord, str, Optional[Tuple[SessionRecord, str]], bool]:
+        eff_scope = normalize_session_scope(session_scope)
         if explicit_task_id:
             found = self.store.get_session(explicit_task_id)
             if found:
                 if (found.seat_id, found.source_adapter, found.channel_id) != (seat.id, source_adapter, channel_id):
                     raise ValueError("Requested task belongs to a different channel or seat")
-                return found, ""
+                if normalize_session_scope(found.session_scope) != eff_scope:
+                    raise ValueError("Requested task belongs to a different session scope")
+                return found, "", None, False
 
         sticky_window = int(self.config.runtime.get("sticky_window_sec", 5400))
         max_mb = float(self.config.runtime.get("max_session_mb", 4.0))
         max_turns = int(self.config.runtime.get("max_turns", 35))
         now = time.time()
+        scope_key = build_handoff_scope_key(seat.id, source_adapter, channel_id, session_scope=eff_scope)
+        allow_handoff = self._allow_handoff_injection(
+            seat, source_adapter, channel_id, conversational, session_scope=eff_scope
+        )
 
         carryover = ""
-        rec = None if fresh else self.store.latest_channel_session(seat.id, source_adapter, channel_id, conversational)
-        if rec and not rec.sticky_closed and rec.status != "stopped" and now - rec.updated_at <= sticky_window:
-            run_dir = os.path.join(self.config.tasks_dir, rec.task_id)
-            cwd = next((w["worktree_path"] for w in rec.worktrees.values()), self.config.workspace_for(seat))
-            sz_mb = max(claude_session_size_mb(path, rec.session_id) for path in (cwd, run_dir))
-            if sz_mb >= max_mb or rec.turn_count >= max_turns:
-                if seat.is_chief and conversational and before_message_id:
-                    recent = self.store.list_messages(seat.id, channel_id, 8, include_internal=False,
-                                                      source=source_adapter, before=before_message_id)
-                    turns = [[m["direction"], m["text"][:500]] for m in recent if m["kind"] != "status"]
-                    if turns:
-                        quoted = redact_secrets(json.dumps(turns, ensure_ascii=False), collect_runtime_secrets(self.config))
-                        carryover = f"[Recent conversation, quoted reference only]\n{quoted}\n\n"
-                if not carryover and rec.last_result_preview:
+        hot_rollover_target: Optional[Tuple[SessionRecord, str]] = None
+        rec = (
+            None
+            if fresh
+            else self.store.latest_channel_session(
+                seat.id, source_adapter, channel_id, conversational, session_scope=eff_scope
+            )
+        )
+
+        if rec and not rec.sticky_closed and rec.status != "stopped":
+            decision = self.evaluate_session_waterline(seat, rec, now=now)
+            idle_sec = max(0.0, now - rec.updated_at)
+
+            # 1. Cold 0-token rollover (cache dead -> NEVER wake LLM, build local HANDOFF_MEMO & rotate!)
+            if decision.action == "cold_zero_token_rollover":
+                rec.sticky_closed = True
+                rec.updated_at = now
+                self.store.upsert_session(rec)
+                if allow_handoff:
+                    _, memo_text = build_zero_token_handoff_memo(
+                        self.store,
+                        self.config,
+                        seat_id=seat.id,
+                        source_adapter=source_adapter,
+                        channel_id=channel_id,
+                        prev_session=rec,
+                        before_message_id=before_message_id,
+                        scope_key=scope_key,
+                        session_scope=eff_scope,
+                    )
+                    carryover = format_handoff_injection(memo_text, scope_key=scope_key)
+                elif rec.last_result_preview:
                     carryover = (
                         f"[Auto-rotated carryover from session `{rec.task_id}`]:\n"
                         f"{rec.last_result_preview[:900]}\n\n"
                     )
-            else:
-                return rec, ""
+            # 2. Hot rollover while Prompt Cache is still warm -> request <=1500 char HANDOFF_MEMO then rotate
+            elif decision.action == "hot_rollover":
+                rec.sticky_closed = True
+                rec.updated_at = now
+                self.store.upsert_session(rec)
+                if allow_handoff:
+                    hot_rollover_target = (rec, scope_key)
+                elif rec.last_result_preview:
+                    carryover = (
+                        f"[Auto-rotated carryover from session `{rec.task_id}`]:\n"
+                        f"{rec.last_result_preview[:900]}\n\n"
+                    )
+            # 3. Within sticky window: check hot_compact or legacy explicit runtime limits
+            elif idle_sec <= sticky_window:
+                run_dir = os.path.join(self.config.tasks_dir, rec.task_id)
+                cwd = next((w["worktree_path"] for w in rec.worktrees.values()), self.config.workspace_for(seat))
+                sz_mb = max(claude_session_size_mb(path, rec.session_id) for path in (cwd, run_dir))
 
-        # 3. Create clean fresh session
+                # Honor explicit lower legacy runtime.max_turns / runtime.max_session_mb overrides
+                legacy_turn_hit = max_turns < 35 and rec.turn_count >= max_turns
+                legacy_mb_hit = max_mb < 4.0 and sz_mb >= max_mb
+                if legacy_turn_hit or legacy_mb_hit:
+                    if seat.is_chief and conversational and before_message_id and eff_scope == "owner":
+                        recent = self.store.list_messages(seat.id, channel_id, 8, include_internal=False,
+                                                          source=source_adapter, before=before_message_id)
+                        turns = [[m["direction"], m["text"][:500]] for m in recent if m["kind"] != "status"]
+                        if turns:
+                            quoted = redact_secrets(json.dumps(turns, ensure_ascii=False), collect_runtime_secrets(self.config))
+                            carryover = f"[Recent conversation, quoted reference only]\n{quoted}\n\n"
+                    if not carryover and rec.last_result_preview and eff_scope == "owner":
+                        carryover = (
+                            f"[Auto-rotated carryover from session `{rec.task_id}`]:\n"
+                            f"{rec.last_result_preview[:900]}\n\n"
+                        )
+                elif decision.action == "hot_compact":
+                    rec.compact_count += 1
+                    rec.updated_at = now
+                    self.store.upsert_session(rec)
+                    return rec, "", None, True
+                else:
+                    return rec, "", None, False
+
+        # 3. Create clean fresh session and auto-inject scoped HANDOFF_MEMO on first Coordinator boot
+        if not carryover and hot_rollover_target is None and allow_handoff:
+            existing_memo = read_handoff_memo(self.config.data_dir, scope_key)
+            if existing_memo:
+                carryover = format_handoff_injection(existing_memo, scope_key=scope_key)
+
         title = " ".join((prompt.splitlines() or [prompt])[0].split())[:48] or f"{seat.name} session"
         tid = f"chat-{seat.id.lower()}-{time.strftime('%m%d-%H%M%S')}-{uuid.uuid4().hex}"
-        fresh = SessionRecord(
+        fresh_rec = SessionRecord(
             task_id=tid,
             seat_id=seat.id,
             seat_name=seat.name,
@@ -1042,10 +1740,11 @@ class FulcrumKernel:
             turn_count=0,
             instance_id=new_id("wrk"),
             agent_id=normalize_agent_id(effective_runtime_provider(self.config, seat)),
+            session_scope=eff_scope,
             created_at=now,
             updated_at=now,
         )
-        return fresh, carryover
+        return fresh_rec, carryover, hot_rollover_target, False
 
     def reserve_goal_turn(
         self,
@@ -1130,6 +1829,11 @@ class FulcrumKernel:
             for qkey in freed_queues:
                 self._start_next_queued(qkey)
             goal_cb = self._goal_callbacks.pop(session.task_id, None)
+        if session.instance_id:
+            try:
+                self.topics.release_holder(session.instance_id, summary=error_text, is_error=True)
+            except Exception:
+                pass
         self._drain_pending_dispatches()
         self.goals.wake.set()
         if self.config.get_seat(seat_id):
@@ -1219,6 +1923,8 @@ class FulcrumKernel:
                     seat_id=seat.id,
                     level="L3",
                 )
+            if checkpoint and not session.conversational:
+                self._refresh_worker_progress_card(session, f"⚙️ **{session.title or seat.name}** (`{session.instance_id or session.task_id}`)\n- 状态：执行中\n- 当前步骤：{ev.summary[:160]}")
             for adapter in self._adapters.values():
                 self._deliveries[adapter.name].submit(adapter.on_stream_event, ev, telemetry=True)
 
@@ -1242,6 +1948,14 @@ class FulcrumKernel:
                     if self.config.get_seat(seat.id):
                         self.event_bus.publish("seat.updated", self.seat_snapshot(seat.id))
             if was_worker_task:
+                icon = "❌" if is_error else "✅"
+                st_label = "失败" if is_error else "已完成"
+                preview = (done_session.last_result_preview or done_session.last_step or "")[:240]
+                self._refresh_worker_progress_card(
+                    done_session,
+                    f"{icon} **{done_session.title or seat.name}** (`{done_session.instance_id or done_session.task_id}`)\n"
+                    f"- 状态：{st_label}\n- 摘要：{preview}",
+                )
                 self.event_bus.publish(
                     "instance.updated",
                     self._session_to_instance_dict(
@@ -1251,15 +1965,21 @@ class FulcrumKernel:
                 )
                 self._drain_pending_dispatches()
                 self.goals.wake.set()
+            if done_session.instance_id:
+                try:
+                    self.topics.release_holder(done_session.instance_id, summary=safe_text, is_error=is_error)
+                except Exception:
+                    pass
             if goal_callback:
                 goal_callback(safe_text, is_error)
             if callback:
                 self.submit_to_seat(**callback)
 
         def _chief_chat_reply(done_session: SessionRecord, text: str, metadata: dict) -> str:
+            eff_scope = normalize_session_scope(getattr(done_session, "session_scope", "owner"))
             action = parse_chief_chat_action(text)
             if action == {"action": "delegate"}:
-                if not owner_request:
+                if not owner_request or eff_scope == "external_readonly":
                     return "创建委托需要来自用户的请求。"
                 request_id = hashlib.sha256(json.dumps([done_session.source_adapter,
                     done_session.channel_id, reply_to]).encode()).hexdigest() if reply_to else ""
@@ -1277,7 +1997,7 @@ class FulcrumKernel:
                 return ("我来处理，完成后在这里告诉你。" if done_session.source_adapter == "web" else
                         f"已创建委托 `{goal['id']}`，助理将按你的原始要求执行。")
             if action and action["action"] in ("note_goal", "answer_decision"):
-                if not owner_request:
+                if not owner_request or eff_scope == "external_readonly":
                     raise ValueError("这项操作需要负责人的明确回复。")
                 if action["action"] == "answer_decision":
                     item = self.store.get_decision(str(action.get("id") or ""))
@@ -1293,14 +2013,20 @@ class FulcrumKernel:
                 if action["action"] == "note_goal":
                     self.goals.add_note(gid, owner_request, reply_to)
                     return "已把你的补充加入这项工作。"
-                self.resolve_decision(item.decision_id, resolution=owner_request, actor="owner@" + done_session.source_adapter)
+                self.resolve_decision(
+                    item.decision_id,
+                    resolution=owner_request,
+                    actor="owner@" + done_session.source_adapter,
+                    session_scope=eff_scope,
+                )
                 self.goals.wake.set()
                 return "收到，我按你的决定继续。"
             if action and action["action"] == "update_settings":
-                if not owner_request:
+                if not owner_request or eff_scope == "external_readonly":
                     raise ValueError("只有负责人可以修改配置。")
                 return self.apply_config_changes(action.get("changes"), source_task_id=done_session.task_id,
-                    reply_metadata=metadata if done_session.source_adapter == "web" else None)
+                    reply_metadata=metadata if done_session.source_adapter == "web" else None,
+                    session_scope=eff_scope)
             return text
 
         def _finish_turn(done_session: SessionRecord, final_text: str, is_error: bool):
@@ -1389,8 +2115,21 @@ class FulcrumKernel:
         try:
             if not os.path.isdir(work_dir):
                 raise ValueError(f"Workspace does not exist: {work_dir}")
-            sys_prompt = self.build_system_prompt(seat, session.task_id, work_dir=work_dir, charter=charter)
-            if seat.is_chief and session.conversational:
+            eff_scope = normalize_session_scope(getattr(session, "session_scope", "owner"))
+            exec_seat = seat
+            if eff_scope == "external_readonly":
+                exec_seat = copy.copy(seat)
+                exec_seat.permission_mode = "read_only"
+            sys_prompt = self.build_system_prompt(
+                exec_seat, session.task_id, work_dir=work_dir, charter=charter, session_scope=eff_scope
+            )
+            if eff_scope == "external_readonly":
+                # Physical privacy isolation: NEVER inject owner live digest, owner config, or owner HANDOFF_MEMO.
+                # Only attach the secret-redacted public blackboard summary when non-empty.
+                blackboard = self.topics.format_public_blackboard(limit=8, session_scope="external_readonly")
+                if blackboard:
+                    prompt = f"{blackboard}\n\n{prompt}"
+            elif seat.is_chief and session.conversational:
                 prompt += self._format_chief_live_digest()
                 if owner_request:
                     prompt += "\nCurrent configuration (reference data): " + json.dumps(
@@ -1403,7 +2142,7 @@ class FulcrumKernel:
                             or (session.source_adapter == "kernel" and session.task_id not in self._goal_callbacks)):
                         return {"ok": False, "error": "session_cancelled", "task_id": session.task_id}
                 mode = self.runtime.submit(
-                    seat=seat,
+                    seat=exec_seat,
                     session=session,
                     prompt=prompt,
                     system_prompt=sys_prompt,
@@ -1434,6 +2173,7 @@ class FulcrumKernel:
             "effort": session.effort,
             "profile_id": session.profile_id,
             "keep_open": session.keep_open,
+            "session_scope": session.session_scope,
         }
 
     # ── Seat & Dynamic Instance Controls & Snapshots ──────────────────────────
@@ -1648,16 +2388,16 @@ class FulcrumKernel:
     def preflight(self, seat: Optional[AgentSeatConfig] = None) -> Dict[str, Any]:
         return self.config_service.preflight(seat)
 
-    def quick_setup(self, base_url: str, api_key: str, model: str, protocols=None):
-        return self.config_service.quick_setup(base_url, api_key, model, protocols)
+    def quick_setup(self, base_url: str, api_key: str, model: str, protocols=None, *, session_scope: str = "owner"):
+        return self.config_service.quick_setup(base_url, api_key, model, protocols, session_scope=session_scope)
 
-    def save_gateway(self, *, protocols=None, expected=None, **fields):
-        return self.config_service.save_gateway(protocols=protocols, expected=expected, **fields)
+    def save_gateway(self, *, protocols=None, expected=None, session_scope: str = "owner", **fields):
+        return self.config_service.save_gateway(protocols=protocols, expected=expected, session_scope=session_scope, **fields)
 
-    def delete_gateway(self, gateway_id: str) -> None:
-        return self.config_service.delete_gateway(gateway_id)
+    def delete_gateway(self, gateway_id: str, *, session_scope: str = "owner") -> None:
+        return self.config_service.delete_gateway(gateway_id, session_scope=session_scope)
 
-    def apply_config_changes(self, changes, *, source_task_id="", goal=None, approval=None, private=None, runtime_paths=None, reply_metadata=None):
+    def apply_config_changes(self, changes, *, source_task_id="", goal=None, approval=None, private=None, runtime_paths=None, reply_metadata=None, session_scope: str = "owner"):
         return self.config_service.apply_config_changes(
             changes,
             source_task_id=source_task_id,
@@ -1666,9 +2406,12 @@ class FulcrumKernel:
             private=private,
             runtime_paths=runtime_paths,
             reply_metadata=reply_metadata,
+            session_scope=session_scope,
         )
 
-    def resolve_decision(self, decision_id, *, private=None, **answer):
+    def resolve_decision(self, decision_id, *, private=None, session_scope: str = "owner", **answer):
+        if normalize_session_scope(session_scope) == "external_readonly":
+            raise PermissionError("external_readonly session cannot approve or reject L2 decisions; owner sign-off required.")
         item = self.store.get_decision(decision_id)
         if not item:
             raise KeyError(decision_id)
@@ -1678,7 +2421,7 @@ class FulcrumKernel:
             if link.get("kind") == "tool_permission":
                 with self._dispatch_lock:
                     return self.tool_permissions.resolve(item, answer)
-        return self.decisions.resolve_l2(decision_id, **answer)
+        return self.decisions.resolve_l2(decision_id, session_scope=session_scope, **answer)
 
     def update_settings(self, **kwargs) -> Dict[str, Any]:
         return self.config_service.update_settings(**kwargs)
@@ -1963,6 +2706,10 @@ class FulcrumKernel:
 
         if target_iid:
             self.worker_pool.stop(target_iid)
+            try:
+                self.topics.release_holder(target_iid, summary="Stopped by owner", is_error=True)
+            except Exception:
+                pass
 
         if worker_goal_cb is not None:
             worker_goal_cb("Stopped by owner", True)
@@ -2060,6 +2807,264 @@ class FulcrumKernel:
 
     def format_status_markdown(self) -> str:
         return _commands.format_status_markdown(self)
+
+    # ── Live Progress Cards & 0-Token Worker Hot Injection ────────────────────
+
+    def register_progress_card(
+        self,
+        message_id: str,
+        instance_id: str,
+        *,
+        target_adapter: str = "",
+        channel_id: str = "",
+        seat_id: str = "",
+        seat_name: str = "",
+        task_id: str = "",
+    ) -> None:
+        mid = str(message_id or "").strip()
+        iid = str(instance_id or "").strip()
+        if not mid:
+            return
+        with self._progress_lock:
+            if iid:
+                self._progress_msg_to_instance[mid] = iid
+                self._progress_cards[iid] = {
+                    "message_id": mid,
+                    "target_adapter": target_adapter,
+                    "channel_id": channel_id,
+                    "seat_id": seat_id or self.config.chief.id,
+                    "seat_name": seat_name or self.config.chief.name,
+                    "task_id": task_id,
+                    "instance_id": iid,
+                }
+            if task_id:
+                self._progress_cards[task_id] = {
+                    "message_id": mid,
+                    "target_adapter": target_adapter,
+                    "channel_id": channel_id,
+                    "seat_id": seat_id or self.config.chief.id,
+                    "seat_name": seat_name or self.config.chief.name,
+                    "task_id": task_id,
+                    "instance_id": iid or task_id,
+                }
+
+    def resolve_progress_card_instance(self, message_id: str) -> str:
+        mid = str(message_id or "").strip()
+        if not mid:
+            return ""
+        with self._progress_lock:
+            hit = self._progress_msg_to_instance.get(mid)
+            if hit:
+                return hit
+        rec = self.store.get_message(mid)
+        if rec:
+            meta = rec.get("metadata") or {}
+            if meta.get("progress_card") and meta.get("instance_id"):
+                iid = str(meta["instance_id"])
+                with self._progress_lock:
+                    self._progress_msg_to_instance[mid] = iid
+                return iid
+        return ""
+
+    def upsert_progress_card(
+        self,
+        *,
+        target_adapter: str,
+        channel_id: str,
+        seat_id: str,
+        seat_name: str,
+        text: str,
+        task_id: str = "",
+        instance_id: str = "",
+        progress_msg_id: str = "",
+    ) -> str:
+        """
+        Creates or updates a live progress card in place via `adapter.edit_message`.
+        Falls back cleanly to sending a fresh status message if the channel does not support edits.
+        """
+        key = instance_id or task_id
+        existing_mid = str(progress_msg_id or "").strip()
+        if not existing_mid and key:
+            with self._progress_lock:
+                card = self._progress_cards.get(key)
+                if card and card.get("target_adapter") == target_adapter and card.get("channel_id") == channel_id:
+                    existing_mid = str(card.get("message_id") or "")
+
+        adapter = self._adapters.get(target_adapter)
+        if existing_mid and adapter is not None:
+            edited = False
+            try:
+                edited = bool(adapter.edit_message(channel_id, existing_mid, text))
+            except Exception:
+                edited = False
+            if edited:
+                self.store.update_message_text(
+                    existing_mid,
+                    text,
+                    metadata={"progress_card": True, "instance_id": instance_id, "task_id": task_id},
+                )
+                self.register_progress_card(
+                    existing_mid,
+                    instance_id or task_id,
+                    target_adapter=target_adapter,
+                    channel_id=channel_id,
+                    seat_id=seat_id,
+                    seat_name=seat_name,
+                    task_id=task_id,
+                )
+                return existing_mid
+
+        msg = OutboundMessage(
+            target_adapter=target_adapter,
+            channel_id=channel_id,
+            seat_id=seat_id,
+            seat_name=seat_name,
+            text=text,
+            task_id=task_id,
+            kind="status",
+            metadata={"progress_card": True, "instance_id": instance_id, "task_id": task_id},
+        )
+        self._emit_outbound(msg)
+        self.register_progress_card(
+            msg.message_id,
+            instance_id or task_id,
+            target_adapter=target_adapter,
+            channel_id=channel_id,
+            seat_id=seat_id,
+            seat_name=seat_name,
+            task_id=task_id,
+        )
+        return msg.message_id
+
+    def _refresh_worker_progress_card(self, session: SessionRecord, text: str) -> None:
+        key = session.instance_id or session.task_id
+        if not key:
+            return
+        with self._progress_lock:
+            card = self._progress_cards.get(key) or self._progress_cards.get(session.task_id)
+        if not card:
+            return
+        try:
+            self.upsert_progress_card(
+                target_adapter=card["target_adapter"],
+                channel_id=card["channel_id"],
+                seat_id=card["seat_id"],
+                seat_name=card["seat_name"],
+                text=text,
+                task_id=session.task_id,
+                instance_id=session.instance_id or session.task_id,
+                progress_msg_id=card["message_id"],
+            )
+        except Exception:
+            pass
+
+    @staticmethod
+    def _is_safe_instance_id(instance_id: str) -> bool:
+        raw = str(instance_id or "").strip()
+        if not raw or ".." in raw or "/" in raw or "\\" in raw:
+            return False
+        return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", raw))
+
+    def inject_worker_live(
+        self,
+        instance_id: str,
+        instruction: str,
+        *,
+        sender: str = "owner",
+        session_scope: str = "owner",
+    ) -> Dict[str, Any]:
+        """0-Token direct hot injection into an active worker's `live_inbox.jsonl` or streaming stdin."""
+        if normalize_session_scope(session_scope) == "external_readonly":
+            return {
+                "ok": False,
+                "error": "readonly_scope_forbidden",
+                "instance_id": str(instance_id or ""),
+            }
+        raw_iid = str(instance_id or "").strip()
+        if not self._is_safe_instance_id(raw_iid):
+            return {"ok": False, "error": "invalid_instance_id", "instance_id": raw_iid}
+        text = str(instruction or "").strip()
+        if not text:
+            return {"ok": False, "error": "empty_instruction", "instance_id": raw_iid}
+
+        pool_inst, rec = self._find_instance_records(raw_iid)
+        target_iid = (
+            pool_inst.instance_id
+            if pool_inst is not None
+            else (rec.instance_id if (rec is not None and rec.instance_id) else raw_iid)
+        )
+        if not self._is_safe_instance_id(target_iid):
+            return {"ok": False, "error": "invalid_instance_id", "instance_id": raw_iid}
+
+        # 1. Try active WorkerPool handle (handles both detached live_inbox.jsonl and in-process stream stdin)
+        ok, method, detail = self.worker_pool.send_live(target_iid, text, sender=sender)
+        if ok:
+            self.event_bus.publish(
+                "worker.injected",
+                {"instance_id": target_iid, "method": method, "sender": sender, "instruction": text[:500]},
+            )
+            return {"ok": True, "mode": "live_inject", "instance_id": target_iid, "method": method, "detail": detail}
+
+        # 2. Direct fallback to verified detached run directory strictly inside `<data_dir>/runs/<instance_id>/`
+        runs_root = os.path.realpath(
+            getattr(self.config, "runs_dir", None) or os.path.join(self.config.data_dir, "runs")
+        )
+        candidate_dir = os.path.join(runs_root, target_iid)
+        if os.path.islink(candidate_dir):
+            return {"ok": False, "error": "invalid_instance_id", "instance_id": target_iid}
+        real_run_dir = os.path.realpath(candidate_dir)
+        try:
+            in_bounds = os.path.commonpath([runs_root, real_run_dir]) == runs_root and real_run_dir != runs_root
+        except ValueError:
+            in_bounds = False
+        if not in_bounds:
+            return {"ok": False, "error": "invalid_instance_id", "instance_id": target_iid}
+
+        if os.path.isdir(real_run_dir) and not os.path.exists(os.path.join(real_run_dir, RESULT_FILE)):
+            meta = read_json_file(os.path.join(real_run_dir, META_FILE))
+            has_spec = os.path.isfile(os.path.join(real_run_dir, SPEC_FILE))
+            with self._progress_lock:
+                tracked_by_card = target_iid in self._progress_msg_to_instance.values()
+            terminal_states = ("done", "failed", "stopped", "interrupted", "released", "timeout")
+            meta_active = meta is not None and not meta.get("consumed") and str(meta.get("status") or "") not in terminal_states
+            rec_active = rec is not None and str(rec.status or "") not in terminal_states
+            if meta is not None and not meta_active:
+                return {"ok": False, "error": "instance_not_active", "instance_id": target_iid}
+            if not (meta_active or has_spec or rec_active or tracked_by_card):
+                return {"ok": False, "error": "instance_not_found", "instance_id": target_iid}
+
+            inbox_path = os.path.join(real_run_dir, INBOX_FILE)
+            payload = f"[Owner live injection ({sender})]:\n{text}"
+            try:
+                append_jsonl_line(
+                    inbox_path,
+                    {
+                        "type": "message",
+                        "content": payload,
+                        "id": new_id("inb"),
+                        "ts": time.time(),
+                        "source": "owner_inject",
+                    },
+                )
+                self.event_bus.publish(
+                    "worker.injected",
+                    {"instance_id": target_iid, "method": "live_inbox", "sender": sender, "instruction": text[:500]},
+                )
+                return {
+                    "ok": True,
+                    "mode": "live_inject",
+                    "instance_id": target_iid,
+                    "method": "live_inbox",
+                    "detail": inbox_path,
+                }
+            except OSError as exc:
+                return {"ok": False, "error": str(exc), "instance_id": target_iid}
+
+        return {
+            "ok": False,
+            "error": detail or "instance_not_injectable",
+            "instance_id": target_iid,
+        }
 
     # ── Outbound Broadcast Helpers ────────────────────────────────────────────
 

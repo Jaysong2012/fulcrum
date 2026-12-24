@@ -340,7 +340,8 @@ def prepare_changes(cfg, changes, private=None):
         restart |= path.startswith(("adapters.", "data_dir")) or path == "fleet.chief.id"
         needs_auth |= (restart or secret_field(path) or path.startswith("gateways.pool") and not path.endswith((".model", ".label"))
                        or ".extra_env." in path or path.endswith(("_bin", ".bin", ".extra_args", "system_prompt_file"))
-                       or path == "worktrees_root" or path.endswith("permission_mode") or path.endswith("l3_guardrails"))
+                       or path == "worktrees_root" or path.endswith("permission_mode") or path.endswith("l3_guardrails")
+                       or path == "execution.multi_identity_enabled")
     if len(doc["fleet"]["workers"]) > 8 or not doc["gateways"]["pool"]:
         raise ValueError("最多支持 8 个工作席位，网关池至少保留一个条目。")
     exec_doc = doc.get("execution") or {}
@@ -348,6 +349,10 @@ def prepare_changes(cfg, changes, private=None):
         raise ValueError("execution.max_concurrent_workers 必须是 1 至 32 的整数。")
     if int(exec_doc.get("idle_warm_sec", 0)) < 0:
         raise ValueError("execution.idle_warm_sec 不能为负数。")
+    if int(exec_doc.get("worker_idle_timeout_sec", 900)) < 1:
+        raise ValueError("execution.worker_idle_timeout_sec 必须大于等于 1。")
+    if int(exec_doc.get("worker_max_wall_sec", 3600)) < 1:
+        raise ValueError("execution.worker_max_wall_sec 必须大于等于 1。")
     after = config_from_dict(cfg.config_path, doc)
     if "native_cli" in after.runtime and not after.can_detect_native:
         doc["runtime"]["native_cli"] = []

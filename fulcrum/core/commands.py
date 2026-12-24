@@ -2,10 +2,44 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any, Dict, Optional
 
 from fulcrum.config import AgentSeatConfig
+from fulcrum.core.decision import parse_decision_options
+from fulcrum.core.guardrails import normalize_session_scope
 from fulcrum.core.types import InboundMessage, OutboundMessage
+
+_SHORTHAND_DECISION_RE = re.compile(r"^\s*#(\d+)\s+(.+?)\s*$", re.DOTALL)
+_REJECT_ACTION_RE = re.compile(r"^(?:拒绝|驳回|否决|reject|deny|no)(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
+_APPROVE_ACTION_RE = re.compile(r"^(?:批准|同意|通过|采纳|采用建议|approve|ok|yes)(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
+_READONLY_ALLOWED_COMMANDS = frozenset({
+    "/agents",
+    "/topics",
+})
+_OWNER_ONLY_QUERY_COMMANDS = frozenset({
+    "/status",
+    "/workers",
+    "/fleet",
+    "/eng",
+    "/goals",
+    "/todo",
+    "/decisions",
+    "/items",
+})
+_MUTATING_SLASH_COMMANDS = frozenset({
+    "/goal",
+    "/delegate",
+    "/inject",
+    "/approve",
+    "/resolve",
+    "/reject",
+    "/gateway",
+    "/stop",
+    "/new",
+    "/clear",
+    "/reset",
+})
 
 
 def format_goals_markdown(kernel: Any, limit: int = 10) -> str:
@@ -119,9 +153,150 @@ def format_status_markdown(kernel: Any) -> str:
         "",
         format_fleet_markdown(kernel),
         "",
-        "可用指令　`/goals` · `/goal <brief>` · `/todo` · `/approve <id>` · `/reject <id>` · `/status` · `/workers` · `/agents` · `/gateway` · `/stop` · `/new`",
+        "可用指令　`/goals` · `/goal <brief>` · `/items` · `/topics` · `/todo` · `/approve <id>` · `/reject <id>` · `/inject <instance_id> <指令>` · `/status` · `/workers` · `/agents` · `/gateway` · `/stop` · `/new`",
     ]
     return "\n".join(lines)
+
+
+def _try_react(kernel: Any, msg: InboundMessage, emoji: str) -> None:
+    adapter = kernel._adapters.get(msg.source)
+    if adapter is None:
+        return
+    try:
+        adapter.react_message(msg.channel_id, msg.message_id, emoji)
+    except Exception:
+        pass
+
+
+def try_handle_shorthand_decision(
+    kernel: Any, msg: InboundMessage, seat: AgentSeatConfig, text: str
+) -> Optional[Dict[str, Any]]:
+    """0-token `#N <choice_or_action>` fast-path sign-off for pending L2 decisions."""
+    m = _SHORTHAND_DECISION_RE.match(text or "")
+    if not m:
+        return None
+    eff_scope = (
+        "external_readonly"
+        if (not msg.is_owner or normalize_session_scope(getattr(msg, "session_scope", "owner")) == "external_readonly")
+        else "owner"
+    )
+    if eff_scope == "external_readonly":
+        reply = "⛔ 当前为 `external_readonly` 只读会话，无权直接签批 L2 决策，请交由负责人（owner）拍板。"
+        kernel._emit_outbound(
+            OutboundMessage(
+                target_adapter=msg.source,
+                channel_id=msg.channel_id,
+                seat_id=seat.id,
+                seat_name=seat.name,
+                text=reply,
+                reply_to=msg.message_id,
+                kind="status",
+            )
+        )
+        return {"ok": False, "mode": "command", "command": "#decision", "error": "readonly_scope_forbidden"}
+    short_no = int(m.group(1))
+    action_str = m.group(2).strip()
+    item = kernel.store.get_decision_by_short_no(short_no)
+    if not item:
+        reply = f"⚠️ 找不到编号 `#{short_no}` 的待决事项。"
+        kernel._emit_outbound(
+            OutboundMessage(
+                target_adapter=msg.source,
+                channel_id=msg.channel_id,
+                seat_id=seat.id,
+                seat_name=seat.name,
+                text=reply,
+                reply_to=msg.message_id,
+                kind="status",
+            )
+        )
+        return {"ok": False, "mode": "command", "command": "#decision", "error": "decision_not_found", "short_no": short_no}
+
+    if item.status != "pending":
+        reply = f"ℹ️ 决策 `#{short_no}` (`{item.decision_id}`) 已处理（当前状态：`{item.status}`）。"
+        kernel._emit_outbound(
+            OutboundMessage(
+                target_adapter=msg.source,
+                channel_id=msg.channel_id,
+                seat_id=seat.id,
+                seat_name=seat.name,
+                text=reply,
+                reply_to=msg.message_id,
+                kind="status",
+            )
+        )
+        return {"ok": False, "mode": "command", "command": "#decision", "error": "already_answered", "short_no": short_no}
+
+    is_reject = False
+    resolution = ""
+    rm = _REJECT_ACTION_RE.match(action_str)
+    if rm:
+        is_reject = True
+        resolution = (rm.group(1) or "").strip() or "负责人已拒绝。"
+    elif action_str.isdigit():
+        idx = int(action_str)
+        options = parse_decision_options(item)
+        if 1 <= idx <= len(options):
+            resolution = options[idx - 1]
+        else:
+            reply = f"⚠️ 决策 `#{short_no}` 仅提供 {len(options)} 个选项（请输入 `#{short_no} 1`..`{len(options)}` 或直接写明决议）。"
+            kernel._emit_outbound(
+                OutboundMessage(
+                    target_adapter=msg.source,
+                    channel_id=msg.channel_id,
+                    seat_id=seat.id,
+                    seat_name=seat.name,
+                    text=reply,
+                    reply_to=msg.message_id,
+                    kind="status",
+                )
+            )
+            return {"ok": False, "mode": "command", "command": "#decision", "error": "invalid_choice", "short_no": short_no}
+    else:
+        am = _APPROVE_ACTION_RE.match(action_str)
+        if am:
+            resolution = (am.group(1) or "").strip() or item.recommend or "负责人已批准。"
+        else:
+            resolution = action_str
+
+    try:
+        resolved = kernel.resolve_decision(
+            item.decision_id,
+            resolution=resolution,
+            status="rejected" if is_reject else "resolved",
+            actor=f"owner@{msg.source}",
+        )
+    except Exception as exc:
+        reply = f"⚠️ 签批 `#{short_no}` (`{item.decision_id}`) 失败：{exc}"
+        ok = False
+    else:
+        kernel.goals.wake.set()
+        _try_react(kernel, msg, "👎" if is_reject else "👍")
+        reply = (
+            f"{'已拒绝' if is_reject else '已批准'} **`#{short_no}`** (`{resolved.decision_id}`): "
+            f"{resolved.resolution}"
+        )
+        ok = True
+
+    kernel._emit_outbound(
+        OutboundMessage(
+            target_adapter=msg.source,
+            channel_id=msg.channel_id,
+            seat_id=seat.id,
+            seat_name=seat.name,
+            text=reply,
+            reply_to=msg.message_id,
+            kind="status",
+        )
+    )
+    return {
+        "ok": ok,
+        "mode": "command",
+        "command": "#decision",
+        "short_no": short_no,
+        "decision_id": item.decision_id,
+        "status": "rejected" if is_reject else "resolved",
+    }
 
 
 def try_handle_slash_command(
@@ -130,13 +305,41 @@ def try_handle_slash_command(
     parts = text.split()
     cmd = parts[0].lower()
     rest = text[len(parts[0]):].strip()
+    eff_scope = (
+        "external_readonly"
+        if (not msg.is_owner or normalize_session_scope(getattr(msg, "session_scope", "owner")) == "external_readonly")
+        else "owner"
+    )
+    if eff_scope == "external_readonly":
+        if cmd in _MUTATING_SLASH_COMMANDS or cmd in _OWNER_ONLY_QUERY_COMMANDS:
+            if cmd in _OWNER_ONLY_QUERY_COMMANDS:
+                reply = f"⛔ 当前为 `external_readonly` 只读会话，无权访问负责人私有状态命令 `{cmd}`。"
+            else:
+                reply = f"⛔ 当前为 `external_readonly` 只读会话，无权执行 `{cmd}`（仅负责人可审批决策、变更配置或控制执行）。"
+            kernel._emit_outbound(
+                OutboundMessage(
+                    target_adapter=msg.source,
+                    channel_id=msg.channel_id,
+                    seat_id=seat.id,
+                    seat_name=seat.name,
+                    text=reply,
+                    reply_to=msg.message_id,
+                    kind="status",
+                )
+            )
+            return {"ok": False, "mode": "command", "command": cmd, "seat_id": seat.id, "error": "readonly_scope_forbidden"}
+        if cmd not in _READONLY_ALLOWED_COMMANDS:
+            return None
 
     if cmd == "/status":
         reply = format_status_markdown(kernel)
     elif cmd in ("/workers", "/fleet", "/eng"):
         reply = format_fleet_markdown(kernel)
     elif cmd == "/agents":
-        reply = format_agents_markdown(kernel, probe=(rest.lower() == "probe"))
+        allow_probe = (rest.lower() == "probe") and (eff_scope == "owner")
+        reply = format_agents_markdown(kernel, probe=allow_probe)
+    elif cmd == "/topics":
+        reply = kernel.topics.format_topics_markdown(session_scope=eff_scope)
     elif cmd == "/goals":
         reply = format_goals_markdown(kernel)
     elif cmd in ("/goal", "/delegate"):
@@ -162,6 +365,28 @@ def try_handle_slash_command(
                 )
     elif cmd in ("/todo", "/decisions"):
         reply = kernel.decisions.format_todo_markdown()
+    elif cmd == "/items":
+        try:
+            reply = kernel.items.format_markdown(status=rest or None)
+        except Exception as exc:
+            reply = f"⚠️ 查询事项失败：{exc}"
+    elif cmd == "/inject":
+        sub_parts = rest.split(None, 1)
+        if len(sub_parts) < 2 or not sub_parts[1].strip():
+            reply = "⚠️ 用法　`/inject <instance_id> <指令>`"
+        else:
+            target_iid, instruction = sub_parts[0].strip(), sub_parts[1].strip()
+            inj = kernel.inject_worker_live(
+                target_iid,
+                instruction,
+                sender=f"owner@{msg.source}",
+                session_scope=eff_scope,
+            )
+            if inj.get("ok"):
+                _try_react(kernel, msg, "⚡")
+                reply = f"⚡ 已 0-Token 热注入到在途 Worker **`{inj['instance_id']}`**（方式：`{inj['method']}`）。"
+            else:
+                reply = f"⚠️ 热注入失败 `{target_iid}`：{inj.get('error', 'unknown')}"
     elif cmd in ("/approve", "/resolve", "/reject"):
         sub_parts = rest.split(None, 1)
         if not sub_parts:

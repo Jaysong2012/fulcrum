@@ -10,8 +10,10 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -35,15 +37,33 @@ from fulcrum.core.cli_adapters import (
     TurnOutcome,
     create_default_registry,
 )
+from fulcrum.core.detached_runner import (
+    CURSOR_FILE,
+    EVENTS_FILE,
+    INBOX_FILE,
+    META_FILE,
+    RESULT_FILE,
+    SECRETS_TMP_FILE,
+    SPEC_FILE,
+    append_jsonl_line,
+    atomic_write_json,
+    is_detached_runner_alive,
+    is_pid_alive,
+    read_json_file,
+    terminate_process_group,
+    unlink_transient_secrets,
+)
 from fulcrum.core.gateway import GatewayManager, is_gateway_failover_error
 from fulcrum.core.guardrails import (
     check_tool_invocation,
     collect_protected_paths,
     collect_runtime_secrets,
     normalize_permission_mode,
+    normalize_session_scope,
     redact_secrets,
 )
 from fulcrum.core.types import SessionRecord, StreamEvent, new_id
+from fulcrum.core.waterline import estimate_tokens, extract_usage_from_event
 
 
 @contextmanager
@@ -436,20 +456,23 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
         on_complete: Callable[[SessionRecord, str, bool], None],
         previous_handle: Optional[_LiveHandle] = None,
     ) -> None:
-        perm_mode = effective_permission_mode(self.config, seat)
+        norm_scope = normalize_session_scope(getattr(session, "session_scope", "owner"))
+        is_ext_ro = norm_scope == "external_readonly"
+        perm_mode = "read_only" if is_ext_ro else effective_permission_mode(self.config, seat)
         # Retries and resumed turns share transcripts but each live process owns its hook/settings.
         settings_dir = tempfile.TemporaryDirectory(prefix="settings-", dir=run_dir)
         try:
             gw_slot, gw_model, settings_path, proc_env = self.gateway.materialize_runtime(
                 settings_dir.name, preferred_slot=seat.gateway_id, permission_mode=perm_mode,
-                readable_reports=self.config.reports_dir if seat.is_chief else ""
+                readable_reports="" if is_ext_ro else (self.config.reports_dir if seat.is_chief else ""),
+                session_scope=norm_scope,
             )
         except Exception:
             settings_dir.cleanup()
             raise
         session.gateway_slot = gw_slot
 
-        if seat.is_chief:
+        if seat.is_chief and not is_ext_ro:
             os.makedirs(self.config.reports_dir, mode=0o700, exist_ok=True)
         configured_bin = str(self.config.runtime.get("claude_bin") or "claude")
         claude_bin = detect_claude_binary(configured_bin) or configured_bin
@@ -472,8 +495,8 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
                 extra_args=list(agent_cfg.extra_args) if agent_cfg else [],
                 settings_path=settings_path,
                 cwd=cwd,
-                extra_dirs=[self.config.reports_dir] if seat.is_chief else [],
-                enable_permission_prompt_stdio=bool(self.tool_permissions),
+                extra_dirs=[self.config.reports_dir] if (seat.is_chief and not is_ext_ro) else [],
+                enable_permission_prompt_stdio=bool(self.tool_permissions) and not is_ext_ro,
                 gateway_env=proc_env,
                 gateway_slot=gw_slot,
                 gateway_model=gw_model,
@@ -481,8 +504,9 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
                 seat_id=seat.id,
                 seat_name=seat.name,
                 config_path=self.config.config_path,
-                l3_guardrails=bool(self.config.runtime.get("l3_guardrails", True)),
-                readable_reports=self.config.reports_dir if seat.is_chief else "",
+                l3_guardrails=bool(self.config.runtime.get("l3_guardrails", True)) or is_ext_ro,
+                readable_reports="" if is_ext_ro else (self.config.reports_dir if seat.is_chief else ""),
+                session_scope=norm_scope,
             )
         )
         cmd = plan.cmd
@@ -624,9 +648,14 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
                 or not self.tool_permissions or h.permission_mode not in ("safe", "managed")):
             respond(False, "当前席位不支持此工具请求。")
             return
-        if self.config.runtime.get("l3_guardrails", True):
-            hit = check_tool_invocation(tool, inputs, collect_protected_paths(self.config), cwd=h.cwd,
-                                        readable_reports=self.config.reports_dir if h.seat.is_chief else "")
+        h_scope = normalize_session_scope(getattr(h.session, "session_scope", "owner"))
+        is_ext_ro = h_scope == "external_readonly"
+        if self.config.runtime.get("l3_guardrails", True) or is_ext_ro:
+            hit = check_tool_invocation(
+                tool, inputs, collect_protected_paths(self.config), cwd=h.cwd,
+                readable_reports="" if is_ext_ro else (self.config.reports_dir if h.seat.is_chief else ""),
+                session_scope=h_scope, read_only=is_ext_ro,
+            )
             if hit:
                 respond(False, f"L3 guardrail blocked: {hit[0]}")
                 return
@@ -662,13 +691,16 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
         transcript_path = os.path.join(h.run_dir, "stream.jsonl")
         batch_results: List[str] = []
         batch_texts: List[str] = []
+        last_turn_usage = None
         pending_tools = {}
         needs_failover = False
         failover_reason = ""
         interrupted_mid_turn = False
         stream_error = ""
         needs_overflow_heal = False
-        guard_enabled = bool(self.config.runtime.get("l3_guardrails", True))
+        h_scope = normalize_session_scope(getattr(h.session, "session_scope", "owner"))
+        is_ext_ro = h_scope == "external_readonly"
+        guard_enabled = bool(self.config.runtime.get("l3_guardrails", True)) or is_ext_ro
         protected_paths = collect_protected_paths(self.config) if guard_enabled else []
 
         try:
@@ -690,6 +722,9 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
                     elif etype == "control_cancel_request" and isinstance(ev.get("request_id"), str):
                         self._cancel_permissions(h, ev["request_id"])
                     elif etype == "assistant":
+                        ev_usage = extract_usage_from_event(ev)
+                        if ev_usage is not None and ev_usage.ctx_tokens > 0:
+                            last_turn_usage = ev_usage
                         msg_obj = ev.get("message") or {}
                         if msg_obj.get("id"):
                             h.last_assistant_msg_id = str(msg_obj["id"])
@@ -705,7 +740,8 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
                                 if guard_enabled:
                                     hit = check_tool_invocation(
                                         tname, inp, protected_paths, cwd=h.cwd,
-                                        readable_reports=self.config.reports_dir if h.seat.is_chief else "",
+                                        readable_reports="" if is_ext_ro else (self.config.reports_dir if h.seat.is_chief else ""),
+                                        session_scope=h_scope, read_only=is_ext_ro,
                                     )
                                     if hit:
                                         # This stream contains the proposed call. Claude's synchronous
@@ -732,6 +768,9 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
                                            dict(tool, success=not bool(block.get("is_error"))))
                     elif etype == "result":
                         self._cancel_permissions(h)
+                        res_usage = extract_usage_from_event(ev)
+                        if res_usage is not None and res_usage.ctx_tokens > 0:
+                            last_turn_usage = res_usage
                         r_txt = self._scrub(str(ev.get("result") or "").strip())
                         low = r_txt.lower()
                         aid = h.last_assistant_msg_id
@@ -773,6 +812,11 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
                             h.session.initialized = True
                             if not is_err:
                                 h.session.turn_count += 1
+                                if last_turn_usage is not None and last_turn_usage.ctx_tokens > 0:
+                                    h.session.ctx_tokens = int(last_turn_usage.ctx_tokens)
+                                else:
+                                    h.session.ctx_tokens += estimate_tokens((h.last_user_prompt or "") + "\n" + final_text)
+                            last_turn_usage = None
                             h.failover_retried = False
                             batch_results = []
                             batch_texts = []
@@ -1063,9 +1107,11 @@ class CodexRuntime(BaseAgentRuntime):
         on_event: Callable[[StreamEvent], None],
         on_complete: Callable[[SessionRecord, str, bool], None],
     ) -> None:
-        perm_mode = effective_permission_mode(self.config, seat)
+        norm_scope = normalize_session_scope(getattr(session, "session_scope", "owner"))
+        is_ext_ro = norm_scope == "external_readonly"
+        perm_mode = "read_only" if is_ext_ro else effective_permission_mode(self.config, seat)
         gw_slot, gw_model, _settings_path, proc_env = self.gateway.materialize_runtime(
-            run_dir, preferred_slot=seat.gateway_id, provider="codex", permission_mode=perm_mode
+            run_dir, preferred_slot=seat.gateway_id, provider="codex", permission_mode=perm_mode, session_scope=norm_scope
         )
         session.gateway_slot = gw_slot
 
@@ -1096,7 +1142,8 @@ class CodexRuntime(BaseAgentRuntime):
                 seat_id=seat.id,
                 seat_name=seat.name,
                 config_path=self.config.config_path,
-                l3_guardrails=bool(self.config.runtime.get("l3_guardrails", True)),
+                l3_guardrails=bool(self.config.runtime.get("l3_guardrails", True)) or is_ext_ro,
+                session_scope=norm_scope,
             )
         )
         cmd = plan.cmd
@@ -1106,12 +1153,13 @@ class CodexRuntime(BaseAgentRuntime):
         stderr_path = os.path.join(run_dir, "codex_stderr.log")
         transcript_path = os.path.join(run_dir, "stream.jsonl")
         agent_messages: List[str] = []
+        last_turn_usage = None
         turn_completed = False
         used_tool = False
         had_failure_event = False
         failure_messages: List[str] = []
         l3_blocked: Optional[Tuple[str, str]] = None
-        guard_enabled = bool(self.config.runtime.get("l3_guardrails", True))
+        guard_enabled = bool(self.config.runtime.get("l3_guardrails", True)) or is_ext_ro
         protected_paths = collect_protected_paths(self.config) if guard_enabled else []
 
         # A temporary stdin file avoids both argv size limits and pipe backpressure.
@@ -1162,6 +1210,9 @@ class CodexRuntime(BaseAgentRuntime):
                         session.initialized = True
                     elif etype == "turn.completed":
                         turn_completed = True
+                        ev_usage = extract_usage_from_event(ev)
+                        if ev_usage is not None and ev_usage.ctx_tokens > 0:
+                            last_turn_usage = ev_usage
                     elif etype in ("item.completed", "item.started"):
                         item = ev.get("item") or {}
                         itype = str(item.get("type") or "")
@@ -1181,8 +1232,11 @@ class CodexRuntime(BaseAgentRuntime):
                             used_tool = True
                             cmd_str = str(item.get("command") or item.get("tool") or item.get("path") or itype)
                             if guard_enabled:
-                                hit = check_tool_invocation(itype, item, protected_paths=protected_paths, cwd=work_dir,
-                                        readable_reports=self.config.reports_dir if seat.is_chief else "")
+                                hit = check_tool_invocation(
+                                    itype, item, protected_paths=protected_paths, cwd=work_dir,
+                                    readable_reports="" if is_ext_ro else (self.config.reports_dir if seat.is_chief else ""),
+                                    session_scope=norm_scope, read_only=is_ext_ro,
+                                )
                                 if hit:
                                     l3_blocked = hit
                                     on_event(
@@ -1313,6 +1367,10 @@ class CodexRuntime(BaseAgentRuntime):
         final_text = "\n\n".join(agent_messages) if agent_messages else "(completed with no text output)"
         if seat.is_chief and agent_messages:
             final_text = agent_messages[-1]
+        if last_turn_usage is not None and last_turn_usage.ctx_tokens > 0:
+            session.ctx_tokens = int(last_turn_usage.ctx_tokens)
+        else:
+            session.ctx_tokens += estimate_tokens(prompt + "\n" + final_text)
         on_complete(session, final_text, False)
 
 
@@ -1331,15 +1389,19 @@ class WorkerInstance:
     profile_id: str = ""
     workspace: str = ""
     keep_open: bool = False
-    status: str = "idle"  # starting | running | warm_standby | idle | done | stopped | failed | released
+    status: str = "idle"  # starting | running | warm_standby | idle | done | stopped | failed | timeout | interrupted | released
     session_id: str = ""
     task_id: str = ""
     permission_mode: str = ""
+    session_scope: str = "owner"  # owner | external_readonly
     system_prompt: str = ""
     gateway_slot: str = ""
     turn_count: int = 0
+    ctx_tokens: int = 0
     last_result: str = ""
     last_error: str = ""
+    detached: bool = False
+    runner_pid: Optional[int] = None
     created_at: float = field(default_factory=time.time)
     last_active_at: float = field(default_factory=time.time)
 
@@ -1380,12 +1442,25 @@ class _PoolHandle:
         self.pending_permissions: Dict[str, str] = {}
         self.permission_wait_start = 0.0
         self.inflight_turns = 0
-        self.idle_since = awake_clock()
-        self.batch_start = awake_clock()
+        now_mono = awake_clock()
+        self.idle_since = now_mono
+        self.batch_start = now_mono
+        self.wall_start_mono = now_mono
+        self.last_output_mono = now_mono
         self.done_ev = threading.Event()
         self.turn_done_ev = threading.Event()
         self.turn_done_ev.set()
         self.aborted = False
+        self.timeout_reason = ""
+        self.detached = False
+        self.detached_run_dir = ""
+        self.runner_pid: Optional[int] = None
+        self.runner_proc: Optional[subprocess.Popen] = None
+        self.events_offset = 0
+        self.last_event_seq = 0
+        self.handled_control_ids: set[str] = set()
+        self.detached_stop_ev = threading.Event()
+        self.last_turn_completed_delivered = False
         self.queue: Deque[Tuple[str, Optional[Callable[[StreamEvent], None]], Optional[Callable[[WorkerInstance, TurnOutcome], None]]]] = collections.deque()
         self.on_event: Optional[Callable[[StreamEvent], None]] = None
         self.on_complete: Optional[Callable[[WorkerInstance, TurnOutcome], None]] = None
@@ -1393,8 +1468,13 @@ class _PoolHandle:
 
     def finish_permission(self, request_id: str) -> Optional[str]:
         decision = self.pending_permissions.pop(request_id, None)
-        if decision and not self.pending_permissions:
-            self.batch_start += awake_clock() - self.permission_wait_start
+        if decision and not self.pending_permissions and self.permission_wait_start > 0.0:
+            now = awake_clock()
+            waited = max(0.0, now - self.permission_wait_start)
+            self.permission_wait_start = 0.0
+            self.batch_start += waited
+            self.wall_start_mono += waited
+            self.last_output_mono = now
         return decision
 
     def cleanup_settings_dir(self) -> None:
@@ -1407,13 +1487,17 @@ class _PoolHandle:
                 pass
 
 
+_BUILTIN_DETACHED_ADAPTERS = frozenset({"claude", "codex", "gemini"})
+_FULCRUM_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
 class WorkerPool:
     """
     Dynamic multi-CLI worker instance pool governed by `max_concurrent_workers`.
 
     Supports `spawn`, `send`, `read`, `wait`, `stop`, `release`, `keep_open`, `list_instances`,
-    `active_count`, and `reap_idle`. Instances with `keep_open=True` or unresolved tool
-    permissions are protected from idle reclamation.
+    `active_count`, `reap_idle`, detached runner decoupling (`reconcile_detached_runs`),
+    and dual-threshold watchdog (`worker_idle_timeout_sec` & `worker_max_wall_sec`).
     """
 
     def __init__(
@@ -1426,6 +1510,10 @@ class WorkerPool:
         max_concurrent_workers: Optional[int] = None,
         idle_warm_sec: Optional[int] = None,
         auto_release: Optional[bool] = None,
+        detached_workers: Optional[bool] = None,
+        worker_idle_timeout_sec: Optional[float] = None,
+        worker_max_wall_sec: Optional[float] = None,
+        kill_grace_sec: float = 5.0,
         on_slot_freed: Optional[Callable[[], None]] = None,
     ) -> None:
         self.config = config
@@ -1448,8 +1536,33 @@ class WorkerPool:
         self.auto_release = bool(
             auto_release if auto_release is not None else (exec_cfg.auto_release if exec_cfg else True)
         )
+        self.detached_workers = bool(
+            detached_workers
+            if detached_workers is not None
+            else (exec_cfg.detached_workers if exec_cfg else True)
+        )
+        self.worker_idle_timeout_sec = max(
+            0.05,
+            float(
+                worker_idle_timeout_sec
+                if worker_idle_timeout_sec is not None
+                else (exec_cfg.worker_idle_timeout_sec if exec_cfg else 900)
+            ),
+        )
+        self.worker_max_wall_sec = max(
+            0.05,
+            float(
+                worker_max_wall_sec
+                if worker_max_wall_sec is not None
+                else (exec_cfg.worker_max_wall_sec if exec_cfg else config.runtime.get("timeout_sec", 3600))
+            ),
+        )
+        self.kill_grace_sec = max(0.05, float(kill_grace_sec))
         self._handles: Dict[str, _PoolHandle] = {}
         self._lock = threading.RLock()
+
+    def _should_use_detached(self, adapter: AgentCliAdapter) -> bool:
+        return bool(self.detached_workers and adapter.id in _BUILTIN_DETACHED_ADAPTERS)
 
     def _notify_slot_freed(self) -> None:
         cb = self.on_slot_freed
@@ -1526,18 +1639,37 @@ class WorkerPool:
             h = self._handles.get(instance_id)
         if not h:
             raise KeyError(f"Unknown worker instance: {instance_id}")
+        detached_inbox = ""
         with h.lock:
             if not h.pending_permissions:
                 h.permission_wait_start = awake_clock()
             h.pending_permissions[request_id] = decision_id
+            if h.detached and h.detached_run_dir:
+                detached_inbox = os.path.join(h.detached_run_dir, INBOX_FILE)
+        if detached_inbox:
+            try:
+                append_jsonl_line(detached_inbox, {"type": "permission_state", "waiting": True})
+            except OSError:
+                pass
 
     def clear_pending_permission(self, instance_id: str, request_id: str) -> Optional[str]:
         with self._lock:
             h = self._handles.get(instance_id)
         if not h:
             return None
+        detached_inbox = ""
+        still_waiting = False
         with h.lock:
-            return h.finish_permission(request_id)
+            res = h.finish_permission(request_id)
+            if h.detached and h.detached_run_dir:
+                detached_inbox = os.path.join(h.detached_run_dir, INBOX_FILE)
+                still_waiting = bool(h.pending_permissions)
+        if detached_inbox:
+            try:
+                append_jsonl_line(detached_inbox, {"type": "permission_state", "waiting": still_waiting})
+            except OSError:
+                pass
+        return res
 
     def list_instances(
         self,
@@ -1592,6 +1724,7 @@ class WorkerPool:
             h.aborted = True
             h.queue.clear()
             h.done_ev.set()
+            h.detached_stop_ev.set()
             h.inflight_turns = 0
             h.instance.status = final_status
             h.instance.last_active_at = time.time()
@@ -1603,7 +1736,43 @@ class WorkerPool:
         """Executes external permission expiry and process termination outside all pool/handle locks."""
         self._cancel_handle_permissions(h)
         if proc is not None and proc.poll() is None:
-            kill_process_group(proc.pid)
+            terminate_process_group(proc.pid, grace_sec=self.kill_grace_sec)
+        with h.lock:
+            detached = h.detached
+            runner_pid = h.runner_pid
+            runner_proc = h.runner_proc
+            detached_run_dir = h.detached_run_dir
+        if detached:
+            if detached_run_dir:
+                unlink_transient_secrets(detached_run_dir)
+                try:
+                    append_jsonl_line(os.path.join(detached_run_dir, INBOX_FILE), {"type": "stop"})
+                except OSError:
+                    pass
+            if runner_pid and (
+                is_detached_runner_alive(runner_pid, detached_run_dir)
+                if detached_run_dir
+                else is_pid_alive(runner_pid)
+            ):
+                terminate_process_group(runner_pid, grace_sec=self.kill_grace_sec)
+            if runner_proc is not None:
+                try:
+                    runner_proc.wait(timeout=2.0)
+                except Exception:
+                    pass
+                with h.lock:
+                    if h.runner_proc is runner_proc:
+                        h.runner_proc = None
+            if detached_run_dir:
+                meta_path = os.path.join(detached_run_dir, META_FILE)
+                meta = read_json_file(meta_path)
+                if meta is not None:
+                    meta["status"] = h.instance.status
+                    meta["consumed"] = True
+                    try:
+                        atomic_write_json(meta_path, meta)
+                    except OSError:
+                        pass
         h.cleanup_settings_dir()
 
     def _collect_eviction_candidates_locked(self, *, exclude_id: str = "") -> List[_PoolHandle]:
@@ -1649,6 +1818,7 @@ class WorkerPool:
         workspace: str = "",
         system_prompt: str = "",
         permission_mode: str = "",
+        session_scope: str = "owner",
         keep_open: bool = False,
         gateway_slot: str = "",
         task_id: str = "",
@@ -1675,10 +1845,17 @@ class WorkerPool:
         agent_cfg = (getattr(self.config, "agents", None) or {}).get(adapter.id)
         eff_model = model or (profile.model if profile else "") or (agent_cfg.default_model if agent_cfg else "")
         eff_effort = effort or (profile.effort if profile else "")
-        eff_perm = normalize_permission_mode(
-            permission_mode
-            or (profile.permission_mode if profile else "")
-            or str(self.config.runtime.get("permission_mode") or DEFAULT_PERMISSION_MODE)
+        norm_scope = normalize_session_scope(
+            session_scope if session_scope else (getattr(session, "session_scope", "owner") if session is not None else "owner")
+        )
+        eff_perm = (
+            "read_only"
+            if norm_scope == "external_readonly"
+            else normalize_permission_mode(
+                permission_mode
+                or (profile.permission_mode if profile else "")
+                or str(self.config.runtime.get("permission_mode") or DEFAULT_PERMISSION_MODE)
+            )
         )
         eff_sys_prompt = system_prompt or (profile.system_prompt if profile else "")
         eff_workspace = os.path.abspath(
@@ -1707,6 +1884,7 @@ class WorkerPool:
             session_id=sid,
             task_id=tid,
             permission_mode=eff_perm,
+            session_scope=norm_scope,
             system_prompt=eff_sys_prompt,
             gateway_slot=eff_gateway,
             created_at=now,
@@ -1783,7 +1961,38 @@ class WorkerPool:
                     if h.instance.status in ("released", "stopped"):
                         raise ValueError(f"Cannot send to {h.instance.status} worker instance: {instance_id}")
                     h.instance.last_active_at = time.time()
-                    # Persistent stdin streaming adapter (e.g., Claude Code)
+                    # Detached persistent stdin streaming adapter -> 0-Token hot injection via live_inbox.jsonl
+                    if (
+                        h.detached
+                        and h.adapter.capabilities.supports_stream_stdin
+                        and h.detached_run_dir
+                        and h.runner_pid
+                        and not h.done_ev.is_set()
+                        and not os.path.exists(os.path.join(h.detached_run_dir, RESULT_FILE))
+                        and is_pid_alive(h.runner_pid)
+                    ):
+                        was_idle = h.inflight_turns == 0
+                        payload = prompt if was_idle else f"[Live follow-up injected during active turn]:\n{prompt}"
+                        try:
+                            append_jsonl_line(
+                                os.path.join(h.detached_run_dir, INBOX_FILE),
+                                {"type": "message", "content": payload, "id": new_id("inb")},
+                            )
+                            if on_event is not None:
+                                h.on_event = on_event
+                            if on_complete is not None:
+                                h.on_complete = on_complete
+                            if was_idle:
+                                h.batch_start = awake_clock()
+                            h.last_output_mono = awake_clock()
+                            h.inflight_turns += 1
+                            h.turn_done_ev.clear()
+                            h.instance.status = "running"
+                            return "warm_wakeup" if was_idle else "live_inject"
+                        except OSError:
+                            pass
+
+                    # Persistent stdin streaming adapter (in-process mode, e.g., Claude Code)
                     if h.adapter.capabilities.supports_stream_stdin and h.proc and h.proc.poll() is None and not h.done_ev.is_set():
                         was_idle = h.inflight_turns == 0
                         payload = prompt if was_idle else f"[Live follow-up injected during active turn]:\n{prompt}"
@@ -1794,6 +2003,7 @@ class WorkerPool:
                                 h.on_complete = on_complete
                             if was_idle:
                                 h.batch_start = awake_clock()
+                            h.last_output_mono = awake_clock()
                             h.inflight_turns += 1
                             h.turn_done_ev.clear()
                             h.instance.status = "running"
@@ -1876,19 +2086,26 @@ class WorkerPool:
         if not h:
             raise KeyError(f"Unknown worker instance: {instance_id}")
         notify = False
+        detached_inbox = ""
         with h.lock:
             if h.instance.status == "released":
                 raise ValueError(f"Cannot modify keep_open on released instance: {instance_id}")
             h.instance.keep_open = bool(enabled)
             h.instance.last_active_at = time.time()
+            if h.detached and h.detached_run_dir:
+                detached_inbox = os.path.join(h.detached_run_dir, INBOX_FILE)
             if not enabled:
                 h.idle_since = awake_clock()
                 if h.inflight_turns == 0 and not h.pending_permissions:
-                    if h.instance.status == "idle" and h.instance.turn_count > 0 and (h.proc is None or h.proc.poll() is not None):
+                    if h.instance.status == "idle" and h.instance.turn_count > 0 and (
+                        (not h.detached and (h.proc is None or h.proc.poll() is not None))
+                        or (h.detached and (not h.runner_pid or not is_pid_alive(h.runner_pid)))
+                    ):
                         h.instance.status = "done"
                     elif (
                         h.instance.status == "warm_standby"
                         and self.idle_warm_sec <= 0
+                        and not h.detached
                         and h.proc is not None
                         and h.proc.stdin
                         and not h.proc.stdin.closed
@@ -1900,9 +2117,71 @@ class WorkerPool:
                             pass
                 notify = True
             inst = h.instance
+        if detached_inbox:
+            try:
+                append_jsonl_line(detached_inbox, {"type": "keep_open", "enabled": bool(enabled)})
+            except OSError:
+                pass
         if notify:
             self._notify_slot_freed()
         return inst
+
+    def send_live(self, instance_id: str, content: str, *, sender: str = "owner") -> Tuple[bool, str, str]:
+        """0-token hot injection into an active worker via detached `live_inbox.jsonl` or streaming stdin."""
+        text = str(content or "").strip()
+        if not text:
+            return False, "", "empty_instruction"
+        with self._lock:
+            h = self._handles.get(instance_id)
+        if h is None:
+            return False, "", "instance_not_found"
+        payload = f"[Owner live injection ({sender})]:\n{text}"
+        with h.lock:
+            if h.instance.status in ("released", "stopped"):
+                return False, "", f"instance_{h.instance.status}"
+            if h.detached and h.detached_run_dir and not os.path.exists(os.path.join(h.detached_run_dir, RESULT_FILE)):
+                inbox_path = os.path.join(h.detached_run_dir, INBOX_FILE)
+                try:
+                    append_jsonl_line(
+                        inbox_path,
+                        {
+                            "type": "message",
+                            "content": payload,
+                            "id": new_id("inb"),
+                            "ts": time.time(),
+                            "source": "owner_inject",
+                        },
+                    )
+                    now_mono = awake_clock()
+                    if h.inflight_turns == 0:
+                        h.wall_start_mono = now_mono
+                    h.inflight_turns += 1
+                    h.turn_done_ev.clear()
+                    h.last_turn_completed_delivered = False
+                    h.instance.status = "running"
+                    h.instance.last_active_at = time.time()
+                    h.last_output_mono = now_mono
+                    return True, "live_inbox", inbox_path
+                except OSError as exc:
+                    return False, "", str(exc)
+            if (
+                h.adapter.capabilities.supports_stream_stdin
+                and h.proc
+                and h.proc.poll() is None
+                and not h.done_ev.is_set()
+            ):
+                if self._write_handle_stdin_unlocked(h, payload):
+                    now_mono = awake_clock()
+                    if h.inflight_turns == 0:
+                        h.wall_start_mono = now_mono
+                    h.inflight_turns += 1
+                    h.turn_done_ev.clear()
+                    h.last_turn_completed_delivered = False
+                    h.instance.status = "running"
+                    h.instance.last_active_at = time.time()
+                    h.last_output_mono = now_mono
+                    return True, "stream_stdin", instance_id
+        return False, "", "instance_not_streaming"
 
     def stop(self, instance_id: str) -> bool:
         with self._lock:
@@ -1952,11 +2231,43 @@ class WorkerPool:
             self._notify_slot_freed()
         return reclaimed
 
-    def shutdown(self) -> None:
+    def detach_all(self) -> List[str]:
+        """Stops control-plane tail threads while leaving detached worker processes running."""
         with self._lock:
-            ids = list(self._handles.keys())
-        for iid in ids:
-            self.stop(iid)
+            handles = list(self._handles.values())
+        detached_ids: List[str] = []
+        threads: List[threading.Thread] = []
+        for h in handles:
+            with h.lock:
+                if not h.detached:
+                    continue
+                h.detached_stop_ev.set()
+                t = h.reader_thread
+                # Intentionally detach without killing the child; suppress Popen.__del__ ResourceWarning.
+                if h.runner_proc is not None and h.runner_proc.returncode is None:
+                    h.runner_proc.returncode = 0
+                    h.runner_proc = None
+                detached_ids.append(h.instance.instance_id)
+            if t is not None and t.is_alive() and t is not threading.current_thread():
+                threads.append(t)
+        for t in threads:
+            t.join(timeout=2.0)
+        return detached_ids
+
+    def shutdown(self, *, preserve_detached: bool = False) -> None:
+        with self._lock:
+            handles = list(self._handles.values())
+        if preserve_detached:
+            self.detach_all()
+            for h in handles:
+                with h.lock:
+                    is_det = h.detached
+                    iid = h.instance.instance_id
+                if not is_det:
+                    self.stop(iid)
+            return
+        for h in handles:
+            self.stop(h.instance.instance_id)
 
     def _cancel_handle_permissions(self, h: _PoolHandle, request_id: Optional[str] = None) -> None:
         with h.lock:
@@ -1979,6 +2290,7 @@ class WorkerPool:
             h.aborted = True
             h.queue.clear()
             h.done_ev.set()
+            h.detached_stop_ev.set()
             h.inflight_turns = 0
             h.instance.status = final_status
             h.instance.last_active_at = time.time()
@@ -1997,7 +2309,14 @@ class WorkerPool:
         except (OSError, ValueError):
             return False
 
-    def _build_launch_for_handle(self, h: _PoolHandle, prompt: str, *, use_resume: bool) -> Tuple[LaunchSpec, Any]:
+    def _build_launch_for_handle(
+        self,
+        h: _PoolHandle,
+        prompt: str,
+        *,
+        use_resume: bool,
+        persistent_settings_dir: str = "",
+    ) -> Tuple[LaunchSpec, Any]:
         inst = h.instance
         adapter = h.adapter
         gw_slot = ""
@@ -2006,30 +2325,41 @@ class WorkerPool:
         gw_env: Dict[str, str] = {}
         gw_profile = None
 
+        def _ensure_claude_settings_dir() -> str:
+            if persistent_settings_dir:
+                os.makedirs(persistent_settings_dir, mode=0o700, exist_ok=True)
+                return persistent_settings_dir
+            h.cleanup_settings_dir()
+            h.settings_dir = tempfile.TemporaryDirectory(prefix="pool-settings-", dir=h.run_dir)
+            return h.settings_dir.name
+
         protocols = self.registry.protocols_for_agent(adapter.id, config=self.config)
         if self.gateway is not None and protocols:
             native_ok = (not h.preferred_gateway) and (
                 adapter.id in self.config.native_providers
                 or (adapter.id == "claude" and "claude-code" in self.config.native_providers)
             )
+            norm_scope = normalize_session_scope(inst.session_scope)
+            is_ext_ro = norm_scope == "external_readonly"
             if adapter.id == "claude":
-                h.cleanup_settings_dir()
-                h.settings_dir = tempfile.TemporaryDirectory(prefix="pool-settings-", dir=h.run_dir)
+                sdir = _ensure_claude_settings_dir()
                 if native_ok or self.gateway.configured_pool_for_protocols(protocols):
                     gw_slot, gw_model, settings_path, gw_env = self.gateway.materialize_runtime(
-                        h.settings_dir.name,
+                        sdir,
                         preferred_slot=h.preferred_gateway,
                         provider="claude-code",
                         permission_mode=inst.permission_mode,
-                        readable_reports=self.config.reports_dir if h.is_chief else "",
+                        readable_reports="" if is_ext_ro else (self.config.reports_dir if h.is_chief else ""),
+                        session_scope=norm_scope,
                     )
                 else:
                     settings_path = ClaudeCodeAdapter().materialize_settings(
-                        h.settings_dir.name,
+                        sdir,
                         config=self.config,
                         permission_mode=inst.permission_mode,
-                        l3_guardrails=bool(self.config.runtime.get("l3_guardrails", True)),
-                        readable_reports=self.config.reports_dir if h.is_chief else "",
+                        l3_guardrails=bool(self.config.runtime.get("l3_guardrails", True)) or is_ext_ro,
+                        readable_reports="" if is_ext_ro else (self.config.reports_dir if h.is_chief else ""),
+                        session_scope=norm_scope,
                     )
             elif adapter.id == "codex":
                 if native_ok or self.gateway.configured_pool_for_protocols(protocols):
@@ -2038,6 +2368,7 @@ class WorkerPool:
                         preferred_slot=h.preferred_gateway,
                         provider="codex",
                         permission_mode=inst.permission_mode,
+                        session_scope=norm_scope,
                     )
             else:
                 gw_profile = self.registry.resolve_gateway_for_agent(
@@ -2048,15 +2379,17 @@ class WorkerPool:
                     gw_model = gw_profile.model
 
         # Always materialize Claude settings (including L3 PreToolUse hook & safe allowlist) even without GatewayManager
+        norm_scope = normalize_session_scope(inst.session_scope)
+        is_ext_ro = norm_scope == "external_readonly"
         if adapter.id == "claude" and not settings_path:
-            h.cleanup_settings_dir()
-            h.settings_dir = tempfile.TemporaryDirectory(prefix="pool-settings-", dir=h.run_dir)
+            sdir = _ensure_claude_settings_dir()
             settings_path = ClaudeCodeAdapter().materialize_settings(
-                h.settings_dir.name,
+                sdir,
                 config=self.config,
                 permission_mode=inst.permission_mode,
-                l3_guardrails=bool(self.config.runtime.get("l3_guardrails", True)),
-                readable_reports=self.config.reports_dir if h.is_chief else "",
+                l3_guardrails=bool(self.config.runtime.get("l3_guardrails", True)) or is_ext_ro,
+                readable_reports="" if is_ext_ro else (self.config.reports_dir if h.is_chief else ""),
+                session_scope=norm_scope,
             )
 
         binary = self.registry.configured_binary(adapter.id, config=self.config)
@@ -2074,14 +2407,16 @@ class WorkerPool:
             system_prompt=inst.system_prompt,
             model=inst.model,
             effort=inst.effort,
-            permission_mode=inst.permission_mode,
+            permission_mode="read_only" if is_ext_ro else inst.permission_mode,
             use_resume=use_resume,
             binary=binary,
             extra_args=list(h.extra_args),
             extra_env=merged_extra_env,
             settings_path=settings_path,
-            extra_dirs=[self.config.reports_dir] if (h.is_chief and adapter.id == "claude") else [],
-            enable_permission_prompt_stdio=bool(self.tool_permissions and adapter.capabilities.supports_permission_prompt_stdio),
+            extra_dirs=[self.config.reports_dir] if (h.is_chief and adapter.id == "claude" and not is_ext_ro) else [],
+            enable_permission_prompt_stdio=bool(
+                self.tool_permissions and adapter.capabilities.supports_permission_prompt_stdio and not is_ext_ro
+            ),
             include_charter=(not use_resume) or inst.turn_count == 0,
             gateway_env=gw_env,
             gateway_slot=gw_slot,
@@ -2090,8 +2425,9 @@ class WorkerPool:
             seat_id=inst.instance_id,
             seat_name=h.seat_name,
             config_path=self.config.config_path,
-            l3_guardrails=bool(self.config.runtime.get("l3_guardrails", True)),
-            readable_reports=self.config.reports_dir if h.is_chief else "",
+            l3_guardrails=bool(self.config.runtime.get("l3_guardrails", True)) or is_ext_ro,
+            readable_reports="" if is_ext_ro else (self.config.reports_dir if h.is_chief else ""),
+            session_scope=norm_scope,
         )
         plan = adapter.build_launch(spec, gw_profile)
         return spec, plan
@@ -2108,16 +2444,26 @@ class WorkerPool:
             h.adapter.capabilities.supports_resume and h.instance.session_id and h.instance.turn_count > 0
         )
         mode = "resume" if use_resume else "spawn"
+        now_mono = awake_clock()
         with h.lock:
             h.aborted = False
+            h.timeout_reason = ""
             h.done_ev.clear()
+            h.detached_stop_ev.clear()
             h.turn_done_ev.clear()
             h.inflight_turns = 1
-            h.batch_start = awake_clock()
+            h.batch_start = now_mono
+            h.wall_start_mono = now_mono
+            h.last_output_mono = now_mono
+            h.last_turn_completed_delivered = False
             h.instance.status = "running"
             h.instance.last_active_at = time.time()
             h.on_event = on_event
             h.on_complete = on_complete
+
+        if self._should_use_detached(h.adapter):
+            self._start_detached_handle(h, prompt, use_resume=use_resume)
+            return mode
 
         if h.adapter.capabilities.supports_stream_stdin:
             self._start_persistent_handle(h, prompt, use_resume=use_resume)
@@ -2131,6 +2477,781 @@ class WorkerPool:
             h.reader_thread = t
             t.start()
         return mode
+
+    def _detached_run_dir_for(self, instance_id: str) -> str:
+        base = getattr(self.config, "runs_dir", None) or os.path.join(self.config.data_dir, "runs")
+        os.makedirs(base, mode=0o700, exist_ok=True)
+        run_dir = os.path.join(base, instance_id)
+        os.makedirs(run_dir, mode=0o700, exist_ok=True)
+        return run_dir
+
+    def _start_detached_handle(self, h: _PoolHandle, prompt: str, *, use_resume: bool) -> None:
+        det_dir = self._detached_run_dir_for(h.instance.instance_id)
+        settings_dir = os.path.join(det_dir, ".settings")
+        if os.path.isdir(settings_dir):
+            shutil.rmtree(settings_dir, ignore_errors=True)
+
+        # Clean previous turn artifacts when re-launching a single-turn detached instance
+        for fname in (RESULT_FILE, EVENTS_FILE, INBOX_FILE, META_FILE, CURSOR_FILE, SECRETS_TMP_FILE):
+            fpath = os.path.join(det_dir, fname)
+            if os.path.exists(fpath) or os.path.islink(fpath):
+                try:
+                    os.unlink(fpath)
+                except OSError:
+                    pass
+
+        _, plan = self._build_launch_for_handle(
+            h,
+            prompt,
+            use_resume=use_resume,
+            persistent_settings_dir=settings_dir if h.adapter.id == "claude" else "",
+        )
+        guard_enabled = bool(self.config.runtime.get("l3_guardrails", True))
+        protected_paths = collect_protected_paths(self.config) if guard_enabled else []
+        cleanup_paths = [settings_dir] if (h.adapter.id == "claude" and os.path.isdir(settings_dir)) else []
+        secrets = list(collect_runtime_secrets(self.config)) if guard_enabled else []
+
+        safe_cmd = [redact_secrets(str(c), secrets) for c in plan.cmd] if guard_enabled else list(plan.cmd)
+        safe_stdin_payload = (
+            redact_secrets(str(plan.stdin_payload), secrets)
+            if (guard_enabled and plan.stdin_payload is not None)
+            else plan.stdin_payload
+        )
+
+        # Write read-only spec.json WITHOUT any plaintext secrets or environment credentials!
+        spec_payload: Dict[str, Any] = {
+            "instance_id": h.instance.instance_id,
+            "task_id": h.instance.task_id,
+            "agent_id": h.instance.agent_id,
+            "model": h.instance.model,
+            "effort": h.instance.effort,
+            "profile_id": h.instance.profile_id,
+            "seat_id": h.instance.instance_id,
+            "seat_name": h.seat_name,
+            "session_id": h.instance.session_id,
+            "workspace": h.instance.workspace,
+            "cwd": plan.cwd,
+            "cmd": safe_cmd,
+            "stdin_mode": plan.stdin_mode,
+            "stdin_payload": safe_stdin_payload,
+            "supports_stream_stdin": bool(h.adapter.capabilities.supports_stream_stdin),
+            "supports_pretool_hook": bool(h.adapter.capabilities.supports_pretool_hook),
+            "permission_mode": h.instance.permission_mode,
+            "session_scope": normalize_session_scope(h.instance.session_scope),
+            "keep_open": bool(h.instance.keep_open),
+            "initial_turn_count": int(h.instance.turn_count),
+            "idle_warm_sec": int(self.idle_warm_sec),
+            "worker_idle_timeout_sec": float(self.worker_idle_timeout_sec),
+            "worker_max_wall_sec": float(self.worker_max_wall_sec),
+            "kill_grace_sec": float(self.kill_grace_sec),
+            "l3_guardrails": guard_enabled or (normalize_session_scope(h.instance.session_scope) == "external_readonly"),
+            "protected_paths": protected_paths,
+            "readable_reports": "" if normalize_session_scope(h.instance.session_scope) == "external_readonly" else (self.config.reports_dir if h.is_chief else ""),
+            "is_chief": bool(h.is_chief),
+            "config_path": self.config.config_path,
+            "gateway_slot": h.instance.gateway_slot,
+            "cleanup_paths": cleanup_paths,
+        }
+        atomic_write_json(os.path.join(det_dir, SPEC_FILE), spec_payload)
+
+        runner_env = dict(plan.env)
+        existing_py = runner_env.get("PYTHONPATH", "")
+        py_parts = [_FULCRUM_REPO_ROOT] + ([existing_py] if existing_py else [])
+        runner_env["PYTHONPATH"] = os.pathsep.join(py_parts)
+
+        runner_cmd = [sys.executable, "-m", "fulcrum.core.detached_runner", "--run-dir", det_dir]
+        pass_fds: Tuple[int, ...] = ()
+        r_fd: Optional[int] = None
+        w_fd: Optional[int] = None
+        wrote_secrets_tmp = False
+        popen_succeeded = False
+        try:
+            if guard_enabled and secrets:
+                secrets_bytes = json.dumps({"secrets": secrets}, ensure_ascii=False).encode("utf-8")
+                if len(secrets_bytes) <= 32 * 1024:
+                    r_fd, w_fd = os.pipe()
+                    os.write(w_fd, secrets_bytes)
+                    os.close(w_fd)
+                    w_fd = None
+                    runner_cmd.extend(["--secrets-fd", str(r_fd)])
+                    pass_fds = (r_fd,)
+                else:
+                    atomic_write_json(os.path.join(det_dir, SECRETS_TMP_FILE), {"secrets": secrets})
+                    wrote_secrets_tmp = True
+
+            proc = subprocess.Popen(
+                runner_cmd,
+                cwd=plan.cwd,
+                env=runner_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                close_fds=True,
+                pass_fds=pass_fds,
+            )
+            popen_succeeded = True
+        finally:
+            if w_fd is not None:
+                try:
+                    os.close(w_fd)
+                except OSError:
+                    pass
+            if r_fd is not None:
+                try:
+                    os.close(r_fd)
+                except OSError:
+                    pass
+            if wrote_secrets_tmp and not popen_succeeded:
+                unlink_transient_secrets(det_dir)
+
+        # Pre-write initial meta.json with runner pid so immediate crash/reattach sees the pid
+        now_ts = time.time()
+        meta_path = os.path.join(det_dir, META_FILE)
+        if not os.path.exists(meta_path):
+            atomic_write_json(
+                meta_path,
+                {
+                    "instance_id": h.instance.instance_id,
+                    "task_id": h.instance.task_id,
+                    "pid": proc.pid,
+                    "pgid": proc.pid,
+                    "cmdline": " ".join(runner_cmd),
+                    "run_dir": det_dir,
+                    "agent_id": h.instance.agent_id,
+                    "model": h.instance.model,
+                    "effort": h.instance.effort,
+                    "profile_id": h.instance.profile_id,
+                    "workspace": h.instance.workspace,
+                    "session_id": h.instance.session_id,
+                    "status": "starting",
+                    "started_at": now_ts,
+                    "last_heartbeat_at": now_ts,
+                    "last_output_at": now_ts,
+                    "keep_open": bool(h.instance.keep_open),
+                    "turn_count": int(h.instance.turn_count),
+                    "waiting_permission": False,
+                    "consumed": False,
+                },
+            )
+
+        with h.lock:
+            h.detached = True
+            h.detached_run_dir = det_dir
+            h.runner_pid = proc.pid
+            h.runner_proc = proc
+            h.events_offset = 0
+            h.last_event_seq = 0
+            h.handled_control_ids.clear()
+            h.cwd = plan.cwd
+            h.instance.detached = True
+            h.instance.runner_pid = proc.pid
+
+        reader = threading.Thread(
+            target=self._detached_tail_loop,
+            args=(h, proc),
+            daemon=True,
+            name=f"fulcrum-det-tail-{h.instance.instance_id[-6:]}",
+        )
+        h.reader_thread = reader
+        reader.start()
+
+    def _handle_detached_control_request(self, h: _PoolHandle, event: Dict[str, Any]) -> None:
+        req = event.get("request") or {}
+        rid = event.get("request_id")
+        if not isinstance(rid, str) or not isinstance(req, dict):
+            return
+        inputs = req.get("input")
+        tool = req.get("tool_name")
+        did = new_id("tool")
+        with h.lock:
+            if rid in h.pending_permissions or rid in h.handled_control_ids:
+                return
+            h.handled_control_ids.add(rid)
+            if not h.pending_permissions:
+                h.permission_wait_start = awake_clock()
+            h.pending_permissions[rid] = did
+            inbox_path = os.path.join(h.detached_run_dir, INBOX_FILE)
+
+        def respond(allow: bool, message: str = "负责人拒绝了这一次工具调用。") -> bool:
+            with h.lock:
+                if h.finish_permission(rid) != did:
+                    return False
+                runner_alive = (
+                    is_detached_runner_alive(h.runner_pid, h.detached_run_dir)
+                    if (h.runner_pid and h.detached_run_dir)
+                    else is_pid_alive(h.runner_pid)
+                )
+                if h.aborted or h.done_ev.is_set() or not h.runner_pid or not runner_alive:
+                    return False
+            answer = (
+                {"behavior": "allow", "updatedInput": inputs}
+                if allow
+                else {"behavior": "deny", "message": message}
+            )
+            frame = {
+                "type": "control_response",
+                "response": {
+                    "subtype": "success",
+                    "request_id": rid,
+                    "response": answer,
+                },
+            }
+            try:
+                append_jsonl_line(inbox_path, {"type": "control_response", "request_id": rid, "frame": frame})
+                return True
+            except OSError:
+                return False
+
+        if (
+            req.get("subtype") != "can_use_tool"
+            or not isinstance(inputs, dict)
+            or not isinstance(tool, str)
+            or not self.tool_permissions
+            or h.instance.permission_mode not in ("safe", "managed")
+        ):
+            respond(False, "当前席位不支持此工具请求。")
+            return
+        cwd = h.cwd or h.instance.workspace
+        h_scope = normalize_session_scope(h.instance.session_scope)
+        is_ext_ro = h_scope == "external_readonly"
+        if self.config.runtime.get("l3_guardrails", True) or is_ext_ro:
+            hit = check_tool_invocation(
+                tool,
+                inputs,
+                collect_protected_paths(self.config),
+                cwd=cwd,
+                readable_reports="" if is_ext_ro else (self.config.reports_dir if h.is_chief else ""),
+                session_scope=h_scope,
+                read_only=is_ext_ro,
+            )
+            if hit:
+                respond(False, f"L3 guardrail blocked: {hit[0]}")
+                return
+        self.tool_permissions.request(did, self._session_for_handle(h), cwd, tool, inputs, respond)
+
+    def _persist_detached_cursor(self, h: _PoolHandle) -> None:
+        if not h.detached_run_dir:
+            return
+        with h.lock:
+            payload = {
+                "events_offset": int(h.events_offset),
+                "last_seq": int(h.last_event_seq),
+                "handled_control_ids": sorted(h.handled_control_ids)[-128:],
+                "updated_at": time.time(),
+            }
+        try:
+            atomic_write_json(os.path.join(h.detached_run_dir, CURSOR_FILE), payload)
+        except OSError:
+            pass
+
+    def _consume_detached_events(self, h: _PoolHandle) -> None:
+        events_path = os.path.join(h.detached_run_dir, EVENTS_FILE)
+        if not os.path.isfile(events_path):
+            return
+        try:
+            with open(events_path, "rb") as fh:
+                fh.seek(h.events_offset)
+                chunk = fh.read()
+        except OSError:
+            return
+        if not chunk:
+            return
+        last_nl = chunk.rfind(b"\n")
+        if last_nl < 0:
+            return
+        complete = chunk[: last_nl + 1]
+        h.events_offset += len(complete)
+
+        for raw_line in complete.decode("utf-8", errors="replace").splitlines():
+            raw_line = raw_line.strip()
+            if not raw_line:
+                continue
+            try:
+                row = json.loads(raw_line)
+            except ValueError:
+                continue
+            if not isinstance(row, dict):
+                continue
+            seq = int(row.get("seq") or 0)
+            if seq > 0 and seq <= h.last_event_seq:
+                continue
+            if seq > h.last_event_seq:
+                h.last_event_seq = seq
+            kind = str(row.get("kind") or "system")
+            detail = row.get("detail") if isinstance(row.get("detail"), dict) else {}
+            ev = StreamEvent(
+                seat_id=str(row.get("seat_id") or h.instance.instance_id),
+                seat_name=str(row.get("seat_name") or h.seat_name),
+                task_id=str(row.get("task_id") or h.instance.task_id),
+                kind=kind,
+                summary=str(row.get("summary") or ""),
+                detail=detail,
+                timestamp=float(row.get("timestamp") or time.time()),
+            )
+            if detail.get("session_id"):
+                with h.lock:
+                    h.instance.session_id = str(detail["session_id"])
+
+            if detail.get("control_type") == "control_request":
+                self._handle_detached_control_request(h, detail.get("raw_event") or {})
+                self._persist_detached_cursor(h)
+                continue
+            if detail.get("control_type") == "control_cancel_request" and isinstance(detail.get("request_id"), str):
+                self._cancel_handle_permissions(h, detail["request_id"])
+                self._persist_detached_cursor(h)
+                continue
+
+            if kind == "turn_complete":
+                self._cancel_handle_permissions(h)
+                out_dict = detail.get("outcome") if isinstance(detail.get("outcome"), dict) else {}
+                usage = detail.get("usage") if isinstance(detail.get("usage"), dict) else out_dict.get("usage") or {}
+                outcome = TurnOutcome(
+                    text=self._scrub(str(out_dict.get("text") or ev.summary)),
+                    is_error=bool(out_dict.get("is_error", False)),
+                    session_id=str(out_dict.get("session_id") or ""),
+                    error_detail=self._scrub(str(out_dict.get("error_detail") or "")),
+                    used_tool=bool(out_dict.get("used_tool", False)),
+                    turn_completed=bool(out_dict.get("turn_completed", True)),
+                    assistant_msg_id=str(out_dict.get("assistant_msg_id") or ""),
+                    queued_turn_count=out_dict.get("queued_turn_count"),
+                    usage=dict(usage) if isinstance(usage, dict) else {},
+                )
+                completed_turns = max(1, int(detail.get("completed_turns") or 1))
+                can_warm = bool(detail.get("can_warm", False))
+                # Persist cursor BEFORE releasing turn_done_ev / invoking on_complete so an immediate restart never replays!
+                self._persist_detached_cursor(h)
+                with h.lock:
+                    had_inflight = h.inflight_turns > 0
+                    h.inflight_turns = max(0, h.inflight_turns - completed_turns)
+                    finished = had_inflight and (h.inflight_turns == 0)
+                    if outcome.session_id:
+                        h.instance.session_id = outcome.session_id
+                    if usage and int(usage.get("ctx_tokens") or 0) > 0:
+                        h.instance.ctx_tokens = int(usage["ctx_tokens"])
+                    if not outcome.is_error:
+                        h.instance.turn_count = max(h.instance.turn_count + (1 if had_inflight else 0), int(detail.get("turn_count") or 0))
+                        h.instance.last_result = outcome.text
+                        h.instance.last_error = ""
+                    else:
+                        h.instance.last_error = outcome.error_detail or outcome.text
+                    h.instance.last_active_at = time.time()
+                    cb = None
+                    if finished:
+                        h.idle_since = awake_clock()
+                        h.last_turn_completed_delivered = True
+                        h.instance.status = (
+                            "warm_standby" if can_warm else ("failed" if outcome.is_error else "done")
+                        )
+                        cb = h.on_complete
+                        h.turn_done_ev.set()
+                if finished and cb and not h.aborted:
+                    cb(h.instance, outcome)
+                continue
+
+            self._record_event(h, ev)
+
+        self._persist_detached_cursor(h)
+
+    def _detached_tail_loop(self, h: _PoolHandle, proc: Optional[subprocess.Popen] = None) -> None:
+        result_path = os.path.join(h.detached_run_dir, RESULT_FILE)
+        meta_path = os.path.join(h.detached_run_dir, META_FILE)
+        dead_checks = 0
+        try:
+            while not h.detached_stop_ev.is_set() and not h.done_ev.is_set():
+                self._consume_detached_events(h)
+                if os.path.isfile(result_path):
+                    # Drain any trailing events written right before result.json
+                    self._consume_detached_events(h)
+                    res = read_json_file(result_path)
+                    if res is not None:
+                        self._finalize_detached_result(h, res, meta_path)
+                        break
+                if proc is not None and proc.poll() is not None:
+                    # Process exited; give filesystem a brief tick to settle result.json
+                    dead_checks += 1
+                    if dead_checks >= 5:
+                        self._consume_detached_events(h)
+                        res = read_json_file(result_path)
+                        if res is not None:
+                            self._finalize_detached_result(h, res, meta_path)
+                        else:
+                            self._finalize_detached_crash(h, meta_path)
+                        break
+                elif proc is None and h.runner_pid and not is_detached_runner_alive(h.runner_pid, h.detached_run_dir):
+                    dead_checks += 1
+                    if dead_checks >= 5:
+                        self._consume_detached_events(h)
+                        res = read_json_file(result_path)
+                        if res is not None:
+                            self._finalize_detached_result(h, res, meta_path)
+                        else:
+                            self._finalize_detached_crash(h, meta_path)
+                        break
+                else:
+                    dead_checks = 0
+                h.detached_stop_ev.wait(0.03)
+        finally:
+            if proc is not None and not h.detached_stop_ev.is_set():
+                try:
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+                if proc.poll() is not None:
+                    with h.lock:
+                        if h.runner_proc is proc:
+                            h.runner_proc = None
+
+        # Single-turn queued follow-ups on detached handle
+        if h.detached_stop_ev.is_set() or h.aborted:
+            return
+        next_job = None
+        with h.lock:
+            if not h.adapter.capabilities.supports_stream_stdin and h.queue and not h.aborted:
+                next_job = h.queue.popleft()
+                nxt_prompt, nxt_ev, nxt_done = next_job
+                if nxt_ev is not None:
+                    h.on_event = nxt_ev
+                if nxt_done is not None:
+                    h.on_complete = nxt_done
+                h.inflight_turns = 1
+                h.done_ev.clear()
+                h.turn_done_ev.clear()
+                h.last_turn_completed_delivered = False
+                h.instance.status = "running"
+        if next_job is not None:
+            nxt_prompt = next_job[0]
+            use_resume = bool(
+                h.adapter.capabilities.supports_resume and h.instance.session_id and h.instance.turn_count > 0
+            )
+            self._start_detached_handle(h, nxt_prompt, use_resume=use_resume)
+
+    def _finalize_detached_result(self, h: _PoolHandle, res: Dict[str, Any], meta_path: str) -> None:
+        self._cancel_handle_permissions(h)
+        meta = read_json_file(meta_path)
+        if meta is not None and not meta.get("consumed"):
+            meta["consumed"] = True
+            meta["status"] = str(res.get("status") or meta.get("status") or "done")
+            try:
+                atomic_write_json(meta_path, meta)
+            except OSError:
+                pass
+
+        usage = res.get("usage") if isinstance(res.get("usage"), dict) else {}
+        outcome = TurnOutcome(
+            text=self._scrub(str(res.get("text") or "")),
+            is_error=bool(res.get("is_error", False)),
+            session_id=str(res.get("session_id") or ""),
+            error_detail=self._scrub(str(res.get("error_detail") or "")),
+            used_tool=bool(res.get("used_tool", False)),
+            turn_completed=bool(res.get("turn_completed", not res.get("is_error", False))),
+            usage=dict(usage),
+        )
+        res_status = str(res.get("status") or ("failed" if outcome.is_error else "done"))
+        cb = None
+        should_deliver = False
+        slot_freed = False
+        with h.lock:
+            h.done_ev.set()
+            if h.aborted:
+                return
+            if outcome.session_id:
+                h.instance.session_id = outcome.session_id
+            if usage and int(usage.get("ctx_tokens") or 0) > 0:
+                h.instance.ctx_tokens = int(usage["ctx_tokens"])
+            if not h.last_turn_completed_delivered or h.inflight_turns > 0:
+                should_deliver = True
+                h.inflight_turns = 0
+                if outcome.is_error:
+                    h.instance.status = "timeout" if res_status == "timeout" else "failed"
+                    h.instance.last_error = outcome.error_detail or outcome.text
+                else:
+                    h.instance.turn_count = max(h.instance.turn_count + 1, int(res.get("turn_count") or 0))
+                    h.instance.last_result = outcome.text
+                    h.instance.last_error = ""
+                    h.instance.status = "idle" if h.instance.keep_open else "done"
+                cb = h.on_complete
+            elif h.instance.status == "warm_standby":
+                h.instance.status = "idle" if h.instance.keep_open else "done"
+            h.instance.last_active_at = time.time()
+            h.idle_since = awake_clock()
+            if not h.queue:
+                h.turn_done_ev.set()
+                if not h.instance.keep_open:
+                    slot_freed = True
+        if should_deliver and cb:
+            cb(h.instance, outcome)
+        if slot_freed:
+            self._notify_slot_freed()
+
+    def _finalize_detached_crash(self, h: _PoolHandle, meta_path: str) -> None:
+        self._cancel_handle_permissions(h)
+        meta = read_json_file(meta_path)
+        if meta is not None:
+            meta["status"] = "interrupted"
+            meta["consumed"] = True
+            try:
+                atomic_write_json(meta_path, meta)
+            except OSError:
+                pass
+        msg = "Detached worker runner exited unexpectedly without result.json"
+        outcome = TurnOutcome(text=msg, is_error=True, error_detail=msg, turn_completed=False)
+        cb = None
+        should_deliver = False
+        slot_freed = False
+        with h.lock:
+            h.done_ev.set()
+            if h.aborted:
+                return
+            if not h.last_turn_completed_delivered or h.inflight_turns > 0:
+                should_deliver = True
+                h.inflight_turns = 0
+                h.instance.status = "interrupted"
+                h.instance.last_error = msg
+                cb = h.on_complete
+            h.instance.last_active_at = time.time()
+            h.turn_done_ev.set()
+            slot_freed = not h.instance.keep_open
+        if should_deliver and cb:
+            cb(h.instance, outcome)
+        if slot_freed:
+            self._notify_slot_freed()
+
+    def reconcile_detached_runs(
+        self,
+        *,
+        on_event_factory: Optional[Callable[[WorkerInstance, Dict[str, Any]], Optional[Callable[[StreamEvent], None]]]] = None,
+        on_complete_factory: Optional[Callable[[WorkerInstance, Dict[str, Any]], Optional[Callable[[WorkerInstance, TurnOutcome], None]]]] = None,
+    ) -> Dict[str, List[Dict[str, Any]]]:
+        """
+        Scans `<state_dir>/runs/*` at control-plane startup:
+        1. If `result.json` exists and is unconsumed -> recovers outcome & marks `consumed=True`.
+        2. If `pid` is still alive and unfinished -> reattaches handle & tails `events.jsonl` without marking interrupted.
+        3. If `pid` is dead and no `result.json` -> marks `interrupted` & expires dangling ToolPermissions.
+        """
+        runs_root = getattr(self.config, "runs_dir", None) or os.path.join(self.config.data_dir, "runs")
+        summary: Dict[str, List[Dict[str, Any]]] = {"reattached": [], "recovered": [], "crashed": []}
+        if not os.path.isdir(runs_root):
+            return summary
+
+        for entry in sorted(os.listdir(runs_root)):
+            det_dir = os.path.join(runs_root, entry)
+            if not os.path.isdir(det_dir) or os.path.islink(det_dir):
+                continue
+            meta_path = os.path.join(det_dir, META_FILE)
+            spec_path = os.path.join(det_dir, SPEC_FILE)
+            result_path = os.path.join(det_dir, RESULT_FILE)
+            meta = read_json_file(meta_path)
+            spec = read_json_file(spec_path)
+            if not meta and not spec:
+                continue
+            meta = meta or {}
+            spec = spec or {}
+            if meta.get("consumed"):
+                continue
+
+            iid = str(meta.get("instance_id") or spec.get("instance_id") or entry)
+            with self._lock:
+                if iid in self._handles and self._is_handle_active_unlocked(self._handles[iid]):
+                    continue
+
+            agent_id = str(meta.get("agent_id") or spec.get("agent_id") or "claude")
+            adapter = self.registry.get(agent_id)
+            if adapter is None:
+                continue
+            tid = str(meta.get("task_id") or spec.get("task_id") or iid)
+            workspace = str(meta.get("workspace") or spec.get("workspace") or self.config.workspace_root)
+            pid = meta.get("pid")
+            try:
+                pid_int = int(pid) if pid is not None else None
+            except (TypeError, ValueError):
+                pid_int = None
+
+            # Case 1: result.json already landed while control plane was down -> auto-recover!
+            if os.path.isfile(result_path):
+                unlink_transient_secrets(det_dir)
+                res = read_json_file(result_path)
+                if res is not None:
+                    usage = res.get("usage") if isinstance(res.get("usage"), dict) else {}
+                    is_err = bool(res.get("is_error", False))
+                    res_status = str(res.get("status") or ("failed" if is_err else "done"))
+                    inst = WorkerInstance(
+                        instance_id=iid,
+                        agent_id=adapter.id,
+                        model=str(meta.get("model") or spec.get("model") or ""),
+                        effort=str(meta.get("effort") or spec.get("effort") or ""),
+                        profile_id=str(meta.get("profile_id") or spec.get("profile_id") or ""),
+                        workspace=workspace,
+                        keep_open=bool(meta.get("keep_open", spec.get("keep_open", False))),
+                        status=res_status,
+                        session_id=str(res.get("session_id") or meta.get("session_id") or ""),
+                        task_id=tid,
+                        permission_mode=str(spec.get("permission_mode") or ""),
+                        session_scope=normalize_session_scope(str(spec.get("session_scope") or "owner")),
+                        gateway_slot=str(spec.get("gateway_slot") or ""),
+                        turn_count=int(res.get("turn_count") or meta.get("turn_count") or 0),
+                        ctx_tokens=int(usage.get("ctx_tokens") or 0),
+                        last_result="" if is_err else self._scrub(str(res.get("text") or "")),
+                        last_error=self._scrub(str(res.get("error_detail") or res.get("text") or "")) if is_err else "",
+                        detached=True,
+                        runner_pid=pid_int,
+                        created_at=float(meta.get("started_at") or time.time()),
+                        last_active_at=float(res.get("completed_at") or time.time()),
+                    )
+                    handle = _PoolHandle(inst, adapter, os.path.join(self.config.tasks_dir, tid), seat_name=str(spec.get("seat_name") or ""))
+                    handle.detached = True
+                    handle.detached_run_dir = det_dir
+                    handle.runner_pid = pid_int
+                    handle.done_ev.set()
+                    handle.turn_done_ev.set()
+                    handle.last_turn_completed_delivered = True
+                    with self._lock:
+                        self._handles[iid] = handle
+
+                    meta["consumed"] = True
+                    meta["status"] = res_status
+                    try:
+                        atomic_write_json(meta_path, meta)
+                    except OSError:
+                        pass
+
+                    summary["recovered"].append(
+                        {
+                            "instance_id": iid,
+                            "task_id": tid,
+                            "agent_id": adapter.id,
+                            "status": res_status,
+                            "is_error": is_err,
+                            "text": self._scrub(str(res.get("text") or "")),
+                            "error_detail": self._scrub(str(res.get("error_detail") or "")),
+                            "session_id": inst.session_id,
+                            "turn_count": inst.turn_count,
+                            "usage": usage,
+                            "spec": spec,
+                            "meta": meta,
+                            "result": res,
+                        }
+                    )
+                    continue
+
+            # Case 2: runner pid is alive AND verified as matching detached_runner for this run_dir -> reattach seamlessly!
+            if pid_int and is_detached_runner_alive(pid_int, det_dir):
+                cur_status = str(meta.get("status") or "running")
+                if cur_status not in ("starting", "running", "warm_standby"):
+                    cur_status = "running"
+                inst = WorkerInstance(
+                    instance_id=iid,
+                    agent_id=adapter.id,
+                    model=str(meta.get("model") or spec.get("model") or ""),
+                    effort=str(meta.get("effort") or spec.get("effort") or ""),
+                    profile_id=str(meta.get("profile_id") or spec.get("profile_id") or ""),
+                    workspace=workspace,
+                    keep_open=bool(meta.get("keep_open", spec.get("keep_open", False))),
+                    status=cur_status,
+                    session_id=str(meta.get("session_id") or spec.get("session_id") or ""),
+                    task_id=tid,
+                    permission_mode=str(spec.get("permission_mode") or ""),
+                    session_scope=normalize_session_scope(str(spec.get("session_scope") or "owner")),
+                    gateway_slot=str(spec.get("gateway_slot") or ""),
+                    turn_count=int(meta.get("turn_count") or 0),
+                    detached=True,
+                    runner_pid=pid_int,
+                    created_at=float(meta.get("started_at") or time.time()),
+                    last_active_at=float(meta.get("last_heartbeat_at") or time.time()),
+                )
+                handle = _PoolHandle(
+                    inst,
+                    adapter,
+                    os.path.join(self.config.tasks_dir, tid),
+                    is_chief=bool(spec.get("is_chief", False)),
+                    seat_name=str(spec.get("seat_name") or ""),
+                )
+                handle.detached = True
+                handle.detached_run_dir = det_dir
+                handle.runner_pid = pid_int
+                handle.cwd = str(spec.get("cwd") or workspace)
+                handle.inflight_turns = 0 if cur_status == "warm_standby" else 1
+                if handle.inflight_turns > 0:
+                    handle.turn_done_ev.clear()
+                else:
+                    handle.turn_done_ev.set()
+
+                # Restore persisted cursor to avoid replaying historical events, turn_complete, or control_request cards
+                events_path = os.path.join(det_dir, EVENTS_FILE)
+                cursor_doc = read_json_file(os.path.join(det_dir, CURSOR_FILE))
+                if cursor_doc is not None:
+                    saved_off = max(0, int(cursor_doc.get("events_offset") or 0))
+                    try:
+                        fsize = os.path.getsize(events_path) if os.path.isfile(events_path) else 0
+                    except OSError:
+                        fsize = 0
+                    handle.events_offset = min(saved_off, fsize)
+                    handle.last_event_seq = max(0, int(cursor_doc.get("last_seq") or 0))
+                    for cid in cursor_doc.get("handled_control_ids") or []:
+                        if isinstance(cid, str) and cid:
+                            handle.handled_control_ids.add(cid)
+                elif cur_status == "warm_standby" and os.path.isfile(events_path):
+                    try:
+                        handle.events_offset = os.path.getsize(events_path)
+                    except OSError:
+                        handle.events_offset = 0
+
+                if callable(on_event_factory):
+                    handle.on_event = on_event_factory(inst, spec)
+                if callable(on_complete_factory):
+                    handle.on_complete = on_complete_factory(inst, spec)
+                with self._lock:
+                    self._handles[iid] = handle
+
+                reader = threading.Thread(
+                    target=self._detached_tail_loop,
+                    args=(handle, None),
+                    daemon=True,
+                    name=f"fulcrum-reattach-{iid[-6:]}",
+                )
+                handle.reader_thread = reader
+                reader.start()
+
+                summary["reattached"].append(
+                    {
+                        "instance_id": iid,
+                        "task_id": tid,
+                        "agent_id": adapter.id,
+                        "pid": pid_int,
+                        "status": cur_status,
+                        "spec": spec,
+                        "meta": meta,
+                    }
+                )
+                continue
+
+            # Case 3: runner pid is dead (or PID reused by an unrelated process) and no result.json -> crashed cleanup
+            unlink_transient_secrets(det_dir)
+            if self.tool_permissions:
+                expire_dispatch = getattr(self.tool_permissions, "expire_for_dispatch", None)
+                if callable(expire_dispatch):
+                    expire_dispatch(iid)
+                expire_task = getattr(self.tool_permissions, "expire_for_task", None)
+                if callable(expire_task) and tid:
+                    expire_task(tid)
+            meta["status"] = "interrupted"
+            meta["consumed"] = True
+            try:
+                atomic_write_json(meta_path, meta)
+            except OSError:
+                pass
+            summary["crashed"].append(
+                {
+                    "instance_id": iid,
+                    "task_id": tid,
+                    "agent_id": adapter.id,
+                    "pid": pid_int,
+                    "spec": spec,
+                    "meta": meta,
+                }
+            )
+
+        return summary
 
     def _start_persistent_handle(self, h: _PoolHandle, prompt: str, *, use_resume: bool) -> None:
         _, plan = self._build_launch_for_handle(h, prompt, use_resume=use_resume)
@@ -2179,30 +3300,59 @@ class WorkerPool:
         ).start()
 
     def _persistent_watchdog_loop(self, h: _PoolHandle, proc: subprocess.Popen) -> None:
-        timeout_sec = int(self.config.runtime.get("timeout_sec", 1800))
-        while not h.done_ev.wait(0.5):
+        max_wall = min(float(self.worker_max_wall_sec), float(self.config.runtime.get("timeout_sec", 3600)))
+        idle_limit = float(self.worker_idle_timeout_sec)
+        perm_wait_since = 0.0
+        while not h.done_ev.wait(0.05):
             if proc.poll() is not None:
                 kill_process_group(proc.pid)
                 break
             now_mono = awake_clock()
             has_pending = self.has_pending_permissions(h.instance.instance_id)
+            timed_out_reason = ""
+            close_stdin = False
             with h.lock:
+                waiting_perm = has_pending or bool(h.pending_permissions)
+                if waiting_perm:
+                    if perm_wait_since <= 0.0:
+                        perm_wait_since = now_mono
+                    h.last_output_mono = now_mono
+                    continue
+                elif perm_wait_since > 0.0:
+                    waited = max(0.0, now_mono - perm_wait_since)
+                    perm_wait_since = 0.0
+                    h.batch_start += waited
+                    h.wall_start_mono += waited
+                    h.last_output_mono = now_mono
+
                 if h.inflight_turns > 0:
-                    if not has_pending and not h.pending_permissions and now_mono - h.batch_start > timeout_sec:
+                    if now_mono - h.wall_start_mono >= max_wall:
+                        timed_out_reason = f"worker_max_wall_sec exceeded ({now_mono - h.wall_start_mono:.1f}s >= {max_wall:.1f}s)"
+                    elif now_mono - h.last_output_mono >= idle_limit:
+                        timed_out_reason = f"worker_idle_timeout_sec exceeded ({now_mono - h.last_output_mono:.1f}s >= {idle_limit:.1f}s)"
+                    if timed_out_reason:
+                        h.timeout_reason = timed_out_reason
                         h.done_ev.set()
-                        kill_process_group(proc.pid)
-                        break
-                    continue
-                if h.instance.keep_open or has_pending or h.pending_permissions:
-                    continue
-                if self.idle_warm_sec > 0 and now_mono - h.idle_since >= self.idle_warm_sec:
-                    h.done_ev.set()
-                    if proc.stdin and not proc.stdin.closed:
-                        try:
-                            proc.stdin.close()
-                        except Exception:
-                            pass
-                    break
+                    else:
+                        continue
+                else:
+                    if h.instance.keep_open:
+                        continue
+                    if self.idle_warm_sec > 0 and now_mono - h.idle_since >= self.idle_warm_sec:
+                        h.done_ev.set()
+                        close_stdin = True
+
+            if timed_out_reason:
+                self._cancel_handle_permissions(h)
+                terminate_process_group(proc.pid, grace_sec=self.kill_grace_sec)
+                break
+            if close_stdin:
+                if proc.stdin and not proc.stdin.closed:
+                    try:
+                        proc.stdin.close()
+                    except Exception:
+                        pass
+                break
 
     def _record_event(self, h: _PoolHandle, ev: StreamEvent) -> None:
         scrubbed = StreamEvent(
@@ -2294,13 +3444,17 @@ class WorkerPool:
             respond(False, "当前席位不支持此工具请求。")
             return
         cwd = h.cwd or h.instance.workspace
-        if self.config.runtime.get("l3_guardrails", True):
+        h_scope = normalize_session_scope(h.instance.session_scope)
+        is_ext_ro = h_scope == "external_readonly"
+        if self.config.runtime.get("l3_guardrails", True) or is_ext_ro:
             hit = check_tool_invocation(
                 tool,
                 inputs,
                 collect_protected_paths(self.config),
                 cwd=cwd,
-                readable_reports=self.config.reports_dir if h.is_chief else "",
+                readable_reports="" if is_ext_ro else (self.config.reports_dir if h.is_chief else ""),
+                session_scope=h_scope,
+                read_only=is_ext_ro,
             )
             if hit:
                 respond(False, f"L3 guardrail blocked: {hit[0]}")
@@ -2315,7 +3469,9 @@ class WorkerPool:
         stderr_path: str,
     ) -> None:
         transcript_path = os.path.join(h.run_dir, "stream.jsonl")
-        guard_enabled = bool(self.config.runtime.get("l3_guardrails", True)) and not h.adapter.capabilities.supports_pretool_hook
+        h_scope = normalize_session_scope(h.instance.session_scope)
+        is_ext_ro = h_scope == "external_readonly"
+        guard_enabled = (bool(self.config.runtime.get("l3_guardrails", True)) or is_ext_ro) and not h.adapter.capabilities.supports_pretool_hook
         protected_paths = collect_protected_paths(self.config) if guard_enabled else []
         turn_events: List[StreamEvent] = []
         l3_blocked: Optional[Tuple[str, str]] = None
@@ -2324,6 +3480,8 @@ class WorkerPool:
             assert proc.stdout is not None
             with stream_transcript(transcript_path) as append_transcript:
                 for raw_line in iter(proc.stdout.readline, ""):
+                    with h.lock:
+                        h.last_output_mono = awake_clock()
                     append_transcript(self._scrub(raw_line))
                     parsed = h.adapter.parse_stream_line(
                         raw_line,
@@ -2349,7 +3507,9 @@ class WorkerPool:
                                 tool_input if isinstance(tool_input, dict) else {"command": str(tool_input)},
                                 protected_paths=protected_paths,
                                 cwd=h.cwd or h.instance.workspace,
-                                readable_reports=self.config.reports_dir if h.is_chief else "",
+                                readable_reports="" if is_ext_ro else (self.config.reports_dir if h.is_chief else ""),
+                                session_scope=h_scope,
+                                read_only=is_ext_ro,
                             )
                             if hit:
                                 l3_blocked = hit
@@ -2386,6 +3546,8 @@ class WorkerPool:
                                     h.instance.last_active_at = time.time()
                                     if outcome.session_id:
                                         h.instance.session_id = outcome.session_id
+                                    if outcome.usage and int(outcome.usage.get("ctx_tokens") or 0) > 0:
+                                        h.instance.ctx_tokens = int(outcome.usage["ctx_tokens"])
                                     if not outcome.is_error:
                                         h.instance.turn_count += 1
                                         h.instance.last_result = outcome.text
@@ -2459,6 +3621,13 @@ class WorkerPool:
                         outcome_to_send = TurnOutcome(
                             text=msg, is_error=True, error_detail=msg, used_tool=True, turn_completed=False
                         )
+                    elif h.timeout_reason:
+                        msg = f"Execution timed out: {h.timeout_reason}"
+                        h.instance.status = "timeout"
+                        h.instance.last_error = msg
+                        outcome_to_send = TurnOutcome(
+                            text=msg, is_error=True, error_detail=msg, turn_completed=False
+                        )
                     else:
                         rc = proc.returncode if proc.returncode is not None else -1
                         err_tail = self._scrub(stderr_tail(stderr_path, 800)) or f"Agent exited with code {rc}"
@@ -2506,14 +3675,17 @@ class WorkerPool:
     def _execute_single_turn(self, h: _PoolHandle, prompt: str, *, use_resume: bool) -> None:
         stderr_path = os.path.join(h.run_dir, f"{h.instance.agent_id}_stderr.log")
         transcript_path = os.path.join(h.run_dir, "stream.jsonl")
-        guard_enabled = bool(self.config.runtime.get("l3_guardrails", True)) and not h.adapter.capabilities.supports_pretool_hook
+        h_scope = normalize_session_scope(h.instance.session_scope)
+        is_ext_ro = h_scope == "external_readonly"
+        guard_enabled = (bool(self.config.runtime.get("l3_guardrails", True)) or is_ext_ro) and not h.adapter.capabilities.supports_pretool_hook
         protected_paths = collect_protected_paths(self.config) if guard_enabled else []
         turn_events: List[StreamEvent] = []
         l3_blocked: Optional[Tuple[str, str]] = None
         proc: Optional[subprocess.Popen] = None
         stderr_reader: Optional[threading.Thread] = None
         timed_out = threading.Event()
-        watchdog: Optional[threading.Timer] = None
+        watchdog_stop = threading.Event()
+        watchdog_thread: Optional[threading.Thread] = None
         rc = -1
 
         try:
@@ -2562,20 +3734,58 @@ class WorkerPool:
                     pass
 
             stderr_reader = capture_stderr(proc, stderr_path, self._scrub)
-            timeout_sec = int(self.config.runtime.get("timeout_sec", 1800))
+            max_wall = min(float(self.worker_max_wall_sec), float(self.config.runtime.get("timeout_sec", 3600)))
+            idle_limit = float(self.worker_idle_timeout_sec)
+            now_start = awake_clock()
+            with h.lock:
+                h.wall_start_mono = now_start
+                h.last_output_mono = now_start
+                h.timeout_reason = ""
 
-            def expire() -> None:
-                timed_out.set()
-                if proc is not None:
-                    kill_process_group(proc.pid)
+            def _single_watchdog() -> None:
+                perm_wait_since = 0.0
+                while not watchdog_stop.wait(0.05):
+                    if proc is None or proc.poll() is not None:
+                        break
+                    now_mono = awake_clock()
+                    has_pending = self.has_pending_permissions(h.instance.instance_id)
+                    reason = ""
+                    with h.lock:
+                        waiting_perm = has_pending or bool(h.pending_permissions)
+                        if waiting_perm:
+                            if perm_wait_since <= 0.0:
+                                perm_wait_since = now_mono
+                            h.last_output_mono = now_mono
+                            continue
+                        elif perm_wait_since > 0.0:
+                            waited = max(0.0, now_mono - perm_wait_since)
+                            perm_wait_since = 0.0
+                            h.wall_start_mono += waited
+                            h.last_output_mono = now_mono
+                        if now_mono - h.wall_start_mono >= max_wall:
+                            reason = f"worker_max_wall_sec exceeded ({now_mono - h.wall_start_mono:.1f}s >= {max_wall:.1f}s)"
+                        elif now_mono - h.last_output_mono >= idle_limit:
+                            reason = f"worker_idle_timeout_sec exceeded ({now_mono - h.last_output_mono:.1f}s >= {idle_limit:.1f}s)"
+                        if reason:
+                            h.timeout_reason = reason
+                    if reason:
+                        timed_out.set()
+                        self._cancel_handle_permissions(h)
+                        terminate_process_group(proc.pid, grace_sec=self.kill_grace_sec)
+                        break
 
-            watchdog = threading.Timer(timeout_sec, expire)
-            watchdog.daemon = True
-            watchdog.start()
+            watchdog_thread = threading.Thread(
+                target=_single_watchdog,
+                daemon=True,
+                name=f"fulcrum-single-guard-{h.instance.instance_id[-6:]}",
+            )
+            watchdog_thread.start()
 
             assert proc.stdout is not None
             with stream_transcript(transcript_path) as append_transcript:
                 for raw_line in iter(proc.stdout.readline, ""):
+                    with h.lock:
+                        h.last_output_mono = awake_clock()
                     append_transcript(self._scrub(raw_line))
                     parsed = h.adapter.parse_stream_line(
                         raw_line,
@@ -2587,15 +3797,19 @@ class WorkerPool:
                         detail = ev.detail or {}
                         if detail.get("session_id"):
                             h.instance.session_id = str(detail["session_id"])
-                        if guard_enabled and ev.kind == "tool_use":
+                        if (guard_enabled or normalize_session_scope(h.instance.session_scope) == "external_readonly") and ev.kind == "tool_use":
                             tool_name = str(detail.get("tool") or "tool")
                             tool_input = detail.get("input") or detail.get("item") or {"command": detail.get("command") or ""}
+                            h_scope = normalize_session_scope(h.instance.session_scope)
+                            is_ext_ro = h_scope == "external_readonly"
                             hit = check_tool_invocation(
                                 tool_name,
                                 tool_input if isinstance(tool_input, dict) else {"command": str(tool_input)},
-                                protected_paths=protected_paths,
+                                protected_paths=protected_paths or collect_protected_paths(self.config),
                                 cwd=h.instance.workspace,
-                                readable_reports=self.config.reports_dir if h.is_chief else "",
+                                readable_reports="" if is_ext_ro else (self.config.reports_dir if h.is_chief else ""),
+                                session_scope=h_scope,
+                                read_only=is_ext_ro,
                             )
                             if hit:
                                 l3_blocked = hit
@@ -2618,14 +3832,14 @@ class WorkerPool:
                         break
 
             try:
-                rc = proc.wait(timeout=timeout_sec)
+                rc = proc.wait(timeout=max(5.0, self.kill_grace_sec + 2.0))
             except subprocess.TimeoutExpired:
-                kill_process_group(proc.pid)
+                terminate_process_group(proc.pid, grace_sec=self.kill_grace_sec)
                 timed_out.set()
                 rc = -1
         except Exception as exc:
             if proc is not None and proc.poll() is None:
-                kill_process_group(proc.pid)
+                terminate_process_group(proc.pid, grace_sec=self.kill_grace_sec)
             err_msg = self._scrub(str(exc))
             with h.lock:
                 h.inflight_turns = 0
@@ -2641,8 +3855,9 @@ class WorkerPool:
                 self._notify_slot_freed()
             return
         finally:
-            if watchdog is not None:
-                watchdog.cancel()
+            watchdog_stop.set()
+            if watchdog_thread is not None:
+                watchdog_thread.join(timeout=1.0)
             if proc is not None and proc.stdout and not proc.stdout.closed:
                 try:
                     proc.stdout.close()
@@ -2672,7 +3887,8 @@ class WorkerPool:
             err_tail = self._scrub(stderr_tail(stderr_path, 1200))
             if timed_out.is_set():
                 outcome.is_error = True
-                outcome.error_detail = (outcome.error_detail + "\n" if outcome.error_detail else "") + "Execution timed out"
+                reason_txt = h.timeout_reason or "Execution timed out"
+                outcome.error_detail = (outcome.error_detail + "\n" if outcome.error_detail else "") + f"Execution timed out: {reason_txt}"
             elif rc != 0:
                 outcome.is_error = True
                 detail_msg = outcome.error_detail or err_tail or f"{h.instance.agent_id} exited with code {rc}"
@@ -2688,8 +3904,10 @@ class WorkerPool:
             h.instance.last_active_at = time.time()
             if outcome.session_id:
                 h.instance.session_id = outcome.session_id
+            if outcome.usage and int(outcome.usage.get("ctx_tokens") or 0) > 0:
+                h.instance.ctx_tokens = int(outcome.usage["ctx_tokens"])
             if outcome.is_error:
-                h.instance.status = "failed"
+                h.instance.status = "timeout" if timed_out.is_set() else "failed"
                 h.instance.last_error = outcome.error_detail or outcome.text
             else:
                 h.instance.turn_count += 1
@@ -2812,6 +4030,10 @@ class CompositeRuntime(BaseAgentRuntime):
             if outcome.session_id:
                 session.session_id = outcome.session_id
             session.initialized = True
+            if outcome.usage and int(outcome.usage.get("ctx_tokens") or 0) > 0:
+                session.ctx_tokens = int(outcome.usage["ctx_tokens"])
+            elif inst.ctx_tokens > 0:
+                session.ctx_tokens = int(inst.ctx_tokens)
             if not outcome.is_error:
                 session.turn_count += 1
             session.status = "failed" if outcome.is_error else ("warm_standby" if inst.status == "warm_standby" else "done")
@@ -2834,6 +4056,7 @@ class CompositeRuntime(BaseAgentRuntime):
             workspace=work_dir,
             system_prompt=system_prompt,
             permission_mode=effective_permission_mode(self.config, seat),
+            session_scope=normalize_session_scope(getattr(session, "session_scope", "owner")),
             keep_open=session.keep_open,
             gateway_slot=seat.gateway_id,
             task_id=session.task_id,
@@ -2891,10 +4114,10 @@ class CompositeRuntime(BaseAgentRuntime):
                 return True
         return False
 
-    def shutdown(self) -> None:
+    def shutdown(self, *, preserve_detached: bool = False) -> None:
         self.claude.shutdown()
         self.codex.shutdown()
-        self.pool.shutdown()
+        self.pool.shutdown(preserve_detached=preserve_detached)
 
 
 def create_runtime(config: FulcrumConfig, gateway_manager: GatewayManager) -> BaseAgentRuntime:

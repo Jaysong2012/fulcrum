@@ -23,11 +23,44 @@ class InboundMessage:
     sender_id: str = "owner"
     sender_name: str = "Owner"
     is_owner: bool = True
+    session_scope: str = "owner"  # owner | external_readonly
     message_id: str = field(default_factory=lambda: new_id("in"))
     reply_to: str = ""
     attachments: List[Dict[str, Any]] = field(default_factory=list)
     metadata: Dict[str, Any] = field(default_factory=dict)
     created_at: float = field(default_factory=time.time)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class DispatchSpec:
+    """Structured dispatch specification supporting dynamic CLI selection, SessionScope & TopicCoordinator."""
+
+    title: str
+    prompt: str
+    worker: str = "auto"
+    task_id: str = ""
+    repo: str = ""
+    branch: str = ""
+    source_adapter: str = "web"
+    channel_id: str = "chief"
+    callback_chief: bool = True
+    agent: str = ""
+    model: str = ""
+    effort: str = ""
+    profile: str = ""
+    worktree: str = ""
+    workspace: str = ""
+    keep_open: bool = False
+    permission_mode: str = ""
+    system_prompt: str = ""
+    session_scope: str = "owner"  # owner | external_readonly
+    topic_key: str = ""
+    topic_mode: str = "read"  # read | write
+    exclusive_write: bool = False
+    caller_key: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -86,6 +119,11 @@ class DecisionItem:
     links: List[Dict[str, str]] = field(default_factory=list)
     scope: str = "goal"  # task | goal | tool
     dispatch_id: str = ""
+    short_no: int = 0
+    initiator: str = ""
+    source_channel: str = ""
+    origin_quote: str = ""
+    impact_summary: str = ""
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
 
@@ -138,6 +176,9 @@ class SessionRecord:
     effort: str = ""
     keep_open: bool = False
     profile_id: str = ""
+    ctx_tokens: int = 0
+    compact_count: int = 0
+    session_scope: str = "owner"  # owner | external_readonly
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
 
