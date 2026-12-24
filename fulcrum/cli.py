@@ -497,6 +497,12 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
     if not prompt:
         print("Either --prompt or --prompt-file is required.", file=sys.stderr)
         return 1
+    domains: List[str] = []
+    for raw_dom in getattr(args, "domain", None) or []:
+        for part in str(raw_dom or "").split(","):
+            clean = part.strip()
+            if clean and clean not in domains:
+                domains.append(clean)
     payload = {
         "worker": args.worker,
         "agent": args.agent,
@@ -511,6 +517,14 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         "repo": args.repo,
         "branch": args.branch,
         "callback_chief": not args.no_callback,
+        "worker_role": getattr(args, "role", "") or "",
+        "exec_mode": getattr(args, "exec_mode", "") or "",
+        "tier": getattr(args, "tier", "") or "",
+        "cr_round": getattr(args, "cr_round", 1),
+        "max_cr_rounds": getattr(args, "max_cr_rounds", None),
+        "domains": domains,
+        "base_ref": getattr(args, "base_ref", "") or "",
+        "prior_review_summary": getattr(args, "prior_review_summary", "") or "",
     }
     res = _api_request(cfg, "POST", "/api/dispatch", payload)
     if res is None:
@@ -1042,6 +1056,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_dp.add_argument("--title", required=True)
     p_dp.add_argument("--repo", default="")
     p_dp.add_argument("--branch", default="")
+    p_dp.add_argument("--role", default="", help="Worker role policy: normal | research | coding | review (cr) | audit | custom")
+    p_dp.add_argument("--exec-mode", default="", help="Execution mode: auto | read | write")
+    p_dp.add_argument("--tier", default="", help="Change governance tier: t0 | t1 | t2")
+    p_dp.add_argument("--cr-round", type=int, default=1, help="Code Review round index (>= 1)")
+    p_dp.add_argument("--max-cr-rounds", type=int, default=None, help="Override max CR rounds ceiling (defaults by tier)")
+    p_dp.add_argument("--domain", action="append", default=[], help="Domain micro-checklist (repeatable or comma-separated: python, java, go, frontend, database, security)")
+    p_dp.add_argument("--base-ref", default="", help="Base git ref for review diff (default: merge-base)")
+    p_dp.add_argument("--prior-review-summary", default="", help="Blocking summary from prior CR round for convergence")
     p_dp.add_argument("--prompt", default="")
     p_dp.add_argument("--prompt-file", default="")
     p_dp.add_argument("--no-callback", action="store_true")

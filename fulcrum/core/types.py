@@ -36,7 +36,7 @@ class InboundMessage:
 
 @dataclass
 class DispatchSpec:
-    """Structured dispatch specification supporting dynamic CLI selection, SessionScope & TopicCoordinator."""
+    """Structured dispatch specification supporting dynamic CLI selection, Role Prompts, SessionScope & TopicCoordinator."""
 
     title: str
     prompt: str
@@ -61,6 +61,14 @@ class DispatchSpec:
     topic_mode: str = "read"  # read | write
     exclusive_write: bool = False
     caller_key: str = ""
+    worker_role: str = ""  # "" | normal | research | coding | review | cr | audit | custom
+    exec_mode: str = ""    # "" | auto | read | write
+    tier: str = ""         # "" | t0 | t1 | t2
+    cr_round: int = 1
+    max_cr_rounds: Optional[int] = None
+    domains: List[str] = field(default_factory=list)
+    base_ref: str = ""
+    prior_review_summary: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -179,6 +187,13 @@ class SessionRecord:
     ctx_tokens: int = 0
     compact_count: int = 0
     session_scope: str = "owner"  # owner | external_readonly
+    worker_role: str = ""
+    exec_mode: str = ""
+    tier: str = ""
+    cr_round: int = 1
+    max_cr_rounds: int = 0
+    domains: List[str] = field(default_factory=list)
+    cr_verdict: str = ""
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
 

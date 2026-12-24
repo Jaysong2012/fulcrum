@@ -230,6 +230,13 @@ class StateStore:
             ("ctx_tokens", "INTEGER NOT NULL DEFAULT 0"),
             ("compact_count", "INTEGER NOT NULL DEFAULT 0"),
             ("session_scope", "TEXT NOT NULL DEFAULT 'owner'"),
+            ("worker_role", "TEXT NOT NULL DEFAULT ''"),
+            ("exec_mode", "TEXT NOT NULL DEFAULT ''"),
+            ("tier", "TEXT NOT NULL DEFAULT ''"),
+            ("cr_round", "INTEGER NOT NULL DEFAULT 1"),
+            ("max_cr_rounds", "INTEGER NOT NULL DEFAULT 0"),
+            ("domains_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("cr_verdict", "TEXT NOT NULL DEFAULT ''"),
         )
         for col, ddl in session_additions:
             if col not in session_cols:
@@ -357,8 +364,9 @@ class StateStore:
                     turn_count, worktrees_json, last_step, last_result_preview, gateway_slot,
                     instance_id, agent_id, model, effort, keep_open, profile_id,
                     ctx_tokens, compact_count, session_scope,
+                    worker_role, exec_mode, tier, cr_round, max_cr_rounds, domains_json, cr_verdict,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(task_id) DO UPDATE SET
                     seat_id=excluded.seat_id,
                     seat_name=excluded.seat_name,
@@ -385,6 +393,13 @@ class StateStore:
                     ctx_tokens=excluded.ctx_tokens,
                     compact_count=excluded.compact_count,
                     session_scope=excluded.session_scope,
+                    worker_role=excluded.worker_role,
+                    exec_mode=excluded.exec_mode,
+                    tier=excluded.tier,
+                    cr_round=excluded.cr_round,
+                    max_cr_rounds=excluded.max_cr_rounds,
+                    domains_json=excluded.domains_json,
+                    cr_verdict=excluded.cr_verdict,
                     updated_at=excluded.updated_at
                 """,
                 (
@@ -414,6 +429,13 @@ class StateStore:
                     int(rec.ctx_tokens or 0),
                     int(rec.compact_count or 0),
                     rec.session_scope or "owner",
+                    rec.worker_role or "",
+                    rec.exec_mode or "",
+                    rec.tier or "",
+                    max(1, int(rec.cr_round or 1)),
+                    max(0, int(rec.max_cr_rounds or 0)),
+                    json.dumps(list(rec.domains or []), ensure_ascii=False),
+                    rec.cr_verdict or "",
                     rec.created_at,
                     rec.updated_at,
                 ),
@@ -421,6 +443,13 @@ class StateStore:
 
     def _row_to_session(self, row: sqlite3.Row) -> SessionRecord:
         keys = set(row.keys())
+        raw_domains = row["domains_json"] if "domains_json" in keys else "[]"
+        try:
+            parsed_domains = json.loads(raw_domains or "[]")
+            if not isinstance(parsed_domains, list):
+                parsed_domains = []
+        except (ValueError, TypeError):
+            parsed_domains = []
         return SessionRecord(
             task_id=row["task_id"],
             seat_id=row["seat_id"],
@@ -448,6 +477,13 @@ class StateStore:
             ctx_tokens=int(row["ctx_tokens"]) if "ctx_tokens" in keys else 0,
             compact_count=int(row["compact_count"]) if "compact_count" in keys else 0,
             session_scope=(row["session_scope"] or "owner") if "session_scope" in keys else "owner",
+            worker_role=(row["worker_role"] or "") if "worker_role" in keys else "",
+            exec_mode=(row["exec_mode"] or "") if "exec_mode" in keys else "",
+            tier=(row["tier"] or "") if "tier" in keys else "",
+            cr_round=int(row["cr_round"] or 1) if "cr_round" in keys else 1,
+            max_cr_rounds=int(row["max_cr_rounds"] or 0) if "max_cr_rounds" in keys else 0,
+            domains=[str(d) for d in parsed_domains if str(d).strip()],
+            cr_verdict=(row["cr_verdict"] or "") if "cr_verdict" in keys else "",
             created_at=float(row["created_at"]),
             updated_at=float(row["updated_at"]),
         )

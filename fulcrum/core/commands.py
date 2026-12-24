@@ -127,11 +127,26 @@ def format_fleet_markdown(kernel: Any) -> str:
             st = inst.get("status", "idle")
             badge = _INSTANCE_STATUS_LABELS.get(st, st)
             model_part = f" · `{inst['model']}`" if inst.get("model") else ""
+            role_tags = []
+            wrole = str(inst.get("worker_role") or "").strip().lower()
+            wtier = str(inst.get("tier") or "").strip().upper()
+            if wrole in ("review", "cr"):
+                cr_r = int(inst.get("cr_round") or 1)
+                cr_m = int(inst.get("max_cr_rounds") or 0)
+                cr_str = f"CR {cr_r}/{cr_m}" if cr_m else f"CR {cr_r}"
+                role_tags.append(f"{wtier} {cr_str}".strip())
+                if inst.get("cr_verdict"):
+                    role_tags.append(f"verdict={inst['cr_verdict']}")
+            elif wrole:
+                role_tags.append(f"{wrole}/{wtier}" if wtier else wrole)
+            elif wtier:
+                role_tags.append(wtier)
+            role_part = f" · `{' · '.join(role_tags)}`" if role_tags else ""
             ko_part = " · `keep_open`" if inst.get("keep_open") else ""
             step_part = f" — {inst['last_step']}" if inst.get("last_step") else ""
             lines.append(
                 f"- **`{inst['instance_id']}`** [`{inst.get('agent_id', '')}`{model_part}] "
-                f"`{st}` ({badge}){ko_part}{step_part}"
+                f"`{st}` ({badge}){role_part}{ko_part}{step_part}"
             )
     return "\n".join(lines)
 

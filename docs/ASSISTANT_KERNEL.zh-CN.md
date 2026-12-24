@@ -31,7 +31,7 @@ Fulcrum 采用三层清晰分工，彻底取代旧版固定席位绑定：
 - **默认引擎迁移**：若未显式配置 `execution.default_agent`，自动从 `runtime.provider` 归一映射（`claude-code` → `claude`、`openai-codex` → `codex`）。
 - **角色预设派生**：若配置中未显式提供 `profiles`，内核自动将每个旧 `fleet.workers` 条目无损映射为同名 `profiles.<id>`，保留原有提示词、工作目录、权限模式与首选网关；旧式 `worker` 参数在 `/api/dispatch`、CLI 与委托协议中仍可按预设名匹配。
 - **二进制路径合并**：`agents.claude.bin` / `agents.codex.bin` 自动兼容读取旧 `runtime.claude_bin` / `runtime.codex_bin`。
-- **SQLite 增量迁移**：启动时自动执行幂等 `ALTER TABLE ... ADD COLUMN` 与 `CREATE TABLE IF NOT EXISTS`，为 `sessions` 补齐 `instance_id`、`agent_id`、`model`、`effort`、`keep_open`、`profile_id`、`ctx_tokens`、`compact_count`、`session_scope`，为 `decisions` 补齐 `scope`、`dispatch_id`、`short_no`、`initiator`、`source_channel`、`origin_quote`、`impact_summary`，并自动建立 `automations`、`automation_runs`、`items`、`topics`、`topic_subscribers` 表，历史数据零丢失。
+- **SQLite 增量迁移**：启动时自动执行幂等 `ALTER TABLE ... ADD COLUMN` 与 `CREATE TABLE IF NOT EXISTS`，为 `sessions` 补齐 `instance_id`、`agent_id`、`model`、`effort`、`keep_open`、`profile_id`、`ctx_tokens`、`compact_count`、`session_scope`、`worker_role`、`exec_mode`、`tier`、`cr_round`、`max_cr_rounds`、`domains_json`、`cr_verdict`，为 `decisions` 补齐 `scope`、`dispatch_id`、`short_no`、`initiator`、`source_channel`、`origin_quote`、`impact_summary`，并自动建立 `automations`、`automation_runs`、`items`、`topics`、`topic_subscribers` 表，历史数据零丢失。
 
 ### Detached Worker 重启重连、双阈值看门狗与真实 `ctx_tokens` 水位
 
@@ -165,14 +165,20 @@ Fulcrum 将 L2 待决项按 `scope` 精细分层，避免单个子任务的阻�
 - **原生 Hook 引擎（`supports_pretool_hook=True`，当前为 Claude Code）**：在危险命令或受保护凭据/配置文件读取执行**之前**同步拦截，把拒绝原因反馈给模型，让其寻找允许的替代方案。
 - **非 Hook 引擎（`supports_pretool_hook=False`，包括 Codex、Gemini CLI 及通用第三方 CLI）**：自动降级为内核流式事件监控（`check_tool_invocation`）；观察到命中高风险规则的 `tool_use` 事件时，立即写入 `l3_blocked` 事件并通过进程组强杀（`kill_process_group`）阻断后续操作。由于事件可能晚于操作启动到达，阻断后需由助理或负责人核查现场影响。
 
-### 3. 提示词与工作目录进入执行进程的方式
+### 3. 提示词分层路由与工作目录进入执行进程的方式
 
 自定义提示词（`system_prompt` 或 `system_prompt_file`，支持 `{seat_name}` 与 `{task_id}` 占位符）用于补充专业职责与输出格式；内核内置的身份、目录与操作协议始终保留，冲突时以内核规则为准。
+
+动态 Worker 还支持基于 `fulcrum/core/role_prompts.py` 的 **「通用底座 + 正交角色策略 + Tier 分级（`T0`/`T1`/`T2`）+ 语言/领域微清单（`python`/`java`/`go`/`frontend`/`database`/`security`）」分层 Prompt 注入**（无显式传参时 100% 保持原底座零稀释；支持在 `config.json` 的 `prompts.{roles,domains,tiers}` 追加或覆盖角色模板与领域清单，且角色文件受 `check_protected_file_path` 边界保护）：
+- **只读调研/审计（`research`、`audit` 或 `normal` + `exec_mode="read"`）**：自动收敛 `read_only`，仅挂载极简只读证据约定，绝不注入编码/CR 长规范。
+- **编码开发（`coding` 或 `normal` + `exec_mode="write"`）**：注入语言无关编码工程标准（反熵增最小变更、禁双轨特判与搭车改动、6 项高危工程自检、**Stop Rule 止损转 L2**、与机器检查解耦的语义 Self-Diff、真实测试闭环与结构化交付报告），并按 `T0`（<=150 行禁 DDL）/ `T1`（<=400 行）/ `T2`（Plan-First + 故障注入单测）分级约束。
+- **独立对抗式 Code Review（`review` / `cr`）**：自动锁定 `read_only`，支持 `cr_round` / `base_ref` / `prior_review_summary` 复审收敛、五刀正交审查（第 0 刀需求对齐 + 第 1~4 刀，P1 过度工程化严格限定 3 类客观事实防误杀）、实锤验证器（所有 P0/P1 引用须本轮实读核证、复用测试须核对 `HEAD` SHA 一致）、三态裁决解析（`LGTM` / `LGTM_WITH_NITS` / `REQUEST_CHANGES` + `nit_cap`，0 阻塞项仅剩 Nit 直接放行并在回调 Chief 时附带止停指引）。
+- **调度层硬熔断与只读防越权**：在获取 `_dispatch_lock` 之前执行——`external_readonly` 传入 `coding` / `exec_mode="write"` 或自定义写角色直接拒绝（`readonly_scope_cannot_write`）；`review`/`cr` 当 `cr_round > max_cr_rounds`（默认 `T0=2` / `T1=2` / `T2=3`）时直接拦截（`cr_round_limit_reached`）并自动通过 `DecisionCenter` 生成 `scope="task"` 的 5 段 L2 待拍板卡片。
 
 | 执行场景 | 执行进程实际收到的上下文 | 结果去向 |
 | --- | --- | --- |
 | 助理规划委托 | 助理职责、可选补充提示词、委托 JSON 协议、可用 Agent CLI 列表与 `profiles`、并发预算、目标/授权范围/补充说明、分级压缩工单记录（附 `report_path`）及已答复决定 | 结构化动作交内核状态机。Claude 助理通过 `--add-dir` 读取归档报告目录。 |
-| 动态 Worker 执行工单 | 角色预设或单次覆盖的提示词、工单协议、实际执行目录（或工作树）、本工单要求、原始目标、授权范围、用户答复及任务 Gate 决议 | 流式事件写入 `stream_events` 并推送 SSE；完整报告归档至 `report.md` 并回传助理或发起方。 |
+| 动态 Worker 执行工单 | 通用底座 + 按需挂载的角色策略/分级规则/领域微清单 + 角色预设或单次覆盖提示词、实际执行目录（或工作树）、本工单要求、原始目标、授权范围、用户答复及任务 Gate 决议 | 流式事件写入 `stream_events` 并推送 SSE；CR 角色自动解析 `cr_verdict` 并附带止停指引回传助理；完整报告归档至 `report.md`。 |
 | 用户直接与助理聊天 | 按 `(adapter, channel_id)` 隔离的会话上下文，自动附带实时委托与待决摘要 | 回复返回原渠道；变更提示词、模型、运行时或工作目录后自动开启新会话。 |
 
 ---
@@ -197,7 +203,8 @@ python3 -m unittest discover -s tests -p 'test_waterline.py' -v        # 验证 
 python3 -m unittest discover -s tests -p 'test_automations.py' -v      # 验证 Cron/Webhook/--precheck 与四态 Items
 python3 -m unittest discover -s tests -p 'test_interactive_ux.py' -v   # 验证活进度卡、5段 L2 卡、#N 秒批与热注入
 python3 -m unittest discover -s tests -p 'test_topic_coordinator.py' -v # 验证 SessionScope 隔离与 TopicCoordinator
+python3 -m unittest discover -s tests -p 'test_role_prompts.py' -v      # 验证按角色分层 Prompt、Tier 分级、领域微清单与 CR 硬熔断
 python3 -m unittest discover -s tests -p 'test_dynamic_dispatch.py' -v # 验证动态派发、工作树策略与任务级 Gate
 python3 -m unittest discover -s tests -p 'test_goal_workflow.py' -v    # 验证委托全链路、跨批次工作树延续与重启恢复
-python3 -m unittest discover -s tests -v                               # 运行全部 21 个单元与端到端测试模块
+python3 -m unittest discover -s tests -v                               # 运行全部 22 个单元与端到端测试模块
 ```

@@ -63,6 +63,10 @@ def _profile_schema_template():
         "workspace": "",
         "system_prompt_file": "",
         "gateway_id": "",
+        "worker_role": "",
+        "exec_mode": "",
+        "tier": "",
+        "domains": [],
     }
 
 
@@ -407,6 +411,11 @@ def prepare_changes(cfg, changes, private=None):
             raise ValueError("受保护的文件不能用作角色预设提示词。")
         if prof.gateway_id and prof.gateway_id not in after.gateways:
             raise ValueError(f"角色预设 {pid} 的首选网关不存在：{prof.gateway_id}")
+    for rk, rentry in (after.prompts.roles if after.prompts else {}).items():
+        if isinstance(rentry, dict):
+            rf = str(rentry.get("file") or "").strip()
+            if rf and protected_paths and check_protected_file_path(rf, protected_paths):
+                raise ValueError(f"受保护的文件不能用作角色 `{rk}` 提示词。")
     for name in ("max_planning_turns", "max_turns", "timeout_sec", "max_session_mb", "sticky_window_sec", "idle_warm_sec"):
         if after.runtime[name] < (0 if name in ("idle_warm_sec", "sticky_window_sec") else 1):
             raise ValueError(f"runtime.{name} 超出有效范围。")

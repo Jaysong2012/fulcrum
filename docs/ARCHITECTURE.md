@@ -175,9 +175,15 @@ To prevent AB-BA deadlocks and keep the control plane responsive:
 - **Lock-free I/O:** Concurrency slot reservations and Goal state transitions occur atomically under `_dispatch_lock`; Git worktree operations (`_worktree_lock`, `GIT_TERMINAL_PROMPT=0`), CLI subprocess spawning, and process termination (`_finalize_terminated_handle`) execute **outside** `_dispatch_lock` and `WorkerPool._lock`.
 - **Single-kernel exclusivity:** `kernel.lock` (`fcntl.flock`) prevents two kernel processes from sharing the same SQLite database and worktree root.
 
-### 5.3 Reusable `profiles` & Legacy Config Migration
+### 5.3 Reusable `profiles`, Role-Based Layered Prompts & Legacy Config Migration
 
-- `profiles.<id>` stores optional presets (`agent`, `model`, `effort`, `permission_mode`, `system_prompt`, `system_prompt_file`, `name`, `role`, `workspace`, `gateway_id`) that the assistant or user can reference during dispatch.
+- `profiles.<id>` stores optional presets (`agent`, `model`, `effort`, `permission_mode`, `worker_role`, `exec_mode`, `tier`, `domains`, `system_prompt`, `system_prompt_file`, `name`, `role`, `workspace`, `gateway_id`) that the assistant or user can reference during dispatch.
+- **Role-Based Layered Prompt Routing (`fulcrum/core/role_prompts.py`):** Assembles worker prompts cleanly as `Base Prompt (guardrails/worktree/privacy)` + `Role Policy` + `Tier Rules (T0/T1/T2)` + `Review Convergence Context` + `Domain Micro-checklists` (`python`, `java`, `go`, `frontend`, `database`, `security`, extensible via `prompts.{roles,domains,tiers}`):
+  - Omitting role parameters remains 100% backward compatible (base prompt only, zero attention dilution).
+  - Read-only roles (`research`, `audit`, or `normal` + `exec_mode="read"`) converge to `read_only` and inject only minimal read-only evidence constraints without coding/CR verbosity.
+  - Coding (`coding`, or `normal` + `exec_mode="write"`) injects language-agnostic anti-entropy rules, high-risk concurrency/lock-order/failure-bound checklists, L2 Stop Rules, semantic self-diff checks, real-test verification, and structured delivery format tailored to `T0`/`T1`/`T2`.
+  - Adversarial Code Review (`review` / `cr`) locks `read_only`, supports `cr_round`, `base_ref`, and `prior_review_summary` convergence, enforces the 5-cut framework (Cut 0 requirements alignment + Cuts 1–4 with 3 objective criteria for P1 over-engineering), anti-noise verification (`file:line` read-verified, `HEAD` SHA check for reused test evidence), and tri-state verdict parsing (`LGTM` / `LGTM_WITH_NITS` / `REQUEST_CHANGES` + `nit_cap`).
+  - **Scheduling-layer circuit breaker & `external_readonly` enforcement:** Executed lock-free before `_dispatch_lock`: `external_readonly` sessions requesting write/coding roles are rejected (`readonly_scope_cannot_write`); `review`/`cr` dispatches exceeding `max_cr_rounds` (default `T0=2`, `T1=2`, `T2=3`) are blocked (`cr_round_limit_reached`) and automatically escalate a task-scoped 5-section L2 decision card via `DecisionCenter`.
 - Legacy `fleet.workers` configurations load losslessly: when `execution` is omitted, `max_concurrent_workers` inherits `len(fleet.workers)` and `default_agent` normalizes `runtime.provider`; when `profiles` is omitted, each legacy worker entry is projected into `profiles.<id>`.
 
 ### 5.4 Bundled Mobile Channels (WeChat & Feishu)
@@ -218,7 +224,7 @@ Work orders and Goal batches support four explicit `worktree` strategies:
 
 **Idempotent incremental schema migration (`_migrate_schema_locked`):**
 Existing databases upgrade automatically on startup via `ALTER TABLE ... ADD COLUMN` without data loss:
-- `sessions` adds: `instance_id`, `agent_id`, `model`, `effort`, `keep_open`, `profile_id`, `ctx_tokens`, `compact_count`, `session_scope` (indexed by `idx_sessions_instance_id`).
+- `sessions` adds: `instance_id`, `agent_id`, `model`, `effort`, `keep_open`, `profile_id`, `ctx_tokens`, `compact_count`, `session_scope`, `worker_role`, `exec_mode`, `tier`, `cr_round`, `max_cr_rounds`, `domains_json`, `cr_verdict` (indexed by `idx_sessions_instance_id`).
 - `decisions` adds: `scope` (`goal` | `task` | `tool`), `dispatch_id`, `short_no`, `initiator`, `source_channel`, `origin_quote`, `impact_summary` (indexed by `idx_decisions_dispatch_id`, `idx_decisions_short_no`).
 - `automations`, `automation_runs`, `items`, `topics`, and `topic_subscribers` are created idempotently with `CREATE TABLE IF NOT EXISTS`.
 

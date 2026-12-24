@@ -312,6 +312,81 @@ class ExecutionConfig:
 
 
 @dataclass
+class PromptsConfig:
+    """Optional configuration overrides/extensions for role-based prompts, domain checklists & tier caps."""
+
+    roles: Dict[str, Any] = field(default_factory=dict)
+    domains: Dict[str, str] = field(default_factory=dict)
+    tiers: Dict[str, Dict[str, int]] = field(default_factory=dict)
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> "PromptsConfig":
+        if not isinstance(raw, dict):
+            return cls()
+        roles: Dict[str, Any] = {}
+        raw_roles = raw.get("roles")
+        if isinstance(raw_roles, dict):
+            for k, v in raw_roles.items():
+                rk = str(k).strip().lower()
+                if not rk:
+                    continue
+                if isinstance(v, str):
+                    roles[rk] = v
+                elif isinstance(v, dict):
+                    entry: Dict[str, Any] = {}
+                    if "mode" in v and v["mode"] is not None:
+                        entry["mode"] = str(v["mode"]).strip().lower()
+                    if "content" in v and v["content"] is not None:
+                        entry["content"] = str(v["content"])
+                    if "file" in v and v["file"] is not None:
+                        entry["file"] = str(v["file"]).strip()
+                    if "requires_write" in v:
+                        entry["requires_write"] = bool(v["requires_write"])
+                    roles[rk] = entry
+
+        domains: Dict[str, str] = {}
+        raw_domains = raw.get("domains")
+        if isinstance(raw_domains, dict):
+            for k, v in raw_domains.items():
+                dk = str(k).strip().lower()
+                dv = str(v or "").strip()
+                if dk and dv:
+                    domains[dk] = dv
+
+        tiers: Dict[str, Dict[str, int]] = {}
+        raw_tiers = raw.get("tiers")
+        if isinstance(raw_tiers, dict):
+            for k, v in raw_tiers.items():
+                tk = str(k).strip().lower()
+                if tk not in ("t0", "t1", "t2") or not isinstance(v, dict):
+                    continue
+                t_entry: Dict[str, int] = {}
+                for num_key in ("max_cr_rounds", "nit_cap"):
+                    val = v.get(num_key)
+                    if val is not None and not isinstance(val, bool):
+                        try:
+                            parsed = int(val)
+                            if parsed >= 1:
+                                t_entry[num_key] = parsed
+                        except (ValueError, TypeError):
+                            pass
+                if t_entry:
+                    tiers[tk] = t_entry
+
+        return cls(roles=roles, domains=domains, tiers=tiers)
+
+    def is_empty(self) -> bool:
+        return not (self.roles or self.domains or self.tiers)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "roles": copy.deepcopy(self.roles),
+            "domains": dict(self.domains),
+            "tiers": copy.deepcopy(self.tiers),
+        }
+
+
+@dataclass
 class WorkerProfileConfig:
     """Reusable role/model/prompt preset for dynamically spawned workers."""
 
@@ -326,6 +401,10 @@ class WorkerProfileConfig:
     workspace: str = ""
     system_prompt_file: str = ""
     gateway_id: str = ""
+    worker_role: str = ""
+    exec_mode: str = ""
+    tier: str = ""
+    domains: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {
@@ -345,6 +424,14 @@ class WorkerProfileConfig:
             out["system_prompt_file"] = self.system_prompt_file
         if self.gateway_id:
             out["gateway_id"] = self.gateway_id
+        if self.worker_role:
+            out["worker_role"] = self.worker_role
+        if self.exec_mode:
+            out["exec_mode"] = self.exec_mode
+        if self.tier:
+            out["tier"] = self.tier
+        if self.domains:
+            out["domains"] = list(self.domains)
         return out
 
 
@@ -444,6 +531,7 @@ class FulcrumConfig:
     agents: Dict[str, AgentCliConfig] = field(default_factory=dict)
     execution: ExecutionConfig = field(default_factory=ExecutionConfig)
     profiles: Dict[str, WorkerProfileConfig] = field(default_factory=dict)
+    prompts: PromptsConfig = field(default_factory=PromptsConfig)
     solo_mode: bool = False
 
     @property
@@ -818,6 +906,28 @@ def _parse_profiles(
                 gateway_id=str(
                     item.get("gateway_id") if "gateway_id" in item else (existing.gateway_id if existing else "")
                 ).strip().lower(),
+                worker_role=str(
+                    item.get("worker_role") if "worker_role" in item else (existing.worker_role if existing else "")
+                ).strip().lower(),
+                exec_mode=str(
+                    item.get("exec_mode") if "exec_mode" in item else (existing.exec_mode if existing else "")
+                ).strip().lower(),
+                tier=str(
+                    item.get("tier") if "tier" in item else (existing.tier if existing else "")
+                ).strip().lower(),
+                domains=[
+                    str(d).strip().lower()
+                    for d in (
+                        item.get("domains")
+                        if isinstance(item.get("domains"), list)
+                        else (
+                            [p.strip() for p in str(item.get("domains") or "").split(",") if p.strip()]
+                            if "domains" in item
+                            else (existing.domains if existing else [])
+                        )
+                    )
+                    if str(d).strip()
+                ],
             )
 
     return profiles
@@ -937,6 +1047,7 @@ def config_from_dict(path: str, user_raw: Dict[str, Any], *, prepare_dirs: bool 
         workers,
         explicit_profiles=explicit_profiles,
     )
+    prompts_cfg = PromptsConfig.from_dict(merged.get("prompts"))
 
     return FulcrumConfig(
         config_path=path,
@@ -958,6 +1069,7 @@ def config_from_dict(path: str, user_raw: Dict[str, Any], *, prepare_dirs: bool 
         agents=agents,
         execution=execution,
         profiles=profiles,
+        prompts=prompts_cfg,
     )
 
 
@@ -986,6 +1098,8 @@ def persist_config(config: FulcrumConfig) -> None:
     if config.execution:
         payload["execution"] = config.execution.to_dict()
     payload["profiles"] = {pid: pc.to_dict() for pid, pc in (config.profiles or {}).items()}
+    if config.prompts and not config.prompts.is_empty():
+        payload["prompts"] = config.prompts.to_dict()
 
     gw_section = payload.setdefault("gateways", {})
     gw_section.pop("primary", None)

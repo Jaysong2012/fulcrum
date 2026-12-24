@@ -563,6 +563,13 @@ class ConfigService:
                             raise ValueError(f"Profile {pid} references unknown agent: {ag}")
                         if not cfg.agents[ag].enabled:
                             raise ValueError(f"Profile {pid} references disabled agent: {ag}")
+                    raw_doms = item.get("domains") if "domains" in item else (prev.domains if prev else [])
+                    if isinstance(raw_doms, str):
+                        dom_list = [p.strip().lower() for p in raw_doms.split(",") if p.strip()]
+                    elif isinstance(raw_doms, list):
+                        dom_list = [str(d).strip().lower() for d in raw_doms if str(d).strip()]
+                    else:
+                        dom_list = []
                     new_profiles[pid] = WorkerProfileConfig(
                         id=pid,
                         agent=ag,
@@ -575,6 +582,10 @@ class ConfigService:
                         workspace=str(item.get("workspace", prev.workspace if prev else "") or "").strip(),
                         system_prompt_file=str(item.get("system_prompt_file", prev.system_prompt_file if prev else "") or "").strip(),
                         gateway_id=str(item.get("gateway_id", prev.gateway_id if prev else "") or "").strip().lower(),
+                        worker_role=str(item.get("worker_role", prev.worker_role if prev else "") or "").strip().lower(),
+                        exec_mode=str(item.get("exec_mode", prev.exec_mode if prev else "") or "").strip().lower(),
+                        tier=str(item.get("tier", prev.tier if prev else "") or "").strip().lower(),
+                        domains=dom_list,
                     )
                 cfg.profiles = new_profiles
 

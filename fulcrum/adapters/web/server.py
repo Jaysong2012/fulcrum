@@ -507,6 +507,16 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                 if not raw_profile and raw_worker and raw_worker.lower() != "auto":
                     if raw_worker in (k.config.profiles or {}):
                         raw_profile = raw_worker
+                raw_role = str(body.get("worker_role") if "worker_role" in body else body.get("role") or "").strip()
+                raw_domains = body.get("domains") if "domains" in body else body.get("focus")
+                if isinstance(raw_domains, str):
+                    req_domains = [p.strip() for p in raw_domains.split(",") if p.strip()]
+                elif isinstance(raw_domains, list):
+                    req_domains = [str(d).strip() for d in raw_domains if str(d).strip()]
+                elif raw_domains is None:
+                    req_domains = []
+                else:
+                    raise ValueError("domains must be a list of strings or a comma-separated string")
                 res = k.dispatch_worker_task(
                     worker=raw_worker or "auto",
                     title=title,
@@ -531,6 +541,14 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                     topic_mode=str(body.get("topic_mode") or "read"),
                     exclusive_write=bool(body.get("exclusive_write", False)),
                     caller_key=str(body.get("caller_key") or ""),
+                    worker_role=raw_role,
+                    exec_mode=str(body.get("exec_mode") or ""),
+                    tier=str(body.get("tier") or ""),
+                    cr_round=body.get("cr_round", 1),
+                    max_cr_rounds=body.get("max_cr_rounds"),
+                    domains=req_domains,
+                    base_ref=str(body.get("base_ref") or ""),
+                    prior_review_summary=str(body.get("prior_review_summary") or ""),
                     allow_zero_static_workers=not bool(getattr(k.config, "solo_mode", False)),
                 )
                 self._send_json(res)
