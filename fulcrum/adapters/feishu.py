@@ -4,6 +4,7 @@ import hmac
 import json
 import os
 import queue
+import re
 import secrets
 import subprocess
 import sys
@@ -12,6 +13,21 @@ import time
 
 from fulcrum.adapters import feishu_auth as auth
 from fulcrum.adapters.mobile import ChannelError, MobileChannel, qr_image, request_json, require_module
+
+_FEISHU_REMOTE_ID_RE = re.compile(r"^om_[A-Za-z0-9_-]{1,128}$")
+_FEISHU_EMOJI_MAP = {
+    "👍": "THUMBSUP",
+    "👎": "THUMBSDOWN",
+    "⚡": "DONE",
+    "✅": "DONE",
+    "🎉": "PARTY",
+    "❤️": "HEART",
+    "❤": "HEART",
+    "🔥": "FIRE",
+    "👀": "EYES",
+    "🙏": "THANKS",
+    "👌": "OK",
+}
 
 
 def feishu_api(path, body, token=None, *, method=None):
@@ -207,11 +223,21 @@ class FeishuAdapter(MobileChannel):
     def _resolve_remote_message_id(self, message_id):
         with self.changed:
             mapped = self._remote_message_ids.get(message_id)
-        if mapped:
-            return mapped
-        if isinstance(message_id, str) and message_id.startswith("om_"):
-            return message_id
+        candidate = mapped if mapped else message_id
+        if isinstance(candidate, str) and _FEISHU_REMOTE_ID_RE.fullmatch(candidate):
+            return candidate
         return ""
+
+    @staticmethod
+    def _normalize_feishu_emoji(emoji):
+        raw = str(emoji or "").strip()
+        if not raw:
+            return ""
+        if raw in _FEISHU_EMOJI_MAP:
+            return _FEISHU_EMOJI_MAP[raw]
+        if re.fullmatch(r"[A-Z0-9_]{1,40}", raw):
+            return raw
+        return "DONE"
 
     def send_text(self, account, text, part_id):
         token = self._token(account)
@@ -231,7 +257,7 @@ class FeishuAdapter(MobileChannel):
             raise
 
     def edit_message(self, channel_id, message_id, text):
-        """In-place message update via Feishu `im.v1.message.patch`; degrades cleanly to False when unavailable."""
+        """In-place text message update via Feishu `PUT /im/v1/messages/{message_id}`; degrades cleanly to False."""
         with self.changed:
             account = self.account
             if self.closed or not account or not account.get("owner") or channel_id != account.get("route"):
@@ -243,28 +269,32 @@ class FeishuAdapter(MobileChannel):
             token = self._token(account)
             feishu_api(
                 f"/im/v1/messages/{remote_id}",
-                {"content": json.dumps({"text": str(text)[:1800]}, ensure_ascii=False)},
+                {
+                    "msg_type": "text",
+                    "content": json.dumps({"text": str(text)[:1800]}, ensure_ascii=False),
+                },
                 token,
-                method="PATCH",
+                method="PUT",
             )
             return True
         except Exception:
             return False
 
     def react_message(self, channel_id, message_id, emoji):
-        """Adds an emoji reaction via Feishu message reactions API; degrades cleanly to False when unavailable."""
+        """Adds an emoji reaction via Feishu message reactions API (mapping Unicode emojis to Feishu enum names)."""
         with self.changed:
             account = self.account
             if self.closed or not account or not account.get("owner") or channel_id != account.get("route"):
                 return False
         remote_id = self._resolve_remote_message_id(message_id)
-        if not remote_id or not emoji:
+        emoji_type = self._normalize_feishu_emoji(emoji)
+        if not remote_id or not emoji_type:
             return False
         try:
             token = self._token(account)
             feishu_api(
                 f"/im/v1/messages/{remote_id}/reactions",
-                {"reaction_type": {"emoji_type": str(emoji)}},
+                {"reaction_type": {"emoji_type": emoji_type}},
                 token,
             )
             return True

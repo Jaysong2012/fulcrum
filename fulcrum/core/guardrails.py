@@ -95,6 +95,7 @@ _READONLY_MUTATING_PROGRAMS = frozenset({
     "shutdown",
     "sudo",
     "su",
+    "doas",
     "scp",
     "rsync",
     "ssh",
@@ -112,6 +113,57 @@ _READONLY_MUTATING_PROGRAMS = frozenset({
     "dnf",
     "docker",
     "kubectl",
+    # Wrapper / shell / env-leak / arbitrary-exec programs blocked under external_readonly
+    "env",
+    "printenv",
+    "export",
+    "set",
+    "xargs",
+    "command",
+    "builtin",
+    "exec",
+    "eval",
+    "nohup",
+    "timeout",
+    "nice",
+    "ionice",
+    "time",
+    "watch",
+    "strace",
+    "ltrace",
+    "caffeinate",
+    "setsid",
+    "script",
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "ksh",
+    "csh",
+    "tcsh",
+    "fish",
+    "osascript",
+    "open",
+    "pbcopy",
+    "pbpaste",
+    # Script interpreters blocked in external_readonly to prevent os.open/pathlib/fs/os.environ bypasses
+    "python",
+    "python2",
+    "python3",
+    "pypy",
+    "pypy3",
+    "node",
+    "nodejs",
+    "deno",
+    "bun",
+    "perl",
+    "ruby",
+    "php",
+    "lua",
+    "awk",
+    "gawk",
+    "nawk",
+    "mawk",
 })
 
 _READONLY_GIT_WRITE_SUBCOMMANDS = frozenset({
@@ -135,17 +187,57 @@ _READONLY_GIT_WRITE_SUBCOMMANDS = frozenset({
     "restore",
     "revert",
     "rm",
-    "stash",
     "switch",
-    "tag",
 })
 
-_READONLY_REDIRECT_RE = re.compile(r"(?:^|[^0-9])(?:>>?|[12]>>?|&>>?)\s*(?!/dev/null(?:\s|$|;|&|\|))[^\s;&|]+")
+_READONLY_GIT_ALLOWED_SUBCOMMANDS = frozenset({
+    "status",
+    "log",
+    "diff",
+    "show",
+    "rev-parse",
+    "ls-files",
+    "ls-tree",
+    "cat-file",
+    "blame",
+    "describe",
+    "shortlog",
+    "grep",
+    "rev-list",
+    "merge-base",
+    "name-rev",
+    "for-each-ref",
+    "branch",
+    "tag",
+    "worktree",
+    "remote",
+    "stash",
+})
+
+_GIT_GLOBAL_OPTS_WITH_VALUE = frozenset({
+    "-c",
+    "-C",
+    "--git-dir",
+    "--work-tree",
+    "--namespace",
+    "--super-prefix",
+    "--config-env",
+    "--exec-path",
+    "--list-cmds",
+})
+
+_READONLY_REDIRECT_RE = re.compile(r"(?:^|[^0-9])(?:>>?|[12]>>?|&>>?|>\|?|<>)\s*(?!/dev/null(?:\s|$|;|&|\|))[^\s;&|]+")
+_READONLY_SUBSHELL_RE = re.compile(r"\$\(|`|<\(|>\(")
+_READONLY_INPUT_REDIR_RE = re.compile(r"(?:^|[^<])<\s*([^\s;&|<>'\"]+|'[^']*'|\"[^\"]*\")")
 _READONLY_SENSITIVE_PATH_RE = re.compile(
     r"(?:^|/)(?:\.env(?:\.[^/\s]+)?|config\.json|gateway_state\.json|fulcrum\.db(?:-wal|-shm|-journal)?|"
     r"credentials(?:\.[^/\s]+)?|secrets?(?:\.[^/\s]+)?|id_(?:rsa|ed25519|ecdsa|dsa)(?:\.pub)?|"
-    r"[^/\s]+\.(?:pem|key|p12|pfx|kdbx)|\.credentials\.json|auth\.json)$|"
-    r"(?:^|/)(?:\.fulcrum|\.ssh|\.aws|\.gnupg|\.codex|\.claude)/(?:handoff|channels|reports|config\.json|gateway_state\.json|credentials|auth\.json)",
+    r"[^/\s]+\.(?:pem|key|p12|pfx|kdbx)|\.credentials\.json|auth\.json|\.secrets\.tmp\.json)$|"
+    r"(?:^|/)(?:\.fulcrum|\.ssh|\.aws|\.gnupg|\.codex|\.claude)/(?:handoff|channels|reports|runs|tasks|state|config\.json|gateway_state\.json|credentials|auth\.json)(?:/|$)",
+    re.I,
+)
+_READONLY_SENSITIVE_SEARCH_RE = re.compile(
+    r"\b(?:ANTHROPIC_API_KEY|OPENAI_API_KEY|CODEX_API_KEY|AUTH_TOKEN|API_KEY|PRIVATE_KEY|SECRET|PASSWORD|AWS_SECRET|sk-ant-|ghp_|AKIA)\b",
     re.I,
 )
 
@@ -296,7 +388,7 @@ def check_protected_file_path(
 def _check_readonly_sensitive_path(
     candidate_path: str, protected_paths: Iterable[str] = ()
 ) -> Optional[Tuple[str, str]]:
-    """Extra read-only scope file check blocking configs, secrets, keys, and owner private handoff/channel dirs."""
+    """Extra read-only scope file check blocking configs, secrets, keys, and owner private runtime/handoff/channel dirs."""
     hit = check_protected_file_path(candidate_path, protected_paths)
     if hit:
         return "readonly_sensitive_file_blocked", hit[1]
@@ -308,58 +400,237 @@ def _check_readonly_sensitive_path(
     for path in (expanded, actual):
         if _READONLY_SENSITIVE_PATH_RE.search(path):
             return "readonly_sensitive_file_blocked", raw[:140]
-        if any(seg in path for seg in ("/handoff/", "/.fulcrum/handoff", "/channels/", "/.fulcrum/channels")):
+        if any(
+            seg in path or path.endswith(seg.rstrip("/"))
+            for seg in (
+                "/handoff/",
+                "/.fulcrum/handoff",
+                "/channels/",
+                "/.fulcrum/channels",
+                "/.fulcrum/runs",
+                "/.fulcrum/tasks",
+                "/.fulcrum/state",
+                "/.fulcrum/reports",
+            )
+        ):
             return "readonly_sensitive_file_blocked", raw[:140]
     return None
+
+
+def _extract_git_subcommand(args: List[str]) -> Tuple[str, List[str], List[str]]:
+    """
+    Parses git global flags (including value-taking flags like `-C <dir>`, `-c k=v`, `--git-dir <dir>`)
+    and returns `(subcommand, global_flags, subcommand_args)`.
+    """
+    global_flags: List[str] = []
+    idx = 0
+    n = len(args)
+    while idx < n:
+        tok = args[idx]
+        if tok == "--":
+            idx += 1
+            break
+        if not tok.startswith("-"):
+            return tok.lower(), global_flags, args[idx + 1:]
+        global_flags.append(tok)
+        if tok in _GIT_GLOBAL_OPTS_WITH_VALUE:
+            if idx + 1 < n:
+                global_flags.append(args[idx + 1])
+                idx += 2
+                continue
+            idx += 1
+            continue
+        # Handle glued short options like -C/path or -cfoo=bar
+        if (tok.startswith("-C") or tok.startswith("-c")) and len(tok) > 2:
+            idx += 1
+            continue
+        idx += 1
+    if idx < n:
+        return args[idx].lower(), global_flags, args[idx + 1:]
+    return "", global_flags, []
+
+
+def _readonly_curl_is_mutating(args: List[str]) -> bool:
+    """Detects any curl flag that writes files or sends non-GET/mutating requests (including glued short & --opt=val)."""
+    idx = 0
+    n = len(args)
+    while idx < n:
+        a = args[idx]
+        low = a.lower()
+        # Exact flags or glued short flags (-d..., -F..., -T..., -o..., -K..., -D..., -c...)
+        if (
+            a in ("-d", "-F", "-T", "-o", "-O", "-K", "-D", "-c")
+            or (len(a) > 2 and a[:2] in ("-d", "-F", "-T", "-o", "-K", "-D", "-c"))
+        ):
+            return True
+        if low in (
+            "--data",
+            "--data-raw",
+            "--data-binary",
+            "--data-urlencode",
+            "--data-ascii",
+            "--json",
+            "--form",
+            "--form-string",
+            "--upload-file",
+            "--output",
+            "--remote-name",
+            "--remote-name-all",
+            "--dump-header",
+            "--config",
+            "--cookie-jar",
+        ) or any(
+            low.startswith(prefix)
+            for prefix in (
+                "--data=",
+                "--data-raw=",
+                "--data-binary=",
+                "--data-urlencode=",
+                "--data-ascii=",
+                "--json=",
+                "--form=",
+                "--form-string=",
+                "--upload-file=",
+                "--output=",
+                "--dump-header=",
+                "--config=",
+                "--cookie-jar=",
+            )
+        ):
+            return True
+        if a in ("-X", "--request"):
+            if idx + 1 >= n or args[idx + 1].upper() not in ("GET", "HEAD"):
+                return True
+            idx += 2
+            continue
+        if a.startswith("-X") and len(a) > 2:
+            if a[2:].upper() not in ("GET", "HEAD"):
+                return True
+        if low.startswith("--request="):
+            if low.split("=", 1)[1].upper() not in ("GET", "HEAD"):
+                return True
+        idx += 1
+    return False
+
+
+def _readonly_sed_is_mutating(args: List[str]) -> bool:
+    """Detects in-place editing, write-to-file (`w`), execute (`e`), or external script files (`-f`) in sed."""
+    for a in args:
+        if (
+            a == "-i"
+            or a.startswith("-i")
+            or a == "--in-place"
+            or a.startswith("--in-place=")
+            or a in ("-f", "--file")
+            or a.startswith("--file=")
+        ):
+            return True
+        if not a.startswith("-"):
+            # Block sed `w <file>` write command (including `s/.../.../w file` or `1w file`) and `e` command execution
+            if re.search(r"(?:^|[;\s0-9$,!/{}])w\s+\S+", a) or re.search(r"(?:^|[;\s0-9$,!])e(?:\s|$|;)", a):
+                return True
+    return False
 
 
 def _check_readonly_command(
     command_text: str, protected_paths: Iterable[str] = (), *, cwd: str = ""
 ) -> Optional[Tuple[str, str]]:
-    """Blocks mutating/destructive shell commands and secret/config reads under `external_readonly` scope."""
+    """Blocks mutating/destructive shell commands, wrappers/interpreters, and secret/config reads under `external_readonly`."""
     if not command_text:
         return None
-    if _READONLY_REDIRECT_RE.search(command_text):
-        return "readonly_write_command_blocked", command_text.strip()[:140]
+    stripped = command_text.strip()[:140]
+    if _READONLY_REDIRECT_RE.search(command_text) or _READONLY_SUBSHELL_RE.search(command_text):
+        return "readonly_write_command_blocked", stripped
+
+    # Inspect explicit input redirection targets (`cmd < .env`)
+    for m in _READONLY_INPUT_REDIR_RE.finditer(command_text):
+        target = m.group(1).strip("'\"")
+        if target:
+            hit = _check_readonly_sensitive_path(os.path.join(cwd, os.path.expanduser(target)), protected_paths)
+            if hit:
+                return hit
+
+    # Fail closed on malformed/unbalanced shell syntax under external_readonly
+    try:
+        shlex.split(command_text)
+    except ValueError:
+        return "readonly_write_command_blocked", stripped
+
     for words in _shell_commands(command_text):
+        if not words:
+            continue
         program = os.path.basename(words[0]).lower()
         args = words[1:]
         if program in _READONLY_MUTATING_PROGRAMS:
-            return "readonly_write_command_blocked", command_text.strip()[:140]
+            return "readonly_write_command_blocked", stripped
         if program == "git":
-            sub = next((a.lower() for a in args if not a.startswith("-")), "")
-            if sub in _READONLY_GIT_WRITE_SUBCOMMANDS:
-                return "readonly_write_command_blocked", command_text.strip()[:140]
-            if sub == "branch" and any(a in ("-d", "-D", "-m", "-M", "-c", "-C", "--delete", "--move") for a in args):
-                return "readonly_write_command_blocked", command_text.strip()[:140]
-            if sub == "worktree" and any(a in ("add", "remove", "prune", "move", "lock", "unlock") for a in args):
-                return "readonly_write_command_blocked", command_text.strip()[:140]
-        if program in ("sed", "perl") and any(
-            a == "-i" or a.startswith("-i") or a == "--in-place" or a.startswith("--in-place=")
+            sub, global_flags, sub_args = _extract_git_subcommand(args)
+            # Block git config/exec override flags that can run arbitrary hooks/aliases
+            for gf in global_flags:
+                if (
+                    gf == "-c"
+                    or (gf.startswith("-c") and len(gf) > 2)
+                    or gf in ("--config-env", "--exec-path", "--upload-pack")
+                    or gf.startswith(("--config-env=", "--exec-path=", "--upload-pack="))
+                ):
+                    return "readonly_write_command_blocked", stripped
+            if not sub or sub in _READONLY_GIT_WRITE_SUBCOMMANDS or sub not in _READONLY_GIT_ALLOWED_SUBCOMMANDS:
+                return "readonly_write_command_blocked", stripped
+            if sub == "branch":
+                if any(
+                    a in ("-d", "-D", "-m", "-M", "-c", "-C", "-f", "-u", "--delete", "--move", "--copy", "--force", "--set-upstream-to", "--unset-upstream")
+                    or a.startswith("--set-upstream-to=")
+                    for a in sub_args
+                ):
+                    return "readonly_write_command_blocked", stripped
+                # Creating a branch via positional name (without --list/-l)
+                pos = [a for a in sub_args if not a.startswith("-")]
+                if pos and not any(a in ("-l", "--list") for a in sub_args):
+                    return "readonly_write_command_blocked", stripped
+            if sub == "tag":
+                if any(a in ("-d", "-a", "-s", "-f", "-m", "--delete", "--annotate", "--sign", "--force") for a in sub_args):
+                    return "readonly_write_command_blocked", stripped
+                pos = [a for a in sub_args if not a.startswith("-")]
+                if pos and not any(a in ("-l", "--list") for a in sub_args):
+                    return "readonly_write_command_blocked", stripped
+            if sub == "worktree":
+                wt_sub = next((a.lower() for a in sub_args if not a.startswith("-")), "")
+                if wt_sub and wt_sub != "list":
+                    return "readonly_write_command_blocked", stripped
+            if sub == "remote":
+                rm_sub = next((a.lower() for a in sub_args if not a.startswith("-")), "")
+                if rm_sub and rm_sub not in ("show", "get-url"):
+                    return "readonly_write_command_blocked", stripped
+            if sub == "stash":
+                st_sub = next((a.lower() for a in sub_args if not a.startswith("-")), "")
+                if st_sub not in ("list", "show"):
+                    return "readonly_write_command_blocked", stripped
+        if program in ("sed", "gsed") and _readonly_sed_is_mutating(args):
+            return "readonly_write_command_blocked", stripped
+        if program == "curl" and _readonly_curl_is_mutating(args):
+            return "readonly_write_command_blocked", stripped
+        if program == "find" and any(
+            a in ("-delete", "-exec", "-execdir", "-ok", "-okdir", "-fls", "-fprint", "-fprint0", "-fprintf")
             for a in args
         ):
-            return "readonly_write_command_blocked", command_text.strip()[:140]
-        if program == "curl" and any(
-            a in ("-d", "--data", "--data-raw", "--data-binary", "-F", "--form", "-T", "--upload-file", "-o", "--output", "-O")
-            or (a in ("-X", "--request") and idx + 1 < len(args) and args[idx + 1].upper() != "GET")
-            for idx, a in enumerate(args)
-        ):
-            return "readonly_write_command_blocked", command_text.strip()[:140]
-        if program == "find" and any(a in ("-delete", "-exec", "-execdir", "-ok") for a in args):
-            return "readonly_write_command_blocked", command_text.strip()[:140]
-        if program in ("python", "python3", "node", "ruby") and re.search(
-            r"\b(?:open\s*\([^)]*['\"][wax+]|write_text|write_bytes|unlink|rmdir|rmtree|os\.remove|os\.replace|os\.rename|shutil\.|fs\.write|writeFile)",
-            command_text,
-            re.I,
-        ):
-            return "readonly_write_command_blocked", command_text.strip()[:140]
-        for arg in args:
-            if not arg or arg.startswith("-"):
+            return "readonly_write_command_blocked", stripped
+
+        # Inspect EVERY token (including words[0] for redirection segments like `cat < .env` and `--opt=path`)
+        for token in words:
+            if not token:
                 continue
-            path = os.path.join(cwd, os.path.expanduser(arg))
-            hit = _check_readonly_sensitive_path(path, protected_paths)
-            if hit:
-                return hit
+            candidates = [token]
+            if token.startswith("-") and "=" in token:
+                candidates = [token.split("=", 1)[1]]
+            elif token.startswith("-"):
+                continue
+            for cand in candidates:
+                if not cand:
+                    continue
+                path = os.path.join(cwd, os.path.expanduser(cand))
+                hit = _check_readonly_sensitive_path(path, protected_paths)
+                if hit:
+                    return hit
     return None
 
 
@@ -373,8 +644,8 @@ def check_readonly_tool_invocation(
     """
     Strict read-only policy for `external_readonly` sessions:
     - Denies Edit/Write/NotebookEdit/file_change tools upfront;
-    - Denies mutating/destructive Bash commands;
-    - Denies reading sensitive config, credential, key, or owner private handoff/channel files.
+    - Denies mutating/destructive/wrapper/interpreter Bash commands;
+    - Denies reading or grepping sensitive config, credential, key, or owner private runtime/handoff/channel files.
     """
     norm_tool = str(tool_name or "").strip().lower()
     if norm_tool in _READONLY_BLOCKED_TOOLS:
@@ -390,13 +661,20 @@ def check_readonly_tool_invocation(
     for key in ("file_path", "path", "notebook_path", "target_file", "pattern", "glob"):
         val = inp.get(key)
         if isinstance(val, str) and val.strip():
-            # For path-like inputs, check against sensitive config/key patterns
             if key in ("file_path", "path", "notebook_path", "target_file"):
                 hit = _check_readonly_sensitive_path(os.path.join(cwd, os.path.expanduser(val)), protected_paths)
                 if hit:
                     return hit
             elif _READONLY_SENSITIVE_PATH_RE.search(val.replace("\\", "/")):
                 return "readonly_sensitive_file_blocked", val[:140]
+
+    # Guard broad Grep/search queries probing for secret/credential keys across directories (e.g. Grep(pattern="SECRET", path="."))
+    if norm_tool in ("grep", "search"):
+        pat_val = str(inp.get("pattern") or "")
+        target_path = str(inp.get("path") or inp.get("file_path") or cwd or "")
+        is_single_file = bool(target_path and os.path.isfile(os.path.join(cwd, os.path.expanduser(target_path))))
+        if pat_val and _READONLY_SENSITIVE_SEARCH_RE.search(pat_val) and not is_single_file:
+            return "readonly_sensitive_file_blocked", f"Secret-pattern search `{pat_val[:80]}` is blocked in external_readonly scope"
 
     changes = inp.get("changes")
     if isinstance(changes, list) and changes:
@@ -468,7 +746,8 @@ def collect_protected_paths(config: Any) -> List[str]:
     data_dir = getattr(config, "data_dir", "") or ""
     if data_dir:
         for name in ("gateway_state.json", "config.json", "fulcrum.db", "fulcrum.db-wal",
-                     "fulcrum.db-shm", "fulcrum.db-journal", "reports", "channels"):
+                     "fulcrum.db-shm", "fulcrum.db-journal", "reports", "channels",
+                     "runs", "tasks", "handoff", "state"):
             paths.append(os.path.abspath(os.path.join(os.path.expanduser(data_dir), name)))
     if getattr(config, "native_providers", []):
         extra = config.runtime.get("extra_env") or {}

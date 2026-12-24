@@ -14,16 +14,18 @@ _SHORTHAND_DECISION_RE = re.compile(r"^\s*#(\d+)\s+(.+?)\s*$", re.DOTALL)
 _REJECT_ACTION_RE = re.compile(r"^(?:拒绝|驳回|否决|reject|deny|no)(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
 _APPROVE_ACTION_RE = re.compile(r"^(?:批准|同意|通过|采纳|采用建议|approve|ok|yes)(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
 _READONLY_ALLOWED_COMMANDS = frozenset({
+    "/agents",
+    "/topics",
+})
+_OWNER_ONLY_QUERY_COMMANDS = frozenset({
     "/status",
     "/workers",
     "/fleet",
     "/eng",
-    "/agents",
     "/goals",
     "/todo",
     "/decisions",
     "/items",
-    "/topics",
 })
 _MUTATING_SLASH_COMMANDS = frozenset({
     "/goal",
@@ -309,8 +311,11 @@ def try_handle_slash_command(
         else "owner"
     )
     if eff_scope == "external_readonly":
-        if cmd in _MUTATING_SLASH_COMMANDS:
-            reply = f"⛔ 当前为 `external_readonly` 只读会话，无权执行 `{cmd}`（仅负责人可审批决策、变更配置或控制执行）。"
+        if cmd in _MUTATING_SLASH_COMMANDS or cmd in _OWNER_ONLY_QUERY_COMMANDS:
+            if cmd in _OWNER_ONLY_QUERY_COMMANDS:
+                reply = f"⛔ 当前为 `external_readonly` 只读会话，无权访问负责人私有状态命令 `{cmd}`。"
+            else:
+                reply = f"⛔ 当前为 `external_readonly` 只读会话，无权执行 `{cmd}`（仅负责人可审批决策、变更配置或控制执行）。"
             kernel._emit_outbound(
                 OutboundMessage(
                     target_adapter=msg.source,
@@ -334,7 +339,7 @@ def try_handle_slash_command(
         allow_probe = (rest.lower() == "probe") and (eff_scope == "owner")
         reply = format_agents_markdown(kernel, probe=allow_probe)
     elif cmd == "/topics":
-        reply = kernel.topics.format_topics_markdown()
+        reply = kernel.topics.format_topics_markdown(session_scope=eff_scope)
     elif cmd == "/goals":
         reply = format_goals_markdown(kernel)
     elif cmd in ("/goal", "/delegate"):
@@ -371,7 +376,12 @@ def try_handle_slash_command(
             reply = "⚠️ 用法　`/inject <instance_id> <指令>`"
         else:
             target_iid, instruction = sub_parts[0].strip(), sub_parts[1].strip()
-            inj = kernel.inject_worker_live(target_iid, instruction, sender=f"owner@{msg.source}")
+            inj = kernel.inject_worker_live(
+                target_iid,
+                instruction,
+                sender=f"owner@{msg.source}",
+                session_scope=eff_scope,
+            )
             if inj.get("ok"):
                 _try_react(kernel, msg, "⚡")
                 reply = f"⚡ 已 0-Token 热注入到在途 Worker **`{inj['instance_id']}`**（方式：`{inj['method']}`）。"

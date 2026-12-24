@@ -22,7 +22,7 @@ from fulcrum.core.automations import AutomationEngine
 from fulcrum.core.config_changes import PROTOCOL, config_document, public_value
 from fulcrum.core.config_service import ConfigService
 from fulcrum.core.decision import DecisionCenter
-from fulcrum.core.detached_runner import INBOX_FILE, RESULT_FILE, append_jsonl_line
+from fulcrum.core.detached_runner import INBOX_FILE, META_FILE, RESULT_FILE, SPEC_FILE, append_jsonl_line, read_json_file
 from fulcrum.core.event_bus import EventBus
 from fulcrum.core.gateway import GatewayManager
 from fulcrum.core.goals import GoalEngine, normalize_worktree_strategy, parse_chief_chat_action
@@ -160,6 +160,10 @@ class FulcrumKernel:
         self.event_bus.subscribe_callback("decision.created", self._broadcast_decision)
         self.event_bus.subscribe_callback("decision.resolved", self._broadcast_decision)
         self.event_bus.subscribe_callback("audit.created", self._broadcast_audit)
+
+    def is_multi_identity_enabled(self) -> bool:
+        """Returns whether external non-owner multi-identity sessions are explicitly enabled in config."""
+        return bool(getattr(getattr(self.config, "execution", None), "multi_identity_enabled", False))
 
     def resolve_effective_session_scope(self, session_scope: str = "owner", *, is_owner: bool = True) -> str:
         """Resolves effective SessionScope (`owner` | `external_readonly`), failing closed for non-owner callers."""
@@ -574,6 +578,8 @@ class FulcrumKernel:
             getattr(msg, "session_scope", "owner"), is_owner=bool(msg.is_owner)
         )
         is_owner_scope = eff_scope == "owner"
+        if not is_owner_scope and not self.is_multi_identity_enabled():
+            return {"ok": False, "error": "multi_identity_disabled", "session_scope": eff_scope}
 
         chat = dict(seat_id=seat.id, prompt=text, source_adapter=msg.source, channel_id=msg.channel_id,
                     reply_to=msg.message_id, owner_request=text if seat.is_chief and is_owner_scope else "",
@@ -583,7 +589,7 @@ class FulcrumKernel:
         is_shorthand_decision = bool(_commands._SHORTHAND_DECISION_RE.match(text))
         reply_target_iid = (
             self.resolve_progress_card_instance(msg.reply_to)
-            if (is_owner_scope and msg.reply_to and not is_slash and not is_shorthand_decision)
+            if (msg.reply_to and not is_slash and not is_shorthand_decision)
             else ""
         )
         zero_token_candidate = is_slash or is_shorthand_decision or bool(reply_target_iid)
@@ -628,9 +634,33 @@ class FulcrumKernel:
             if dec_reply is not None:
                 return dec_reply
 
-        # 0-Token Reply-to Progress Card Direct Live Worker Injection
+        # 0-Token Reply-to Progress Card Direct Live Worker Injection (hard-denied at 0 tokens for external_readonly)
         if reply_target_iid:
-            inj = self.inject_worker_live(reply_target_iid, text, sender=f"owner@{msg.source}")
+            if not is_owner_scope:
+                ack = "⛔ 当前为 `external_readonly` 只读会话，无权向负责人在途 Worker 热注入指令。"
+                self._emit_outbound(
+                    OutboundMessage(
+                        target_adapter=msg.source,
+                        channel_id=msg.channel_id,
+                        seat_id=seat.id,
+                        seat_name=seat.name,
+                        text=ack,
+                        reply_to=msg.message_id,
+                        kind="status",
+                    )
+                )
+                return {
+                    "ok": False,
+                    "mode": "live_inject",
+                    "error": "readonly_scope_forbidden",
+                    "reply_to": msg.reply_to,
+                }
+            inj = self.inject_worker_live(
+                reply_target_iid,
+                text,
+                sender=f"owner@{msg.source}",
+                session_scope=eff_scope,
+            )
             if inj.get("ok"):
                 _commands._try_react(self, msg, "⚡")
                 ack = f"⚡ 已 0-Token 热注入到在途 Worker **`{inj['instance_id']}`**（方式：`{inj['method']}`）。"
@@ -1020,6 +1050,8 @@ class FulcrumKernel:
     ) -> Dict[str, Any]:
         """Dispatches an isolated non-conversational worker task, queuing smoothly at concurrency budget."""
         eff_scope = normalize_session_scope(session_scope)
+        if eff_scope == "external_readonly" and not self.is_multi_identity_enabled():
+            return {"ok": False, "error": "multi_identity_disabled", "session_scope": eff_scope}
         clean_topic_key = str(topic_key or "").strip()
         clean_topic_mode = str(topic_mode or "read").strip().lower()
         if eff_scope == "external_readonly" and (clean_topic_mode == "write" or exclusive_write):
@@ -1038,144 +1070,156 @@ class FulcrumKernel:
         if self.active_worker_count() >= self.max_concurrent_workers():
             self.worker_pool.reclaim_one_idle()
 
-        with self._dispatch_lock:
-            if self._closing:
-                return {"ok": False, "error": "kernel_stopping"}
-            if not self.config.workers and not allow_zero:
-                return {"ok": False, "error": "no_workers_configured"}
+        tid = _slugify(task_id) if task_id else f"{_slugify(title)[:22]}-{uuid.uuid4().hex[:10]}"
+        iid = new_id("wrk")
 
-            seat, spec = self.resolve_dynamic_target(
-                agent=agent,
-                model=model,
-                effort=effort,
-                profile=profile,
-                worker=worker,
-                workspace=workspace,
-                permission_mode=permission_mode,
-                system_prompt=system_prompt,
+        # Execute TopicCoordinator strictly OUTSIDE `_dispatch_lock` to eliminate AB-BA lock inversion.
+        coord_acquired = False
+        if clean_topic_key:
+            eff_caller = (caller_key or "").strip() or f"{source_adapter}:{channel_id}:{tid}"
+            coord = self.topics.coordinate(
+                topic_key=clean_topic_key,
+                mode=clean_topic_mode,
+                caller_key=eff_caller,
+                repo=repo,
+                branch=branch,
+                holder_instance_id=iid,
+                exclusive_write=bool(exclusive_write),
+                channel_id=channel_id or f"seat:{self.config.chief.id}",
+                adapter_name=source_adapter,
                 session_scope=eff_scope,
             )
-            if wt_strategy == "existing_path":
-                existing_dir = spec["workspace"]
-                if repo and not workspace:
-                    expanded_repo = os.path.abspath(os.path.expanduser(repo))
-                    if os.path.isdir(expanded_repo):
-                        existing_dir = expanded_repo
-                if not os.path.isdir(existing_dir):
-                    raise ValueError(f"Existing worktree path does not exist: {existing_dir}")
-            tid = _slugify(task_id) if task_id else f"{_slugify(title)[:22]}-{uuid.uuid4().hex[:10]}"
-            if self.store.get_session(tid):
-                return {"ok": False, "error": "task_id_already_exists", "task_id": tid}
-
-            iid = new_id("wrk")
-
-            # Optional TopicCoordinator middleware (zero overhead when topic_key is empty)
-            coord = None
-            if clean_topic_key:
-                eff_caller = (caller_key or "").strip() or f"{source_adapter}:{channel_id}:{tid}"
-                coord = self.topics.coordinate(
-                    topic_key=clean_topic_key,
-                    mode=clean_topic_mode,
-                    caller_key=eff_caller,
-                    repo=repo,
-                    branch=branch,
-                    holder_instance_id=iid,
-                    exclusive_write=bool(exclusive_write),
-                    channel_id=channel_id or f"seat:{seat.id}",
-                    adapter_name=source_adapter,
-                )
-                if coord.decision == "subscribed_inflight":
-                    return {
-                        "ok": True,
-                        "mode": "subscribed_inflight",
-                        "decision": "subscribed_inflight",
-                        "topic_key": coord.topic_key,
-                        "holder_instance_id": coord.holder_instance_id,
-                        "subscriber_count": coord.subscriber_count,
-                        "session_scope": eff_scope,
-                    }
-                if coord.decision == "write_locked":
-                    return {
-                        "ok": False,
-                        "mode": "write_locked",
-                        "decision": "write_locked",
-                        "error": "topic_write_locked",
-                        "topic_key": coord.topic_key,
-                        "holder_instance_id": coord.holder_instance_id,
-                        "session_scope": eff_scope,
-                    }
-
-            now = time.time()
-            rec = SessionRecord(
-                task_id=tid,
-                seat_id=seat.id,
-                seat_name=seat.name,
-                session_id=str(uuid.uuid4()),
-                title=title.strip()[:120],
-                source_adapter=source_adapter,
-                channel_id=channel_id or f"seat:{seat.id}",
-                status="running",
-                conversational=False,
-                callback_chief=callback_chief and (eff_scope == "owner"),
-                initialized=False,
-                sticky_closed=False,
-                turn_count=0,
-                worktrees={},
-                last_step=f"Dispatched: {title[:60]}",
-                instance_id=iid,
-                agent_id=spec["agent_id"],
-                model=spec["model"],
-                effort=spec["effort"],
-                keep_open=bool(keep_open),
-                profile_id=spec["profile_id"],
-                session_scope=eff_scope,
-                created_at=now,
-                updated_at=now,
-            )
-
-            explicit_seat = spec["explicit_seat_id"]
-            seat_qkey = f"seat:{explicit_seat}" if explicit_seat else ""
-            seat_busy = bool(seat_qkey and seat_qkey in self._active_by_queue)
-            over_budget = self.active_worker_count() >= self.max_concurrent_workers()
-
-            if over_budget or seat_busy:
-                rec.status = "queued"
-                rec.last_step = "Queued awaiting worker concurrency budget"
-                self.store.upsert_session(rec)
-                entry = {
-                    "seat": seat,
-                    "spec": spec,
-                    "session": rec,
-                    "prompt": prompt,
-                    "repo": repo,
-                    "branch": branch,
-                    "worktree": wt_strategy,
-                    "workspace_explicit": bool(workspace),
-                    "seat_qkey": seat_qkey,
-                }
-                self._pending_dispatches.append(entry)
-                qpos = len(self._pending_dispatches)
-                self.event_bus.publish("instance.updated", self._session_to_instance_dict(rec))
+            if coord.decision == "subscribed_inflight":
                 return {
                     "ok": True,
-                    "mode": "queued",
-                    "seat_id": seat.id,
-                    "seat_name": seat.name,
-                    "task_id": tid,
-                    "instance_id": iid,
-                    "agent_id": spec["agent_id"],
-                    "model": spec["model"],
-                    "effort": spec["effort"],
-                    "profile_id": spec["profile_id"],
-                    "keep_open": bool(keep_open),
-                    "queue_position": qpos,
+                    "mode": "subscribed_inflight",
+                    "decision": "subscribed_inflight",
+                    "topic_key": coord.topic_key,
+                    "holder_instance_id": coord.holder_instance_id,
+                    "subscriber_count": coord.subscriber_count,
+                    "session_scope": eff_scope,
                 }
+            if coord.decision == "write_locked":
+                return {
+                    "ok": False,
+                    "mode": "write_locked",
+                    "decision": "write_locked",
+                    "error": "topic_write_locked",
+                    "topic_key": coord.topic_key,
+                    "holder_instance_id": coord.holder_instance_id,
+                    "session_scope": eff_scope,
+                }
+            coord_acquired = coord.mode in ("read_inflight", "write_locked")
 
-            self.store.upsert_session(rec)
-            self._active_sessions[tid] = rec
-            self._active_worker_tasks[tid] = rec
-            if seat_qkey:
-                self._active_by_queue[seat_qkey] = rec
+        registered = False
+        try:
+            with self._dispatch_lock:
+                if self._closing:
+                    return {"ok": False, "error": "kernel_stopping"}
+                if not self.config.workers and not allow_zero:
+                    return {"ok": False, "error": "no_workers_configured"}
+
+                seat, spec = self.resolve_dynamic_target(
+                    agent=agent,
+                    model=model,
+                    effort=effort,
+                    profile=profile,
+                    worker=worker,
+                    workspace=workspace,
+                    permission_mode=permission_mode,
+                    system_prompt=system_prompt,
+                    session_scope=eff_scope,
+                )
+                if wt_strategy == "existing_path":
+                    existing_dir = spec["workspace"]
+                    if repo and not workspace:
+                        expanded_repo = os.path.abspath(os.path.expanduser(repo))
+                        if os.path.isdir(expanded_repo):
+                            existing_dir = expanded_repo
+                    if not os.path.isdir(existing_dir):
+                        raise ValueError(f"Existing worktree path does not exist: {existing_dir}")
+                if self.store.get_session(tid):
+                    return {"ok": False, "error": "task_id_already_exists", "task_id": tid}
+
+                now = time.time()
+                rec = SessionRecord(
+                    task_id=tid,
+                    seat_id=seat.id,
+                    seat_name=seat.name,
+                    session_id=str(uuid.uuid4()),
+                    title=title.strip()[:120],
+                    source_adapter=source_adapter,
+                    channel_id=channel_id or f"seat:{seat.id}",
+                    status="running",
+                    conversational=False,
+                    callback_chief=callback_chief and (eff_scope == "owner"),
+                    initialized=False,
+                    sticky_closed=False,
+                    turn_count=0,
+                    worktrees={},
+                    last_step=f"Dispatched: {title[:60]}",
+                    instance_id=iid,
+                    agent_id=spec["agent_id"],
+                    model=spec["model"],
+                    effort=spec["effort"],
+                    keep_open=bool(keep_open),
+                    profile_id=spec["profile_id"],
+                    session_scope=eff_scope,
+                    created_at=now,
+                    updated_at=now,
+                )
+
+                explicit_seat = spec["explicit_seat_id"]
+                seat_qkey = f"seat:{explicit_seat}" if explicit_seat else ""
+                seat_busy = bool(seat_qkey and seat_qkey in self._active_by_queue)
+                over_budget = self.active_worker_count() >= self.max_concurrent_workers()
+
+                if over_budget or seat_busy:
+                    rec.status = "queued"
+                    rec.last_step = "Queued awaiting worker concurrency budget"
+                    self.store.upsert_session(rec)
+                    entry = {
+                        "seat": seat,
+                        "spec": spec,
+                        "session": rec,
+                        "prompt": prompt,
+                        "repo": repo,
+                        "branch": branch,
+                        "worktree": wt_strategy,
+                        "workspace_explicit": bool(workspace),
+                        "seat_qkey": seat_qkey,
+                    }
+                    self._pending_dispatches.append(entry)
+                    registered = True
+                    qpos = len(self._pending_dispatches)
+                    self.event_bus.publish("instance.updated", self._session_to_instance_dict(rec))
+                    return {
+                        "ok": True,
+                        "mode": "queued",
+                        "seat_id": seat.id,
+                        "seat_name": seat.name,
+                        "task_id": tid,
+                        "instance_id": iid,
+                        "agent_id": spec["agent_id"],
+                        "model": spec["model"],
+                        "effort": spec["effort"],
+                        "profile_id": spec["profile_id"],
+                        "keep_open": bool(keep_open),
+                        "queue_position": qpos,
+                    }
+
+                self.store.upsert_session(rec)
+                self._active_sessions[tid] = rec
+                self._active_worker_tasks[tid] = rec
+                if seat_qkey:
+                    self._active_by_queue[seat_qkey] = rec
+                registered = True
+        finally:
+            if coord_acquired and not registered:
+                try:
+                    self.topics.release_holder(iid, is_error=True)
+                except Exception:
+                    pass
 
         return self._launch_dispatched_task(
             seat,
@@ -1508,6 +1552,7 @@ class FulcrumKernel:
             prev_session=prev_session,
             before_message_id=before_message_id,
             scope_key=scope_key,
+            session_scope=normalize_session_scope(getattr(prev_session, "session_scope", "owner")),
         )
         return memo
 
@@ -1621,6 +1666,7 @@ class FulcrumKernel:
                         prev_session=rec,
                         before_message_id=before_message_id,
                         scope_key=scope_key,
+                        session_scope=eff_scope,
                     )
                     carryover = format_handoff_injection(memo_text, scope_key=scope_key)
                 elif rec.last_result_preview:
@@ -2080,7 +2126,7 @@ class FulcrumKernel:
             if eff_scope == "external_readonly":
                 # Physical privacy isolation: NEVER inject owner live digest, owner config, or owner HANDOFF_MEMO.
                 # Only attach the secret-redacted public blackboard summary when non-empty.
-                blackboard = self.topics.format_public_blackboard(limit=8)
+                blackboard = self.topics.format_public_blackboard(limit=8, session_scope="external_readonly")
                 if blackboard:
                     prompt = f"{blackboard}\n\n{prompt}"
             elif seat.is_chief and session.conversational:
@@ -2912,24 +2958,43 @@ class FulcrumKernel:
         except Exception:
             pass
 
+    @staticmethod
+    def _is_safe_instance_id(instance_id: str) -> bool:
+        raw = str(instance_id or "").strip()
+        if not raw or ".." in raw or "/" in raw or "\\" in raw:
+            return False
+        return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", raw))
+
     def inject_worker_live(
         self,
         instance_id: str,
         instruction: str,
         *,
         sender: str = "owner",
+        session_scope: str = "owner",
     ) -> Dict[str, Any]:
         """0-Token direct hot injection into an active worker's `live_inbox.jsonl` or streaming stdin."""
+        if normalize_session_scope(session_scope) == "external_readonly":
+            return {
+                "ok": False,
+                "error": "readonly_scope_forbidden",
+                "instance_id": str(instance_id or ""),
+            }
+        raw_iid = str(instance_id or "").strip()
+        if not self._is_safe_instance_id(raw_iid):
+            return {"ok": False, "error": "invalid_instance_id", "instance_id": raw_iid}
         text = str(instruction or "").strip()
         if not text:
-            return {"ok": False, "error": "empty_instruction", "instance_id": instance_id}
+            return {"ok": False, "error": "empty_instruction", "instance_id": raw_iid}
 
-        pool_inst, rec = self._find_instance_records(instance_id)
+        pool_inst, rec = self._find_instance_records(raw_iid)
         target_iid = (
             pool_inst.instance_id
             if pool_inst is not None
-            else (rec.instance_id if (rec is not None and rec.instance_id) else instance_id)
+            else (rec.instance_id if (rec is not None and rec.instance_id) else raw_iid)
         )
+        if not self._is_safe_instance_id(target_iid):
+            return {"ok": False, "error": "invalid_instance_id", "instance_id": raw_iid}
 
         # 1. Try active WorkerPool handle (handles both detached live_inbox.jsonl and in-process stream stdin)
         ok, method, detail = self.worker_pool.send_live(target_iid, text, sender=sender)
@@ -2940,10 +3005,35 @@ class FulcrumKernel:
             )
             return {"ok": True, "mode": "live_inject", "instance_id": target_iid, "method": method, "detail": detail}
 
-        # 2. Direct fallback to detached run directory `<data_dir>/runs/<instance_id>/live_inbox.jsonl`
-        run_dir = os.path.join(self.config.data_dir, "runs", target_iid)
-        if os.path.isdir(run_dir) and not os.path.exists(os.path.join(run_dir, RESULT_FILE)):
-            inbox_path = os.path.join(run_dir, INBOX_FILE)
+        # 2. Direct fallback to verified detached run directory strictly inside `<data_dir>/runs/<instance_id>/`
+        runs_root = os.path.realpath(
+            getattr(self.config, "runs_dir", None) or os.path.join(self.config.data_dir, "runs")
+        )
+        candidate_dir = os.path.join(runs_root, target_iid)
+        if os.path.islink(candidate_dir):
+            return {"ok": False, "error": "invalid_instance_id", "instance_id": target_iid}
+        real_run_dir = os.path.realpath(candidate_dir)
+        try:
+            in_bounds = os.path.commonpath([runs_root, real_run_dir]) == runs_root and real_run_dir != runs_root
+        except ValueError:
+            in_bounds = False
+        if not in_bounds:
+            return {"ok": False, "error": "invalid_instance_id", "instance_id": target_iid}
+
+        if os.path.isdir(real_run_dir) and not os.path.exists(os.path.join(real_run_dir, RESULT_FILE)):
+            meta = read_json_file(os.path.join(real_run_dir, META_FILE))
+            has_spec = os.path.isfile(os.path.join(real_run_dir, SPEC_FILE))
+            with self._progress_lock:
+                tracked_by_card = target_iid in self._progress_msg_to_instance.values()
+            terminal_states = ("done", "failed", "stopped", "interrupted", "released", "timeout")
+            meta_active = meta is not None and not meta.get("consumed") and str(meta.get("status") or "") not in terminal_states
+            rec_active = rec is not None and str(rec.status or "") not in terminal_states
+            if meta is not None and not meta_active:
+                return {"ok": False, "error": "instance_not_active", "instance_id": target_iid}
+            if not (meta_active or has_spec or rec_active or tracked_by_card):
+                return {"ok": False, "error": "instance_not_found", "instance_id": target_iid}
+
+            inbox_path = os.path.join(real_run_dir, INBOX_FILE)
             payload = f"[Owner live injection ({sender})]:\n{text}"
             try:
                 append_jsonl_line(

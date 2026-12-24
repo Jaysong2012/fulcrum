@@ -49,14 +49,14 @@ Fulcrum 采用三层清晰分工，彻底取代旧版固定席位绑定：
 
 ### 可选多身份 `SessionScope` 与 `TopicCoordinator` 防打架插件
 
-1. **可选多身份 `SessionScope`（`owner` | `external_readonly`）**：默认 `execution.multi_identity_enabled=false` 保持单主人零侵入极简体验。当外部渠道/Webhook/协作方透传 `external_readonly`（或 `is_owner=False`）时：
-   - 权限硬收敛为 `read_only`：`guardrails.py` 启用只读策略集（事前拒绝 `Edit`/`Write`/`NotebookEdit`、写类/破坏性 `Bash` 以及配置/密钥/私密目录读取），Claude 自动下发只读 `PreToolUse` Hook，非 Hook CLI 走只读沙箱 + 流式进程组强杀；
-   - 隐私与记忆物理隔离：严禁读取主人的 `HANDOFF_MEMO`、实时委托摘要与内核配置，仅允许注入经过 `redact_secrets()` 过滤的脱敏公共黑板摘要；
-   - 严禁触发配置变更（`ConfigService` 抛 `PermissionError` / Web 返回 `403`）或代批 L2 决策（仅可只读查询或提交 L2 申请交由 `owner` 拍板）。
-2. **`TopicCoordinator` 防打架中间件（`fulcrum/core/topic_coordinator.py`）**：派发携带 `topic_key` 时生效（无 `topic_key` 零开销直通）：
-   - `read` 模式：命中同 `topic_key` 在途读任务时自动登记进 `topic_subscribers` 返回 `subscribed_inflight`，不重复拉起 Worker；持有人完工时由 `settle_topic()` 统一脱敏并广播全部订阅者；
+1. **可选多身份 `SessionScope`（`owner` | `external_readonly`）**：默认 `execution.multi_identity_enabled=false` 时直接拒绝非主人 `external_readonly` 会话与派发（返回 `multi_identity_disabled` / HTTP `403`），保持单主人零侵入闭环。显式开启 `multi_identity_enabled=true` 后，当外部渠道/协作方透传 `external_readonly`（或 `is_owner=False`）时：
+   - 权限硬收敛为 `read_only`：`guardrails.py` 启用只读策略集（事前拒绝 `Edit`/`Write`/`NotebookEdit`、写类/包装/脚本解释器/破坏性 `Bash` 以及配置/密钥/运行态目录 `runs`/`tasks`/`handoff`/`state` 读取），Claude 自动下发只读 `PreToolUse` Hook，非 Hook CLI 走只读沙箱 + 流式进程组强杀；
+   - 隐私与记忆物理隔离：严禁读取主人的 `HANDOFF_MEMO`、实时委托摘要、内核配置与主人私密斜杠命令（`/goals`/`/todo`/`/items`/`/workers`/`/status` 均硬拦截，仅开放 `/agents` 与公开 `/topics`），仅允许注入显式公开且经过 `redact_secrets()` 过滤的脱敏公共黑板摘要；
+   - 严禁触发配置变更（`ConfigService` 抛 `PermissionError` / Web 返回 `403`）、代批 L2 决策或向负责人在途 Worker 热注入（均 0-Token 硬拒绝）。
+2. **`TopicCoordinator` 防打架中间件（`fulcrum/core/topic_coordinator.py`）**：派发携带 `topic_key` 时生效（无 `topic_key` 零开销直通；探活回调与广播均在锁外执行，杜绝与 `_dispatch_lock` 的 AB-BA 死锁）：
+   - `read` 模式：同 `session_scope`（或显式 `is_public=True`）命中同 `topic_key` 在途读任务时登记进 `topic_subscribers` 返回 `subscribed_inflight`，不重复拉起 Worker；主人私密在途读与 `external_readonly` 物理隔离（`ext_ro::` 命名空间），杜绝跨身份截获；
    - `write` 模式：默认兼容快照分叉并行写（`exclusive_write=False`），声明 `exclusive_write=True` 或命中独占写锁时返回 `write_locked`；持有人终态/崩溃或超期自动触发僵尸锁自愈；
-   - 脱敏公共黑板：`settle_topic()` 强制 `redact_secrets()` 后按 TTL 落盘，可通过 `/topics` 与 `GET /api/topics` 查看。
+   - 脱敏公共黑板：`settle_topic()` 强制 `redact_secrets()` 并按 `is_public` 可见性与 TTL 落盘，可通过 `/topics` 与 `GET /api/topics` 查看。
 
 ---
 

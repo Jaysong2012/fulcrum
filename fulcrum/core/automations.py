@@ -14,8 +14,10 @@ import subprocess
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
+from fulcrum.core.detached_runner import terminate_process_group
+from fulcrum.core.guardrails import collect_runtime_secrets, redact_secrets
 from fulcrum.core.types import new_id
 
 
@@ -269,26 +271,43 @@ def _isolated_precheck_env() -> Dict[str, str]:
     return env
 
 
-def run_precheck(cmd: str, *, cwd: str, timeout_sec: int = 60) -> Tuple[int, str]:
-    """Executes `--precheck` in an isolated environment with zero LLM calls."""
+def run_precheck(
+    cmd: str,
+    *,
+    cwd: str,
+    timeout_sec: int = 60,
+    extra_secrets: Iterable[str] = (),
+) -> Tuple[int, str]:
+    """Executes `--precheck` in an isolated process group with zero LLM calls and cleans up child processes on timeout."""
     timeout = max(1, int(timeout_sec or 60))
+    proc: Optional[subprocess.Popen] = None
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             ["/bin/sh", "-c", cmd],
             cwd=cwd if cwd and os.path.isdir(cwd) else None,
             env=_isolated_precheck_env(),
-            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout,
+            start_new_session=True,
         )
-        out = (proc.stdout or "").strip()
-        err = (proc.stderr or "").strip()
-        detail = out if proc.returncode == 0 else (err or out or f"precheck exited with code {proc.returncode}")
-        return int(proc.returncode), detail[:1200]
+        stdout, stderr = proc.communicate(timeout=timeout)
+        out = (stdout or "").strip()
+        err = (stderr or "").strip()
+        rc = int(proc.returncode if proc.returncode is not None else 1)
+        detail = out if rc == 0 else (err or out or f"precheck exited with code {rc}")
+        return rc, redact_secrets(detail, extra_secrets)[:1200]
     except subprocess.TimeoutExpired:
+        if proc is not None:
+            terminate_process_group(proc.pid, grace_sec=1.0)
+            try:
+                proc.communicate(timeout=1.0)
+            except Exception:
+                pass
         return 124, f"precheck timed out after {timeout}s"
     except OSError as exc:
-        return 127, f"precheck failed to launch: {exc}"
+        return 127, redact_secrets(f"precheck failed to launch: {exc}", extra_secrets)[:1200]
 
 
 class AutomationEngine:
@@ -532,11 +551,11 @@ class AutomationEngine:
         run_id = new_id("arun")
         started_at = float(now)
 
-        next_run = (
-            compute_next_run(auto["trigger_type"], auto["schedule_expr"], started_at)
-            if auto["enabled"] and auto["trigger_type"] in ("cron", "interval")
-            else 0.0
-        )
+        # Only scheduled cron/interval ticks advance `next_run_at`; manual `run_now()` preserves the scheduled cadence.
+        if trigger_source in ("cron", "interval") and auto["enabled"] and auto["trigger_type"] in ("cron", "interval"):
+            next_run = compute_next_run(auto["trigger_type"], auto["schedule_expr"], started_at)
+        else:
+            next_run = float(auto.get("next_run_at") or 0.0)
         self.store.update_automation_schedule(aid, last_run_at=started_at, next_run_at=next_run)
 
         run_rec = self.store.upsert_automation_run(
@@ -559,6 +578,7 @@ class AutomationEngine:
                 precheck_cmd,
                 cwd=self.kernel.config.workspace_root,
                 timeout_sec=int(auto.get("precheck_timeout_sec") or 60),
+                extra_secrets=collect_runtime_secrets(self.kernel.config),
             )
             if rc != 0:
                 finished = self.store.upsert_automation_run(

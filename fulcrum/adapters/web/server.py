@@ -364,6 +364,10 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/topics":
             include_expired = (qs.get("include_expired") or ["0"])[0].lower() in ("1", "true", "yes")
+            req_scope = normalize_session_scope((qs.get("session_scope") or ["owner"])[0])
+            if req_scope == "external_readonly" and not k.is_multi_identity_enabled():
+                self._send_json({"error": "multi_identity_disabled"}, HTTPStatus.FORBIDDEN)
+                return
             try:
                 limit = min(200, max(1, int((qs.get("limit") or ["50"])[0])))
             except ValueError:
@@ -371,8 +375,8 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                 return
             self._send_json(
                 {
-                    "topics": k.topics.list_topics(include_expired=include_expired, limit=limit),
-                    "blackboard": k.topics.format_public_blackboard(limit=8),
+                    "topics": k.topics.list_topics(include_expired=include_expired, limit=limit, session_scope=req_scope),
+                    "blackboard": k.topics.format_public_blackboard(limit=8, session_scope=req_scope),
                 }
             )
             return
@@ -461,6 +465,9 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                     self._send_json({"error": "text is required"}, HTTPStatus.BAD_REQUEST)
                     return
                 req_scope = normalize_session_scope(str(body.get("session_scope") or "owner"))
+                if req_scope == "external_readonly" and not k.is_multi_identity_enabled():
+                    self._send_json({"error": "multi_identity_disabled"}, HTTPStatus.FORBIDDEN)
+                    return
                 msg = InboundMessage(
                     source=self.adapter.name,
                     channel_id=str(body.get("channel_id") or f"web:{seat_id}"),
@@ -490,6 +497,10 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                 prompt = str(body.get("prompt") or "").strip()
                 if not title or not prompt:
                     self._send_json({"error": "title and prompt are required"}, HTTPStatus.BAD_REQUEST)
+                    return
+                req_scope = normalize_session_scope(str(body.get("session_scope") or "owner"))
+                if req_scope == "external_readonly" and not k.is_multi_identity_enabled():
+                    self._send_json({"error": "multi_identity_disabled"}, HTTPStatus.FORBIDDEN)
                     return
                 raw_worker = str(body.get("worker") or "auto").strip()
                 raw_profile = str(body.get("profile") or "").strip()
@@ -746,7 +757,7 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
 
             if resource == "items" and action is None:
                 exp_ver = body.get("expected_version")
-                if exp_ver is not None and not isinstance(exp_ver, int):
+                if exp_ver is not None and (isinstance(exp_ver, bool) or not isinstance(exp_ver, int)):
                     raise ValueError("expected_version must be an integer")
                 updated = k.items.update_item(
                     item_id,

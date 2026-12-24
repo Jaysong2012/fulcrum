@@ -180,6 +180,8 @@ CREATE TABLE IF NOT EXISTS topics (
     holder_instance_id TEXT NOT NULL DEFAULT '',
     repo_branch_key TEXT NOT NULL DEFAULT '',
     public_summary TEXT NOT NULL DEFAULT '',
+    session_scope TEXT NOT NULL DEFAULT 'owner',
+    is_public INTEGER NOT NULL DEFAULT 0,
     expires_at REAL NOT NULL DEFAULT 0,
     updated_at REAL NOT NULL
 );
@@ -255,6 +257,15 @@ class StateStore:
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_decisions_short_no ON decisions(short_no)"
         )
+
+        topic_cols = {row[1] for row in self._conn.execute("PRAGMA table_info(topics)").fetchall()}
+        topic_additions = (
+            ("session_scope", "TEXT NOT NULL DEFAULT 'owner'"),
+            ("is_public", "INTEGER NOT NULL DEFAULT 0"),
+        )
+        for col, ddl in topic_additions:
+            if col not in topic_cols:
+                self._conn.execute(f"ALTER TABLE topics ADD COLUMN {col} {ddl}")
 
     def close(self) -> None:
         with self._lock:
@@ -1332,12 +1343,15 @@ class StateStore:
 
     @staticmethod
     def _row_to_topic(row: sqlite3.Row) -> Dict[str, Any]:
+        keys = set(row.keys())
         return {
             "topic_key": row["topic_key"],
             "mode": row["mode"],
             "holder_instance_id": row["holder_instance_id"],
             "repo_branch_key": row["repo_branch_key"],
             "public_summary": row["public_summary"],
+            "session_scope": row["session_scope"] if "session_scope" in keys else "owner",
+            "is_public": bool(row["is_public"]) if "is_public" in keys else False,
             "expires_at": float(row["expires_at"]),
             "updated_at": float(row["updated_at"]),
         }
@@ -1359,13 +1373,15 @@ class StateStore:
                 """
                 INSERT INTO topics (
                     topic_key, mode, holder_instance_id, repo_branch_key,
-                    public_summary, expires_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    public_summary, session_scope, is_public, expires_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(topic_key) DO UPDATE SET
                     mode=excluded.mode,
                     holder_instance_id=excluded.holder_instance_id,
                     repo_branch_key=excluded.repo_branch_key,
                     public_summary=excluded.public_summary,
+                    session_scope=excluded.session_scope,
+                    is_public=excluded.is_public,
                     expires_at=excluded.expires_at,
                     updated_at=excluded.updated_at
                 """,
@@ -1375,6 +1391,8 @@ class StateStore:
                     topic.get("holder_instance_id", ""),
                     topic.get("repo_branch_key", ""),
                     topic.get("public_summary", ""),
+                    str(topic.get("session_scope") or "owner"),
+                    int(bool(topic.get("is_public", False))),
                     float(topic.get("expires_at", 0.0)),
                     now,
                 ),

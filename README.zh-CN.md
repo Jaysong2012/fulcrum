@@ -270,7 +270,7 @@ python3 -m fulcrum serve
 | Detached Runner 与双阈值看门狗 | `detached_runner.py` 在 `<data_dir>/runs/<instance_id>/` 独立托管 Worker，内核重启自动重连存活进程并补采离线 `result.json`；独立空闲超时（`worker_idle_timeout_sec`）与最大墙钟超时（`worker_max_wall_sec`）使用 `CLOCK_UPTIME_RAW` 并在工具授权等待时暂停计时。 |
 | 真实 `ctx_tokens` 三态水位 | 统一提取 Claude/Codex/Gemini 真实 `ctx_tokens`：热缓存窗内支持 `hot_compact` 与温热 `HANDOFF_MEMO` 轮转；冷缓存窗外直接走 **0-Token** 本地 SQLite 冷轮转，绝不唤醒大模型做无效压缩。 |
 | 自动化、四态事项与 0-Token 交互 | 内置 5 字段 Cron、Interval、签名 Webhook 与 0-Token `--precheck` 门控；四态 `Items`（带 CAS 乐观锁）避免常规进度污染 `needs_you`；支持活进度卡原地编辑、5 段自包含 L2 卡片、`#N` 快捷秒批与 `/inject` / 回复进度卡热注入。 |
-| 可选 `SessionScope` 与 `TopicCoordinator` | 默认单主人零侵入模式（`multi_identity_enabled: false`）；`external_readonly` 强制收敛 `read_only` 并通过只读 `PreToolUse` Hook/流式强杀阻断写工具与密钥读取、物理隔离主人 `HANDOFF_MEMO`（仅注入脱敏公共黑板）、拒绝改配置与代批 L2。`TopicCoordinator` 实现在途读任务订阅复用（`subscribed_inflight` + 完工广播）、可选独占写锁（`write_locked`）与僵尸锁自愈。 |
+| 可选 `SessionScope` 与 `TopicCoordinator` | 默认单主人闭环模式（`multi_identity_enabled: false`）直接拒绝非主人 `external_readonly` 外部会话（`multi_identity_disabled` / HTTP `403`）。显式开启后，`external_readonly` 强制收敛 `read_only` 并通过只读 `PreToolUse` Hook/流式强杀阻断写工具、包装/解释器命令与敏感目录读取，物理隔离主人 `HANDOFF_MEMO` 与私有斜杠命令（仅开放 `/agents` 与公开 `/topics`），硬拒绝改配置、热注入与代批 L2。`TopicCoordinator` 强制 `session_scope` 隔离与锁外探活，实现同作用域在途读复用（`subscribed_inflight` + 完工广播）、可选独占写锁（`write_locked`）与僵尸锁自愈。 |
 | 工作树、持久化与有界上下文 | 支持 `inherit_goal`、`new_child`、`existing_path`、`none` 四种工作树策略，带 GC 安全快照引用与跨批次无损回并。SQLite WAL 持久化全部状态，完整工单报告落盘至 `reports/<job_id>/report.md`（`0600`），长任务自动提供分级摘要。 |
 
 用户在助理对话中交代执行任务时，助理可直接创建持久化委托。每份委托默认最多连续规划 15 轮（`runtime.max_planning_turns`），达到上限时保留工件并暂停，核查恢复后授予新一轮预算。

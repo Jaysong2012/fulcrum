@@ -211,11 +211,29 @@
       const decision = decisionForMessage(m);
       const node = old.get(m.message_id) || document.createElement("article");
       const status = decision?.status || "";
-      if (!node.dataset.id || node.dataset.status !== status) {
+      const reactions = Array.isArray(m.metadata?.reactions) ? m.metadata.reactions : [];
+      const rev = String(m._rev || 0) + ":" + reactions.join(",");
+      const textVal = String(m.text || "");
+      if (
+        !node.dataset.id ||
+        node.dataset.status !== status ||
+        node.dataset.rev !== rev ||
+        node.dataset.text !== textVal
+      ) {
         node.dataset.id = m.message_id;
         node.dataset.status = status;
+        node.dataset.rev = rev;
+        node.dataset.text = textVal;
         node.className = "msg " + (m.direction === "in" ? "in" : "out");
         node.innerHTML = '<div>' + renderDecisionText(m.text, decision) + '</div>';
+        if (reactions.length) {
+          node.insertAdjacentHTML(
+            "beforeend",
+            '<div class="msg-reactions muted">' +
+              reactions.map((r) => '<span class="pill">' + escapeHtml(String(r)) + '</span>').join(" ") +
+              '</div>'
+          );
+        }
         if (decision) {
           if (decision.status === "pending") node.insertAdjacentHTML("beforeend", decisionActions(decision));
           else node.insertAdjacentHTML("beforeend", '<div class="muted">你的答复 · ' + escapeHtml(decision.resolution) + '</div>');
@@ -1115,6 +1133,7 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
           const found = list.find((m) => m.message_id === data.message_id);
           if (found) {
             found.text = data.text;
+            found._rev = (found._rev || 0) + 1;
             hit = true;
           }
         });
@@ -1129,6 +1148,7 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
             const listR = Array.isArray(found.metadata.reactions) ? found.metadata.reactions : [];
             if (!listR.includes(data.emoji)) listR.push(data.emoji);
             found.metadata.reactions = listR;
+            found._rev = (found._rev || 0) + 1;
             hit = true;
           }
         });

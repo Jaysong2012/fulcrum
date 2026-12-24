@@ -212,7 +212,7 @@ class InteractiveUxTests(unittest.TestCase):
             self.assertFalse(fs.edit_message("feishu:r1", "out_1", "new text"))
             self.assertFalse(fs.react_message("feishu:r1", "out_1", "THUMBSUP"))
 
-            # Bound adapter with recorded remote message ID calls PATCH /im/v1/messages/<id>
+            # Bound adapter with recorded remote message ID calls PUT /im/v1/messages/<id> with msg_type=text
             fs.account = {"app_id": "cli_1", "app_secret": "sec_1", "owner": "ou_1", "chat": "oc_1", "route": "feishu:r1"}
             fs._on_message_sent("out_local_1", "om_remote_999")
             calls = []
@@ -223,12 +223,14 @@ class InteractiveUxTests(unittest.TestCase):
 
             with mock.patch.object(fs, "_token", return_value="t-token"), mock.patch("fulcrum.adapters.feishu.feishu_api", side_effect=fake_api):
                 self.assertTrue(fs.edit_message("feishu:r1", "out_local_1", "Updated live card"))
-                self.assertTrue(fs.react_message("feishu:r1", "out_local_1", "THUMBSUP"))
+                self.assertTrue(fs.react_message("feishu:r1", "out_local_1", "👍"))
 
-            self.assertEqual(calls[0][0], "PATCH")
+            self.assertEqual(calls[0][0], "PUT")
             self.assertEqual(calls[0][1], "/im/v1/messages/om_remote_999")
+            self.assertEqual(calls[0][2]["msg_type"], "text")
             self.assertIn("Updated live card", calls[0][2]["content"])
             self.assertEqual(calls[1][1], "/im/v1/messages/om_remote_999/reactions")
+            self.assertEqual(calls[1][2]["reaction_type"]["emoji_type"], "THUMBSUP")
 
     def test_five_section_l2_card_and_shorthand_hash_n_zero_token_signoff(self):
         with tempfile.TemporaryDirectory() as tmp:

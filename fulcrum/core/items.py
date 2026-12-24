@@ -166,16 +166,27 @@ class ItemManager:
             if current["status"] == "waiting":
                 fields.setdefault("waiting_note", "")
 
-        updated, actual_version = self.store.update_item_cas(
-            current["item_id"],
-            expected_version=expected_version,
-            fields=fields,
-        )
-        if updated is None:
-            assert expected_version is not None and actual_version is not None
-            raise ItemVersionConflictError(current["item_id"], expected_version, actual_version)
-        self.event_bus.publish("item.updated", updated)
-        return updated
+        max_attempts = 1 if expected_version is not None else 3
+        for attempt in range(max_attempts):
+            if attempt > 0:
+                current = self.get_item(item_ref)
+                target_status = self._validate_status(status) if status is not None else current["status"]
+                effective_decision_id = fields.get("decision_id", current["decision_id"])
+                if target_status == "needs_you":
+                    self._require_pending_decision(effective_decision_id)
+            updated, actual_version = self.store.update_item_cas(
+                current["item_id"],
+                expected_version=expected_version,
+                fields=fields,
+            )
+            if updated is not None:
+                self.event_bus.publish("item.updated", updated)
+                return updated
+            if expected_version is not None or attempt == max_attempts - 1:
+                exp_v = expected_version if expected_version is not None else current["version"]
+                act_v = actual_version if actual_version is not None else current["version"]
+                raise ItemVersionConflictError(current["item_id"], exp_v, act_v)
+        raise ItemVersionConflictError(current["item_id"], current["version"], current["version"])
 
     def _on_decision_created(self, envelope: Dict[str, Any]) -> None:
         data = envelope.get("data") or {}

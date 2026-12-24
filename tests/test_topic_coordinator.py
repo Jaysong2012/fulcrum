@@ -588,9 +588,15 @@ class ExternalReadonlyAndKernelIntegrationTests(unittest.TestCase):
             self.assertEqual(d2["holder_instance_id"], d1["instance_id"])
             self.assertEqual(len(rt.calls), 1)
 
-            # /topics 0-token command shows active inflight topic & subscriber count (works for owner & readonly)
-            cmd_res = kernel.handle_inbound(
+            # Default multi_identity_enabled=False rejects external_readonly inbound; owner /topics shows active topic
+            ext_rejected = kernel.handle_inbound(
                 InboundMessage(source="memory", channel_id="ch-3", text="/topics", is_owner=False, session_scope="external_readonly")
+            )
+            self.assertFalse(ext_rejected["ok"])
+            self.assertEqual(ext_rejected["error"], "multi_identity_disabled")
+
+            cmd_res = kernel.handle_inbound(
+                InboundMessage(source="memory", channel_id="ch-3", text="/topics", is_owner=True, session_scope="owner")
             )
             self.assertTrue(cmd_res["ok"])
             kernel._deliveries["memory"].queue.join()

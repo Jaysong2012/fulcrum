@@ -37,6 +37,7 @@ INBOX_FILE = "live_inbox.jsonl"
 RESULT_FILE = "result.json"
 STDERR_FILE = "stderr.log"
 SECRETS_TMP_FILE = ".secrets.tmp.json"
+CURSOR_FILE = "cursor.json"
 
 
 def awake_clock() -> float:
@@ -114,6 +115,48 @@ def is_pid_alive(pid: Optional[int]) -> bool:
     return True
 
 
+def get_pid_cmdline(pid: Optional[int]) -> str:
+    """Returns the command line of `pid` (empty string if unavailable)."""
+    if not pid or pid <= 1:
+        return ""
+    try:
+        return subprocess.check_output(
+            ["ps", "-o", "args=", "-p", str(pid)],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2.0,
+        ).strip()
+    except Exception:
+        return ""
+
+
+def is_detached_runner_alive(pid: Optional[int], run_dir: str) -> bool:
+    """
+    Returns True iff `pid` is alive AND its process command line matches
+    `fulcrum.core.detached_runner` supervising `run_dir` (prevents PID-reuse false reattach/kill).
+    """
+    if not is_pid_alive(pid):
+        return False
+    cmdline = get_pid_cmdline(pid)
+    if not cmdline:
+        return False
+    if "fulcrum.core.detached_runner" not in cmdline:
+        return False
+    target_abs = os.path.abspath(run_dir)
+    target_real = os.path.realpath(run_dir)
+    return (target_abs in cmdline) or (target_real in cmdline) or (os.path.basename(target_abs) in cmdline and "--run-dir" in cmdline)
+
+
+def unlink_transient_secrets(run_dir: str) -> None:
+    """Best-effort immediate removal of any transient `.secrets.tmp.json` file."""
+    path = os.path.join(os.path.abspath(run_dir), SECRETS_TMP_FILE)
+    if os.path.exists(path) or os.path.islink(path):
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
 def terminate_process_group(pid: Optional[int], *, grace_sec: float = 5.0) -> None:
     """Terminates an entire process group cleanly: SIGTERM -> grace_sec -> SIGKILL."""
     if not pid or pid <= 1 or pid == os.getpgrp():
@@ -172,7 +215,7 @@ def _stderr_tail(path: str, limit: int = 1200) -> str:
 class DetachedWorkerRunner:
     """Standalone supervisor for a single detached CLI worker process."""
 
-    def __init__(self, run_dir: str) -> None:
+    def __init__(self, run_dir: str, *, secrets_fd: Optional[int] = None) -> None:
         self.run_dir = os.path.abspath(run_dir)
         self.spec_path = os.path.join(self.run_dir, SPEC_FILE)
         self.meta_path = os.path.join(self.run_dir, META_FILE)
@@ -182,12 +225,17 @@ class DetachedWorkerRunner:
         self.stderr_path = os.path.join(self.run_dir, STDERR_FILE)
         self.secrets_tmp_path = os.path.join(self.run_dir, SECRETS_TMP_FILE)
 
+        # Always consume & unlink transient secrets FIRST inside try...finally so even an invalid/missing
+        # spec.json or startup exception NEVER leaves plaintext credentials on disk.
+        try:
+            self._secrets: List[str] = self._consume_transient_secrets(secrets_fd=secrets_fd)
+        finally:
+            unlink_transient_secrets(self.run_dir)
+
         spec = read_json_file(self.spec_path)
         if not spec:
             raise RuntimeError(f"Missing or invalid spec.json in {self.run_dir}")
         self.spec: Dict[str, Any] = spec
-
-        self._secrets: List[str] = self._consume_transient_secrets()
         self.registry = create_default_registry()
         self.agent_id = str(spec.get("agent_id") or "claude")
         self.adapter: Optional[AgentCliAdapter] = self.registry.get(self.agent_id)
@@ -235,25 +283,49 @@ class DetachedWorkerRunner:
         self._l3_blocked: Optional[Tuple[str, str]] = None
         self._inbox_offset = 0
 
-    def _consume_transient_secrets(self) -> List[str]:
-        """Reads transient secret redaction list (if provided) and unlinks immediately."""
+    def _consume_transient_secrets(self, *, secrets_fd: Optional[int] = None) -> List[str]:
+        """Reads transient secret redaction list from inherited pipe fd or temp file and unlinks immediately."""
         secrets: List[str] = []
-        if os.path.isfile(self.secrets_tmp_path):
+        if secrets_fd is not None and secrets_fd >= 0:
+            try:
+                with os.fdopen(secrets_fd, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+                if isinstance(data, dict) and isinstance(data.get("secrets"), list):
+                    secrets.extend(str(s) for s in data["secrets"] if str(s))
+            except Exception:
+                try:
+                    os.close(secrets_fd)
+                except OSError:
+                    pass
+        if os.path.isfile(self.secrets_tmp_path) or os.path.islink(self.secrets_tmp_path):
             try:
                 data = read_json_file(self.secrets_tmp_path)
                 if isinstance(data, dict) and isinstance(data.get("secrets"), list):
-                    secrets = [str(s) for s in data["secrets"] if str(s)]
+                    secrets.extend(str(s) for s in data["secrets"] if str(s))
             finally:
-                try:
-                    os.unlink(self.secrets_tmp_path)
-                except OSError:
-                    pass
-        return secrets
+                unlink_transient_secrets(self.run_dir)
+        return list(dict.fromkeys(secrets))
 
     def _scrub(self, text: str) -> str:
         if not self.l3_guardrails:
             return text
         return redact_secrets(text, self._secrets)
+
+    def _scrub_obj(self, obj: Any) -> Any:
+        if not self.l3_guardrails:
+            return obj
+        if isinstance(obj, str):
+            return self._scrub(obj)
+        if isinstance(obj, dict):
+            return {
+                (self._scrub(k) if isinstance(k, str) else k): self._scrub_obj(v)
+                for k, v in obj.items()
+            }
+        if isinstance(obj, list):
+            return [self._scrub_obj(v) for v in obj]
+        if isinstance(obj, tuple):
+            return [self._scrub_obj(v) for v in obj]
+        return obj
 
     def _is_waiting_permission_locked(self) -> bool:
         return bool(self._pending_control_ids) or self._external_waiting_permission
@@ -267,6 +339,7 @@ class DetachedWorkerRunner:
             now = awake_clock()
             waited = max(0.0, now - self._permission_wait_start_mono)
             self._permission_wait_start_mono = 0.0
+            self._started_mono += waited
             self._turn_start_mono += waited
             self._last_output_mono = now
 
@@ -282,6 +355,8 @@ class DetachedWorkerRunner:
                 "task_id": self.task_id,
                 "pid": os.getpid(),
                 "pgid": os.getpgrp(),
+                "cmdline": " ".join(sys.argv),
+                "run_dir": self.run_dir,
                 "child_pid": child_pid,
                 "child_pgid": child_pid,
                 "agent_id": self.agent_id,
@@ -313,7 +388,7 @@ class DetachedWorkerRunner:
             "task_id": ev.task_id or self.task_id,
             "kind": ev.kind,
             "summary": self._scrub(ev.summary),
-            "detail": ev.detail or {},
+            "detail": self._scrub_obj(ev.detail or {}),
             "timestamp": ev.timestamp,
         }
         append_jsonl_line(self.events_path, row)
@@ -495,7 +570,12 @@ class DetachedWorkerRunner:
     def _capture_stderr(self, proc: subprocess.Popen) -> threading.Thread:
         def _drain() -> None:
             assert proc.stderr is not None
-            with proc.stderr, open(self.stderr_path, "w", encoding="utf-8") as log:
+            fd = os.open(self.stderr_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.chmod(self.stderr_path, 0o600)
+            except OSError:
+                pass
+            with proc.stderr, os.fdopen(fd, "w", encoding="utf-8") as log:
                 for line in proc.stderr:
                     with self._lock:
                         self._last_output_mono = awake_clock()
@@ -926,8 +1006,9 @@ class DetachedWorkerRunner:
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Fulcrum detached worker runner")
     parser.add_argument("--run-dir", required=True, help="Directory holding spec.json for this worker instance")
+    parser.add_argument("--secrets-fd", type=int, default=None, help="Inherited read-only pipe fd carrying redaction secrets JSON")
     args = parser.parse_args(argv)
-    runner = DetachedWorkerRunner(args.run_dir)
+    runner = DetachedWorkerRunner(args.run_dir, secrets_fd=args.secrets_fd)
     return runner.run()
 
 

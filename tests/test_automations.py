@@ -173,11 +173,14 @@ class AutomationEngineAndWebhookTests(unittest.TestCase):
             self.assertEqual(len(rt.calls), 0)
             self.assertEqual(kernel.items.get_item(item["item_id"])["status"], "waiting")
 
-            # 3. Manual run_now(bypass_precheck=True) bypasses failing precheck and wakes waiting item
+            # 3. Manual run_now(bypass_precheck=True) bypasses failing precheck, wakes waiting item,
+            # and preserves the scheduled next_run_at cadence.
+            before_next_run = kernel.automations.get_automation(auto["automation_id"])["next_run_at"]
             forced = kernel.automations.run_now(auto["automation_id"], bypass_precheck=True)
             self.assertEqual(forced["status"], "succeeded")
             self.assertEqual(len(triggered), 1)
             self.assertEqual(kernel.items.get_item(item["item_id"])["status"], "in_progress")
+            self.assertEqual(kernel.automations.get_automation(auto["automation_id"])["next_run_at"], before_next_run)
 
             # 4. Automation with exit 0 precheck fires cleanly on scheduled tick
             ok_auto = kernel.automations.create_automation(
@@ -189,8 +192,9 @@ class AutomationEngineAndWebhookTests(unittest.TestCase):
                 now=2000.0,
             )
             ok_runs = kernel.automations.tick(now=2011.0)
-            self.assertEqual(len(ok_runs), 1)
-            self.assertEqual(ok_runs[0]["status"], "succeeded")
+            ok_run = next((r for r in ok_runs if r["automation_id"] == ok_auto["automation_id"]), None)
+            self.assertIsNotNone(ok_run)
+            self.assertEqual(ok_run["status"], "succeeded")
             self.assertIn("changed=1", triggered[-1]["prompt"])
 
     def test_webhook_token_and_hmac_verification_and_crud_api(self):

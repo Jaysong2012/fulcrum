@@ -10,7 +10,7 @@ import tempfile
 import time
 from typing import Any, Dict, Iterable, List, Optional, Sequence, TYPE_CHECKING
 
-from fulcrum.core.guardrails import collect_runtime_secrets, redact_secrets
+from fulcrum.core.guardrails import collect_runtime_secrets, normalize_session_scope, redact_secrets
 
 if TYPE_CHECKING:
     from fulcrum.config import FulcrumConfig
@@ -493,13 +493,23 @@ def build_zero_token_handoff_memo(
     prev_session: Optional["SessionRecord"] = None,
     before_message_id: str = "",
     scope_key: str = "",
+    session_scope: str = "owner",
     max_chars: int = 1500,
 ) -> tuple[str, str]:
     """
     0-Token local HANDOFF_MEMO builder: strictly reads SQLite without waking any LLM.
+    Strictly filters by `session_scope` and `(source_adapter, channel_id)` — never falls back to global owner data.
     Returns `(file_path, redacted_memo_text)`.
     """
-    key = scope_key or build_handoff_scope_key(seat_id, source_adapter, channel_id)
+    eff_scope = normalize_session_scope(session_scope)
+    is_readonly = (
+        eff_scope == "external_readonly"
+        or str(source_adapter or "").startswith("readonly")
+        or str(channel_id or "").startswith("readonly:")
+    )
+    key = scope_key or build_handoff_scope_key(
+        seat_id, source_adapter, channel_id, session_scope="external_readonly" if is_readonly else "owner"
+    )
     secrets = collect_runtime_secrets(config) if config is not None else ()
 
     lines: List[str] = [
@@ -513,43 +523,75 @@ def build_zero_token_handoff_memo(
         )
 
     # 1. Recent conversation strictly scoped to the same (seat_id, source_adapter, channel_id)
-    recent_msgs = store.list_messages(
-        seat_id=seat_id,
-        channel_id=channel_id,
-        limit=10,
-        include_internal=False,
-        source=source_adapter,
-        before=before_message_id,
-    )
-    conv_entries = [m for m in recent_msgs if m.get("kind") != "status" and str(m.get("text") or "").strip()]
-    if conv_entries:
-        lines.append("\n## Recent Conversation")
-        for m in conv_entries[-6:]:
-            role = "Owner" if m.get("direction") == "in" else "Assistant"
-            snippet = " ".join(str(m.get("text") or "").split())[:220]
-            lines.append(f"- {role}: {snippet}")
+    conv_entries: List[Dict[str, Any]] = []
+    if not is_readonly:
+        recent_msgs = store.list_messages(
+            seat_id=seat_id,
+            channel_id=channel_id,
+            limit=10,
+            include_internal=False,
+            source=source_adapter,
+            before=before_message_id,
+        )
+        conv_entries = [m for m in recent_msgs if m.get("kind") != "status" and str(m.get("text") or "").strip()]
+        if conv_entries:
+            lines.append("\n## Recent Conversation")
+            for m in conv_entries[-6:]:
+                role = "Owner" if m.get("direction") == "in" else "Assistant"
+                snippet = " ".join(str(m.get("text") or "").split())[:220]
+                lines.append(f"- {role}: {snippet}")
 
-    # 2. Recent / completed & active goals scoped to this channel (or recent global summary)
-    goals = store.list_goals(limit=8)
-    scoped_goals = [
-        g for g in goals
-        if (g.get("source"), g.get("channel_id")) == (source_adapter, channel_id)
-    ] or goals[:4]
-    if scoped_goals:
-        lines.append("\n## Goals")
-        for g in scoped_goals[:4]:
-            brief = " ".join(str(g.get("brief") or "").split())[:100]
-            res = " ".join(str(g.get("result") or "").split())[:100]
-            suffix = f" -> {res}" if res else ""
-            lines.append(f"- `{g.get('id')}` [{g.get('status')}]: {brief}{suffix}")
+    # 2. Goals & Pending L2 Decisions strictly scoped to (source_adapter, channel_id) — NEVER exposed to external_readonly
+    if not is_readonly:
+        goals = store.list_goals(limit=30)
+        scoped_goals = [
+            g for g in goals
+            if (g.get("source"), g.get("channel_id")) == (source_adapter, channel_id)
+        ]
+        scoped_goal_ids = {str(g.get("id") or "") for g in scoped_goals if g.get("id")}
+        all_goal_channel_map = {
+            str(g.get("id") or ""): (str(g.get("source") or ""), str(g.get("channel_id") or ""))
+            for g in goals
+            if g.get("id")
+        }
+        if scoped_goals:
+            lines.append("\n## Goals")
+            for g in scoped_goals[:4]:
+                brief = " ".join(str(g.get("brief") or "").split())[:100]
+                res = " ".join(str(g.get("result") or "").split())[:100]
+                suffix = f" -> {res}" if res else ""
+                lines.append(f"- `{g.get('id')}` [{g.get('status')}]: {brief}{suffix}")
 
-    # 3. Pending L2 decisions
-    pending_decisions = store.list_decisions(status="pending", limit=6)
-    if pending_decisions:
-        lines.append("\n## Pending Decisions")
-        for d in pending_decisions[:4]:
-            q = " ".join(str(d.question or d.title or "").split())[:120]
-            lines.append(f"- `{d.decision_id}` [{d.scope}]: {q}")
+        channel_matches = {str(channel_id), f"{source_adapter}:{channel_id}"}
+        is_primary_web = (source_adapter == "web" and channel_id == f"web:{seat_id}")
+        pending_decisions = store.list_decisions(status="pending", limit=20)
+        scoped_decisions = []
+        for d in pending_decisions:
+            src_ch = str(getattr(d, "source_channel", "") or "").strip()
+            linked_goal_ids = [
+                str(lk.get("goal_id") or "")
+                for lk in (getattr(d, "links", None) or [])
+                if isinstance(lk, dict) and lk.get("goal_id")
+            ]
+            if src_ch:
+                if src_ch in channel_matches:
+                    scoped_decisions.append(d)
+            elif linked_goal_ids:
+                if any(gid in scoped_goal_ids for gid in linked_goal_ids):
+                    scoped_decisions.append(d)
+                elif is_primary_web and not any(
+                    gid in all_goal_channel_map and all_goal_channel_map[gid] != (source_adapter, channel_id)
+                    for gid in linked_goal_ids
+                ):
+                    scoped_decisions.append(d)
+            elif is_primary_web:
+                scoped_decisions.append(d)
+
+        if scoped_decisions:
+            lines.append("\n## Pending Decisions")
+            for d in scoped_decisions[:4]:
+                q = " ".join(str(d.question or d.title or "").split())[:120]
+                lines.append(f"- `{d.decision_id}` [{d.scope}]: {q}")
 
     if not conv_entries and prev_session is not None and prev_session.last_result_preview:
         lines.append("\n## Last Session Summary")

@@ -38,6 +38,7 @@ from fulcrum.core.cli_adapters import (
     create_default_registry,
 )
 from fulcrum.core.detached_runner import (
+    CURSOR_FILE,
     EVENTS_FILE,
     INBOX_FILE,
     META_FILE,
@@ -46,9 +47,11 @@ from fulcrum.core.detached_runner import (
     SPEC_FILE,
     append_jsonl_line,
     atomic_write_json,
+    is_detached_runner_alive,
     is_pid_alive,
     read_json_file,
     terminate_process_group,
+    unlink_transient_secrets,
 )
 from fulcrum.core.gateway import GatewayManager, is_gateway_failover_error
 from fulcrum.core.guardrails import (
@@ -1454,6 +1457,8 @@ class _PoolHandle:
         self.runner_pid: Optional[int] = None
         self.runner_proc: Optional[subprocess.Popen] = None
         self.events_offset = 0
+        self.last_event_seq = 0
+        self.handled_control_ids: set[str] = set()
         self.detached_stop_ev = threading.Event()
         self.last_turn_completed_delivered = False
         self.queue: Deque[Tuple[str, Optional[Callable[[StreamEvent], None]], Optional[Callable[[WorkerInstance, TurnOutcome], None]]]] = collections.deque()
@@ -1739,11 +1744,16 @@ class WorkerPool:
             detached_run_dir = h.detached_run_dir
         if detached:
             if detached_run_dir:
+                unlink_transient_secrets(detached_run_dir)
                 try:
                     append_jsonl_line(os.path.join(detached_run_dir, INBOX_FILE), {"type": "stop"})
                 except OSError:
                     pass
-            if runner_pid and is_pid_alive(runner_pid):
+            if runner_pid and (
+                is_detached_runner_alive(runner_pid, detached_run_dir)
+                if detached_run_dir
+                else is_pid_alive(runner_pid)
+            ):
                 terminate_process_group(runner_pid, grace_sec=self.kill_grace_sec)
             if runner_proc is not None:
                 try:
@@ -2142,8 +2152,15 @@ class WorkerPool:
                             "source": "owner_inject",
                         },
                     )
+                    now_mono = awake_clock()
+                    if h.inflight_turns == 0:
+                        h.wall_start_mono = now_mono
+                    h.inflight_turns += 1
+                    h.turn_done_ev.clear()
+                    h.last_turn_completed_delivered = False
+                    h.instance.status = "running"
                     h.instance.last_active_at = time.time()
-                    h.last_output_mono = awake_clock()
+                    h.last_output_mono = now_mono
                     return True, "live_inbox", inbox_path
                 except OSError as exc:
                     return False, "", str(exc)
@@ -2154,8 +2171,15 @@ class WorkerPool:
                 and not h.done_ev.is_set()
             ):
                 if self._write_handle_stdin_unlocked(h, payload):
+                    now_mono = awake_clock()
+                    if h.inflight_turns == 0:
+                        h.wall_start_mono = now_mono
+                    h.inflight_turns += 1
+                    h.turn_done_ev.clear()
+                    h.last_turn_completed_delivered = False
+                    h.instance.status = "running"
                     h.instance.last_active_at = time.time()
-                    h.last_output_mono = awake_clock()
+                    h.last_output_mono = now_mono
                     return True, "stream_stdin", instance_id
         return False, "", "instance_not_streaming"
 
@@ -2468,9 +2492,9 @@ class WorkerPool:
             shutil.rmtree(settings_dir, ignore_errors=True)
 
         # Clean previous turn artifacts when re-launching a single-turn detached instance
-        for fname in (RESULT_FILE, EVENTS_FILE, INBOX_FILE, META_FILE):
+        for fname in (RESULT_FILE, EVENTS_FILE, INBOX_FILE, META_FILE, CURSOR_FILE, SECRETS_TMP_FILE):
             fpath = os.path.join(det_dir, fname)
-            if os.path.exists(fpath):
+            if os.path.exists(fpath) or os.path.islink(fpath):
                 try:
                     os.unlink(fpath)
                 except OSError:
@@ -2485,6 +2509,14 @@ class WorkerPool:
         guard_enabled = bool(self.config.runtime.get("l3_guardrails", True))
         protected_paths = collect_protected_paths(self.config) if guard_enabled else []
         cleanup_paths = [settings_dir] if (h.adapter.id == "claude" and os.path.isdir(settings_dir)) else []
+        secrets = list(collect_runtime_secrets(self.config)) if guard_enabled else []
+
+        safe_cmd = [redact_secrets(str(c), secrets) for c in plan.cmd] if guard_enabled else list(plan.cmd)
+        safe_stdin_payload = (
+            redact_secrets(str(plan.stdin_payload), secrets)
+            if (guard_enabled and plan.stdin_payload is not None)
+            else plan.stdin_payload
+        )
 
         # Write read-only spec.json WITHOUT any plaintext secrets or environment credentials!
         spec_payload: Dict[str, Any] = {
@@ -2499,9 +2531,9 @@ class WorkerPool:
             "session_id": h.instance.session_id,
             "workspace": h.instance.workspace,
             "cwd": plan.cwd,
-            "cmd": list(plan.cmd),
+            "cmd": safe_cmd,
             "stdin_mode": plan.stdin_mode,
-            "stdin_payload": plan.stdin_payload,
+            "stdin_payload": safe_stdin_payload,
             "supports_stream_stdin": bool(h.adapter.capabilities.supports_stream_stdin),
             "supports_pretool_hook": bool(h.adapter.capabilities.supports_pretool_hook),
             "permission_mode": h.instance.permission_mode,
@@ -2522,26 +2554,56 @@ class WorkerPool:
         }
         atomic_write_json(os.path.join(det_dir, SPEC_FILE), spec_payload)
 
-        if guard_enabled:
-            secrets = list(collect_runtime_secrets(self.config))
-            if secrets:
-                atomic_write_json(os.path.join(det_dir, SECRETS_TMP_FILE), {"secrets": secrets})
-
         runner_env = dict(plan.env)
         existing_py = runner_env.get("PYTHONPATH", "")
         py_parts = [_FULCRUM_REPO_ROOT] + ([existing_py] if existing_py else [])
         runner_env["PYTHONPATH"] = os.pathsep.join(py_parts)
 
-        proc = subprocess.Popen(
-            [sys.executable, "-m", "fulcrum.core.detached_runner", "--run-dir", det_dir],
-            cwd=plan.cwd,
-            env=runner_env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-            close_fds=True,
-        )
+        runner_cmd = [sys.executable, "-m", "fulcrum.core.detached_runner", "--run-dir", det_dir]
+        pass_fds: Tuple[int, ...] = ()
+        r_fd: Optional[int] = None
+        w_fd: Optional[int] = None
+        wrote_secrets_tmp = False
+        popen_succeeded = False
+        try:
+            if guard_enabled and secrets:
+                secrets_bytes = json.dumps({"secrets": secrets}, ensure_ascii=False).encode("utf-8")
+                if len(secrets_bytes) <= 32 * 1024:
+                    r_fd, w_fd = os.pipe()
+                    os.write(w_fd, secrets_bytes)
+                    os.close(w_fd)
+                    w_fd = None
+                    runner_cmd.extend(["--secrets-fd", str(r_fd)])
+                    pass_fds = (r_fd,)
+                else:
+                    atomic_write_json(os.path.join(det_dir, SECRETS_TMP_FILE), {"secrets": secrets})
+                    wrote_secrets_tmp = True
+
+            proc = subprocess.Popen(
+                runner_cmd,
+                cwd=plan.cwd,
+                env=runner_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                close_fds=True,
+                pass_fds=pass_fds,
+            )
+            popen_succeeded = True
+        finally:
+            if w_fd is not None:
+                try:
+                    os.close(w_fd)
+                except OSError:
+                    pass
+            if r_fd is not None:
+                try:
+                    os.close(r_fd)
+                except OSError:
+                    pass
+            if wrote_secrets_tmp and not popen_succeeded:
+                unlink_transient_secrets(det_dir)
 
         # Pre-write initial meta.json with runner pid so immediate crash/reattach sees the pid
         now_ts = time.time()
@@ -2554,6 +2616,8 @@ class WorkerPool:
                     "task_id": h.instance.task_id,
                     "pid": proc.pid,
                     "pgid": proc.pid,
+                    "cmdline": " ".join(runner_cmd),
+                    "run_dir": det_dir,
                     "agent_id": h.instance.agent_id,
                     "model": h.instance.model,
                     "effort": h.instance.effort,
@@ -2577,6 +2641,8 @@ class WorkerPool:
             h.runner_pid = proc.pid
             h.runner_proc = proc
             h.events_offset = 0
+            h.last_event_seq = 0
+            h.handled_control_ids.clear()
             h.cwd = plan.cwd
             h.instance.detached = True
             h.instance.runner_pid = proc.pid
@@ -2599,8 +2665,9 @@ class WorkerPool:
         tool = req.get("tool_name")
         did = new_id("tool")
         with h.lock:
-            if rid in h.pending_permissions:
+            if rid in h.pending_permissions or rid in h.handled_control_ids:
                 return
+            h.handled_control_ids.add(rid)
             if not h.pending_permissions:
                 h.permission_wait_start = awake_clock()
             h.pending_permissions[rid] = did
@@ -2610,7 +2677,12 @@ class WorkerPool:
             with h.lock:
                 if h.finish_permission(rid) != did:
                     return False
-                if h.aborted or h.done_ev.is_set() or not h.runner_pid or not is_pid_alive(h.runner_pid):
+                runner_alive = (
+                    is_detached_runner_alive(h.runner_pid, h.detached_run_dir)
+                    if (h.runner_pid and h.detached_run_dir)
+                    else is_pid_alive(h.runner_pid)
+                )
+                if h.aborted or h.done_ev.is_set() or not h.runner_pid or not runner_alive:
                     return False
             answer = (
                 {"behavior": "allow", "updatedInput": inputs}
@@ -2658,6 +2730,21 @@ class WorkerPool:
                 return
         self.tool_permissions.request(did, self._session_for_handle(h), cwd, tool, inputs, respond)
 
+    def _persist_detached_cursor(self, h: _PoolHandle) -> None:
+        if not h.detached_run_dir:
+            return
+        with h.lock:
+            payload = {
+                "events_offset": int(h.events_offset),
+                "last_seq": int(h.last_event_seq),
+                "handled_control_ids": sorted(h.handled_control_ids)[-128:],
+                "updated_at": time.time(),
+            }
+        try:
+            atomic_write_json(os.path.join(h.detached_run_dir, CURSOR_FILE), payload)
+        except OSError:
+            pass
+
     def _consume_detached_events(self, h: _PoolHandle) -> None:
         events_path = os.path.join(h.detached_run_dir, EVENTS_FILE)
         if not os.path.isfile(events_path):
@@ -2686,6 +2773,11 @@ class WorkerPool:
                 continue
             if not isinstance(row, dict):
                 continue
+            seq = int(row.get("seq") or 0)
+            if seq > 0 and seq <= h.last_event_seq:
+                continue
+            if seq > h.last_event_seq:
+                h.last_event_seq = seq
             kind = str(row.get("kind") or "system")
             detail = row.get("detail") if isinstance(row.get("detail"), dict) else {}
             ev = StreamEvent(
@@ -2703,9 +2795,11 @@ class WorkerPool:
 
             if detail.get("control_type") == "control_request":
                 self._handle_detached_control_request(h, detail.get("raw_event") or {})
+                self._persist_detached_cursor(h)
                 continue
             if detail.get("control_type") == "control_cancel_request" and isinstance(detail.get("request_id"), str):
                 self._cancel_handle_permissions(h, detail["request_id"])
+                self._persist_detached_cursor(h)
                 continue
 
             if kind == "turn_complete":
@@ -2725,15 +2819,18 @@ class WorkerPool:
                 )
                 completed_turns = max(1, int(detail.get("completed_turns") or 1))
                 can_warm = bool(detail.get("can_warm", False))
+                # Persist cursor BEFORE releasing turn_done_ev / invoking on_complete so an immediate restart never replays!
+                self._persist_detached_cursor(h)
                 with h.lock:
+                    had_inflight = h.inflight_turns > 0
                     h.inflight_turns = max(0, h.inflight_turns - completed_turns)
-                    finished = h.inflight_turns == 0
+                    finished = had_inflight and (h.inflight_turns == 0)
                     if outcome.session_id:
                         h.instance.session_id = outcome.session_id
                     if usage and int(usage.get("ctx_tokens") or 0) > 0:
                         h.instance.ctx_tokens = int(usage["ctx_tokens"])
                     if not outcome.is_error:
-                        h.instance.turn_count = max(h.instance.turn_count + 1, int(detail.get("turn_count") or 0))
+                        h.instance.turn_count = max(h.instance.turn_count + (1 if had_inflight else 0), int(detail.get("turn_count") or 0))
                         h.instance.last_result = outcome.text
                         h.instance.last_error = ""
                     else:
@@ -2753,6 +2850,8 @@ class WorkerPool:
                 continue
 
             self._record_event(h, ev)
+
+        self._persist_detached_cursor(h)
 
     def _detached_tail_loop(self, h: _PoolHandle, proc: Optional[subprocess.Popen] = None) -> None:
         result_path = os.path.join(h.detached_run_dir, RESULT_FILE)
@@ -2779,7 +2878,7 @@ class WorkerPool:
                         else:
                             self._finalize_detached_crash(h, meta_path)
                         break
-                elif proc is None and h.runner_pid and not is_pid_alive(h.runner_pid):
+                elif proc is None and h.runner_pid and not is_detached_runner_alive(h.runner_pid, h.detached_run_dir):
                     dead_checks += 1
                     if dead_checks >= 5:
                         self._consume_detached_events(h)
@@ -2970,6 +3069,7 @@ class WorkerPool:
 
             # Case 1: result.json already landed while control plane was down -> auto-recover!
             if os.path.isfile(result_path):
+                unlink_transient_secrets(det_dir)
                 res = read_json_file(result_path)
                 if res is not None:
                     usage = res.get("usage") if isinstance(res.get("usage"), dict) else {}
@@ -3034,8 +3134,8 @@ class WorkerPool:
                     )
                     continue
 
-            # Case 2: runner pid is alive -> reattach seamlessly!
-            if pid_int and is_pid_alive(pid_int):
+            # Case 2: runner pid is alive AND verified as matching detached_runner for this run_dir -> reattach seamlessly!
+            if pid_int and is_detached_runner_alive(pid_int, det_dir):
                 cur_status = str(meta.get("status") or "running")
                 if cur_status not in ("starting", "running", "warm_standby"):
                     cur_status = "running"
@@ -3075,6 +3175,27 @@ class WorkerPool:
                     handle.turn_done_ev.clear()
                 else:
                     handle.turn_done_ev.set()
+
+                # Restore persisted cursor to avoid replaying historical events, turn_complete, or control_request cards
+                events_path = os.path.join(det_dir, EVENTS_FILE)
+                cursor_doc = read_json_file(os.path.join(det_dir, CURSOR_FILE))
+                if cursor_doc is not None:
+                    saved_off = max(0, int(cursor_doc.get("events_offset") or 0))
+                    try:
+                        fsize = os.path.getsize(events_path) if os.path.isfile(events_path) else 0
+                    except OSError:
+                        fsize = 0
+                    handle.events_offset = min(saved_off, fsize)
+                    handle.last_event_seq = max(0, int(cursor_doc.get("last_seq") or 0))
+                    for cid in cursor_doc.get("handled_control_ids") or []:
+                        if isinstance(cid, str) and cid:
+                            handle.handled_control_ids.add(cid)
+                elif cur_status == "warm_standby" and os.path.isfile(events_path):
+                    try:
+                        handle.events_offset = os.path.getsize(events_path)
+                    except OSError:
+                        handle.events_offset = 0
+
                 if callable(on_event_factory):
                     handle.on_event = on_event_factory(inst, spec)
                 if callable(on_complete_factory):
@@ -3104,7 +3225,8 @@ class WorkerPool:
                 )
                 continue
 
-            # Case 3: runner pid is dead and no result.json -> crashed, mark interrupted & clean dangling permissions
+            # Case 3: runner pid is dead (or PID reused by an unrelated process) and no result.json -> crashed cleanup
+            unlink_transient_secrets(det_dir)
             if self.tool_permissions:
                 expire_dispatch = getattr(self.tool_permissions, "expire_for_dispatch", None)
                 if callable(expire_dispatch):
