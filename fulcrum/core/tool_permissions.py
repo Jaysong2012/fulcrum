@@ -149,11 +149,14 @@ class ToolPermissions:
                     self._reject(did)
             return len(dids)
 
-    def recover_interrupted(self):
+    def recover_interrupted(self, *, exclude_dispatch_ids=None):
+        excluded = {str(x) for x in (exclude_dispatch_ids or ()) if str(x)}
         k = self.kernel
         with k._dispatch_lock:
             for item in k.store.list_decisions("pending", limit=-1):
                 if any(l.get("kind") == "tool_permission" for l in item.links):
+                    if item.dispatch_id and item.dispatch_id in excluded:
+                        continue
                     self._reject(item.decision_id)
 
     def _reject(self, did):

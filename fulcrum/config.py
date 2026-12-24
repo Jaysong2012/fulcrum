@@ -16,6 +16,8 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit
 
+from fulcrum.core.waterline import TokenWaterlineConfig
+
 DEFAULT_PERMISSION_MODE = "full_auto"
 DEFAULT_WORKER_ROLE = "Complete the assigned task using the tools available on this computer"
 _ENV_REF_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
@@ -283,12 +285,16 @@ class AgentCliConfig:
 
 @dataclass
 class ExecutionConfig:
-    """Dynamic worker pool execution budget & lifecycle configuration."""
+    """Dynamic worker pool execution budget, detached runner, watchdog & waterline configuration."""
 
     max_concurrent_workers: int = 3
     default_agent: str = "claude"
     idle_warm_sec: int = 300
     auto_release: bool = True
+    detached_workers: bool = True
+    worker_idle_timeout_sec: int = 900
+    worker_max_wall_sec: int = 3600
+    waterline: TokenWaterlineConfig = field(default_factory=TokenWaterlineConfig)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -296,6 +302,10 @@ class ExecutionConfig:
             "default_agent": self.default_agent,
             "idle_warm_sec": self.idle_warm_sec,
             "auto_release": self.auto_release,
+            "detached_workers": self.detached_workers,
+            "worker_idle_timeout_sec": self.worker_idle_timeout_sec,
+            "worker_max_wall_sec": self.worker_max_wall_sec,
+            "waterline": self.waterline.to_dict(),
         }
 
 
@@ -452,6 +462,14 @@ class FulcrumConfig:
     @property
     def reports_dir(self) -> str:
         return os.path.join(self.data_dir, "reports")
+
+    @property
+    def runs_dir(self) -> str:
+        return os.path.join(self.data_dir, "runs")
+
+    @property
+    def handoff_dir(self) -> str:
+        return os.path.join(self.data_dir, "handoff")
 
     @property
     def gateways(self) -> Dict[str, GatewayProfile]:
@@ -722,11 +740,21 @@ def _parse_execution(
         idle_warm_sec = max(0, int(runtime_expanded.get("idle_warm_sec", 300)))
 
     auto_release = bool(data.get("auto_release", True))
+    detached_workers = bool(data.get("detached_workers", True))
+    raw_idle_to = data.get("worker_idle_timeout_sec")
+    worker_idle_timeout_sec = max(1, int(raw_idle_to)) if raw_idle_to is not None else 900
+    raw_wall_to = data.get("worker_max_wall_sec")
+    worker_max_wall_sec = max(1, int(raw_wall_to)) if raw_wall_to is not None else 3600
+    waterline = TokenWaterlineConfig.from_dict(data.get("waterline"))
     return ExecutionConfig(
         max_concurrent_workers=max_workers,
         default_agent=default_agent,
         idle_warm_sec=idle_warm_sec,
         auto_release=auto_release,
+        detached_workers=detached_workers,
+        worker_idle_timeout_sec=worker_idle_timeout_sec,
+        worker_max_wall_sec=worker_max_wall_sec,
+        waterline=waterline,
     )
 
 

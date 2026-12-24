@@ -26,6 +26,7 @@ from fulcrum.core.guardrails import (
     write_claude_pretool_hook,
 )
 from fulcrum.core.types import StreamEvent
+from fulcrum.core.waterline import extract_usage_from_event, extract_usage_from_events
 
 if TYPE_CHECKING:
     from fulcrum.config import FulcrumConfig, GatewayProfile
@@ -344,6 +345,7 @@ class ClaudeCodeAdapter(AgentCliAdapter):
         if etype == "assistant":
             msg_obj = ev.get("message") or {}
             msg_id = str(msg_obj.get("id") or "")
+            msg_usage = extract_usage_from_event(ev)
             for blk in msg_obj.get("content") or []:
                 if not isinstance(blk, dict):
                     continue
@@ -367,6 +369,7 @@ class ClaudeCodeAdapter(AgentCliAdapter):
                                 "input": inp,
                                 "command": cmd_str,
                                 "message_id": msg_id,
+                                **({"usage": msg_usage.to_dict()} if msg_usage else {}),
                             },
                         )
                     )
@@ -380,7 +383,11 @@ class ClaudeCodeAdapter(AgentCliAdapter):
                                 task_id=task_id,
                                 kind="text",
                                 summary=txt[:180],
-                                detail={"text": txt, "message_id": msg_id},
+                                detail={
+                                    "text": txt,
+                                    "message_id": msg_id,
+                                    **({"usage": msg_usage.to_dict()} if msg_usage else {}),
+                                },
                             )
                         )
                 elif btype == "thinking" and blk.get("thinking"):
@@ -422,6 +429,7 @@ class ClaudeCodeAdapter(AgentCliAdapter):
         if etype == "result":
             r_txt = str(ev.get("result") or "").strip()
             is_err = bool(ev.get("is_error"))
+            res_usage = extract_usage_from_event(ev)
             events.append(
                 StreamEvent(
                     seat_id=seat_id,
@@ -435,6 +443,7 @@ class ClaudeCodeAdapter(AgentCliAdapter):
                         "session_id": str(ev.get("session_id") or ""),
                         "num_turns": ev.get("num_turns"),
                         "queued_turn_count": ev.get("queued_turn_count"),
+                        **({"usage": res_usage.to_dict()} if res_usage else {}),
                         "raw_event": ev,
                     },
                 )
@@ -477,6 +486,7 @@ class ClaudeCodeAdapter(AgentCliAdapter):
                     results.append(r_txt)
 
         final_text = "\n\n".join(results) if results else (texts[-1] if texts else "")
+        usage = extract_usage_from_events(events, fallback_text=final_text)
         return TurnOutcome(
             text=final_text,
             is_error=is_error or not turn_completed,
@@ -487,4 +497,5 @@ class ClaudeCodeAdapter(AgentCliAdapter):
             assistant_msg_id=assistant_msg_id,
             raw_result_event=raw_result_event,
             queued_turn_count=queued_turn_count,
+            usage=usage.to_dict(),
         )

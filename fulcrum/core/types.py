@@ -138,6 +138,8 @@ class SessionRecord:
     effort: str = ""
     keep_open: bool = False
     profile_id: str = ""
+    ctx_tokens: int = 0
+    compact_count: int = 0
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
 

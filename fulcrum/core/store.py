@@ -157,6 +157,8 @@ class StateStore:
             ("effort", "TEXT NOT NULL DEFAULT ''"),
             ("keep_open", "INTEGER NOT NULL DEFAULT 0"),
             ("profile_id", "TEXT NOT NULL DEFAULT ''"),
+            ("ctx_tokens", "INTEGER NOT NULL DEFAULT 0"),
+            ("compact_count", "INTEGER NOT NULL DEFAULT 0"),
         )
         for col, ddl in session_additions:
             if col not in session_cols:
@@ -266,8 +268,9 @@ class StateStore:
                     status, conversational, callback_chief, initialized, sticky_closed,
                     turn_count, worktrees_json, last_step, last_result_preview, gateway_slot,
                     instance_id, agent_id, model, effort, keep_open, profile_id,
+                    ctx_tokens, compact_count,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(task_id) DO UPDATE SET
                     seat_id=excluded.seat_id,
                     seat_name=excluded.seat_name,
@@ -291,6 +294,8 @@ class StateStore:
                     effort=excluded.effort,
                     keep_open=excluded.keep_open,
                     profile_id=excluded.profile_id,
+                    ctx_tokens=excluded.ctx_tokens,
+                    compact_count=excluded.compact_count,
                     updated_at=excluded.updated_at
                 """,
                 (
@@ -317,6 +322,8 @@ class StateStore:
                     rec.effort,
                     int(rec.keep_open),
                     rec.profile_id,
+                    int(rec.ctx_tokens or 0),
+                    int(rec.compact_count or 0),
                     rec.created_at,
                     rec.updated_at,
                 ),
@@ -348,6 +355,8 @@ class StateStore:
             effort=row["effort"] if "effort" in keys else "",
             keep_open=bool(row["keep_open"]) if "keep_open" in keys else False,
             profile_id=row["profile_id"] if "profile_id" in keys else "",
+            ctx_tokens=int(row["ctx_tokens"]) if "ctx_tokens" in keys else 0,
+            compact_count=int(row["compact_count"]) if "compact_count" in keys else 0,
             created_at=float(row["created_at"]),
             updated_at=float(row["updated_at"]),
         )
@@ -413,19 +422,35 @@ class StateStore:
         with self._lock, self._conn:
             self._conn.execute(query, args)
 
-    def recover_interrupted_sessions(self) -> int:
+    def recover_interrupted_sessions(self, *, exclude_task_ids: Optional[Any] = None) -> int:
+        excluded = [str(tid) for tid in (exclude_task_ids or ()) if str(tid)]
         with self._lock:
-            cur = self._conn.execute(
-                """
-                UPDATE sessions
-                SET status = CASE status WHEN 'warm_standby' THEN 'done' ELSE 'interrupted' END,
-                    last_step = CASE status WHEN 'warm_standby' THEN 'Idle process released on restart'
-                                ELSE 'Interrupted by kernel restart; verify progress before resuming' END,
-                    updated_at = ?
-                WHERE status IN ('starting', 'running', 'warm_standby')
-                """,
-                (time.time(),),
-            )
+            if excluded:
+                placeholders = ",".join("?" for _ in excluded)
+                cur = self._conn.execute(
+                    f"""
+                    UPDATE sessions
+                    SET status = CASE status WHEN 'warm_standby' THEN 'done' ELSE 'interrupted' END,
+                        last_step = CASE status WHEN 'warm_standby' THEN 'Idle process released on restart'
+                                    ELSE 'Interrupted by kernel restart; verify progress before resuming' END,
+                        updated_at = ?
+                    WHERE status IN ('starting', 'running', 'warm_standby')
+                      AND task_id NOT IN ({placeholders})
+                    """,
+                    (time.time(), *excluded),
+                )
+            else:
+                cur = self._conn.execute(
+                    """
+                    UPDATE sessions
+                    SET status = CASE status WHEN 'warm_standby' THEN 'done' ELSE 'interrupted' END,
+                        last_step = CASE status WHEN 'warm_standby' THEN 'Idle process released on restart'
+                                    ELSE 'Interrupted by kernel restart; verify progress before resuming' END,
+                        updated_at = ?
+                    WHERE status IN ('starting', 'running', 'warm_standby')
+                    """,
+                    (time.time(),),
+                )
             self._conn.commit()
             return cur.rowcount
 

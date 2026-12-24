@@ -18,6 +18,7 @@ from fulcrum.core.cli_adapters.base import (
 )
 from fulcrum.core.guardrails import normalize_permission_mode
 from fulcrum.core.types import StreamEvent
+from fulcrum.core.waterline import extract_usage_from_event, extract_usage_from_events
 
 if TYPE_CHECKING:
     from fulcrum.config import GatewayProfile
@@ -330,6 +331,7 @@ class GeminiCliAdapter(AgentCliAdapter):
             err_obj = ev.get("error")
             err_msg = err_obj.get("message") if isinstance(err_obj, dict) else err_obj
             txt = str(ev.get("response") or ev.get("result") or err_msg or "").strip()
+            res_usage = extract_usage_from_event(ev)
             return [
                 StreamEvent(
                     seat_id=seat_id,
@@ -341,6 +343,7 @@ class GeminiCliAdapter(AgentCliAdapter):
                         "result": txt,
                         "is_error": is_err,
                         "session_id": str(ev.get("session_id") or ""),
+                        **({"usage": res_usage.to_dict()} if res_usage else {}),
                         "raw_event": ev,
                     },
                 )
@@ -410,11 +413,14 @@ class GeminiCliAdapter(AgentCliAdapter):
             failures.append("Gemini stream ended before result event")
         is_error = bool(failures) or (not plain_text_only and not turn_completed)
         err_detail = "\n".join(failures) if is_error else ""
+        final_text = assembled if not is_error else (assembled or err_detail)
+        usage = extract_usage_from_events(events, fallback_text=final_text)
         return TurnOutcome(
-            text=assembled if not is_error else (assembled or err_detail),
+            text=final_text,
             is_error=is_error,
             session_id=session_id,
             error_detail=err_detail,
             used_tool=used_tool,
             turn_completed=turn_completed,
+            usage=usage.to_dict(),
         )

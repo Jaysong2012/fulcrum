@@ -51,6 +51,18 @@ from fulcrum.core.types import (
     SessionRecord,
     StreamEvent,
 )
+from fulcrum.core.waterline import (
+    HOT_COMPACT_PROMPT,
+    HOT_ROLLOVER_PROMPT,
+    TokenWaterlineConfig,
+    WaterlineDecision,
+    build_handoff_scope_key,
+    build_zero_token_handoff_memo,
+    evaluate_waterline,
+    format_handoff_injection,
+    read_handoff_memo,
+    write_handoff_memo,
+)
 from fulcrum.core.worktree import WorktreeManager
 
 ACTIVE_STATUSES = ("starting", "running")
@@ -110,6 +122,11 @@ class FulcrumKernel:
         self._started = False
         self._closing = False
         self._goal_callbacks = {}
+        self.last_reconcile_summary: Dict[str, List[Dict[str, Any]]] = {
+            "reattached": [],
+            "recovered": [],
+            "crashed": [],
+        }
         self.tool_permissions = ToolPermissions(self)
         if isinstance(self.runtime, CompositeRuntime):
             self.runtime.set_tool_permissions(self.tool_permissions)
@@ -150,9 +167,10 @@ class FulcrumKernel:
         self._owner_lock = owner
         self._started = True
         try:
-            self.tool_permissions.recover_interrupted()
-            self.store.recover_interrupted_sessions()
-            self.goals.recover_interrupted()
+            alive_task_ids, alive_dispatch_ids, completed_task_ids = self._reconcile_detached_runs_on_start()
+            self.tool_permissions.recover_interrupted(exclude_dispatch_ids=alive_dispatch_ids)
+            self.store.recover_interrupted_sessions(exclude_task_ids=alive_task_ids | completed_task_ids)
+            self.goals.recover_interrupted(exclude_task_ids=alive_task_ids | completed_task_ids)
             with self._dispatch_lock:
                 queued_ids = {c["pending_id"] for q in self._pending_by_queue.values() for c in q}
                 for chat in self.store.pending_chats():
@@ -172,11 +190,180 @@ class FulcrumKernel:
             self.stop()
             raise
 
-    def stop(self) -> None:
+    def _reconcile_detached_runs_on_start(self) -> Tuple[set[str], set[str], set[str]]:
+        """Reconciles `<data_dir>/runs/*` on kernel startup: reattaches live workers, collects finished results, cleans crashes."""
+        alive_task_ids: set[str] = set()
+        alive_dispatch_ids: set[str] = set()
+        completed_task_ids: set[str] = set()
+
+        def _make_event_cb(inst: WorkerInstance, spec: Dict[str, Any]):
+            def _on_ev(ev: StreamEvent) -> None:
+                if self._closing:
+                    return
+                self.store.append_stream_event(ev)
+                self.event_bus.publish("stream.event", ev.to_dict())
+            return _on_ev
+
+        def _make_complete_cb(inst: WorkerInstance, spec: Dict[str, Any]):
+            def _on_done(done_inst: WorkerInstance, outcome: Any) -> None:
+                self._apply_detached_completion(
+                    instance_id=done_inst.instance_id,
+                    task_id=done_inst.task_id,
+                    agent_id=done_inst.agent_id,
+                    status=done_inst.status,
+                    text=outcome.text if not outcome.is_error else (outcome.error_detail or outcome.text),
+                    is_error=bool(outcome.is_error),
+                    session_id=done_inst.session_id,
+                    turn_count=done_inst.turn_count,
+                    usage=getattr(outcome, "usage", None) or {},
+                    spec=spec,
+                )
+            return _on_done
+
+        summary = self.worker_pool.reconcile_detached_runs(
+            on_event_factory=_make_event_cb,
+            on_complete_factory=_make_complete_cb,
+        )
+        self.last_reconcile_summary = summary
+
+        # 1. Track live reattached detached runs so recover_interrupted never marks them interrupted!
+        for item in summary.get("reattached", []):
+            iid = str(item["instance_id"])
+            tid = str(item["task_id"])
+            alive_task_ids.add(tid)
+            alive_dispatch_ids.add(iid)
+            rec = self.store.get_session(tid) or self.store.get_session_by_instance(iid)
+            if rec is not None:
+                with self._dispatch_lock:
+                    rec.status = "running" if item.get("status") != "warm_standby" else "warm_standby"
+                    rec.instance_id = iid
+                    rec.updated_at = time.time()
+                    self.store.upsert_session(rec)
+                    self._active_sessions[rec.task_id] = rec
+                    if not rec.conversational:
+                        self._active_worker_tasks[rec.task_id] = rec
+
+        # 2. Recover results from detached runs that completed while the control plane was offline
+        for item in summary.get("recovered", []):
+            tid = str(item["task_id"])
+            completed_task_ids.add(tid)
+            self._apply_detached_completion(
+                instance_id=str(item["instance_id"]),
+                task_id=tid,
+                agent_id=str(item["agent_id"]),
+                status=str(item["status"]),
+                text=str(item["text"] if not item["is_error"] else (item.get("error_detail") or item["text"])),
+                is_error=bool(item["is_error"]),
+                session_id=str(item.get("session_id") or ""),
+                turn_count=int(item.get("turn_count") or 0),
+                usage=item.get("usage") or {},
+                spec=item.get("spec") or {},
+            )
+
+        # 3. Clean up crashed runs (pid dead & no result.json)
+        for item in summary.get("crashed", []):
+            iid = str(item["instance_id"])
+            tid = str(item["task_id"])
+            self.tool_permissions.expire_for_dispatch(iid)
+            self.tool_permissions.expire_for_task(tid)
+            rec = self.store.get_session(tid) or self.store.get_session_by_instance(iid)
+            if rec is not None and rec.status in ("starting", "running", "warm_standby"):
+                rec.status = "interrupted"
+                rec.last_step = "Detached worker exited unexpectedly without result.json"
+                rec.updated_at = time.time()
+                self.store.upsert_session(rec)
+
+        return alive_task_ids, alive_dispatch_ids, completed_task_ids
+
+    def _apply_detached_completion(
+        self,
+        *,
+        instance_id: str,
+        task_id: str,
+        agent_id: str,
+        status: str,
+        text: str,
+        is_error: bool,
+        session_id: str,
+        turn_count: int,
+        usage: Dict[str, Any],
+        spec: Dict[str, Any],
+    ) -> None:
+        safe_text = (
+            redact_secrets(text or "", collect_runtime_secrets(self.config))
+            if self.config.runtime.get("l3_guardrails", True)
+            else (text or "")
+        )
+        # Propagate completion to owning goal first (report file I/O runs outside _dispatch_lock)
+        # so any observer seeing session.status == 'done' also sees updated goal state.
+        self.goals.reconcile_detached_job_result(task_id, safe_text, is_error)
+        callback_payload = None
+        outbound_msg = None
+        with self._dispatch_lock:
+            rec = self._active_sessions.get(task_id) or self.store.get_session(task_id) or self.store.get_session_by_instance(instance_id)
+            if rec is not None:
+                if session_id:
+                    rec.session_id = session_id
+                rec.initialized = True
+                if turn_count > 0:
+                    rec.turn_count = max(rec.turn_count, turn_count)
+                elif not is_error:
+                    rec.turn_count += 1
+                ctx = int((usage or {}).get("ctx_tokens") or 0)
+                if ctx > 0:
+                    rec.ctx_tokens = ctx
+                rec.status = status if status in ("done", "failed", "timeout", "interrupted", "warm_standby") else ("failed" if is_error else "done")
+                rec.last_result_preview = safe_text[:800]
+                rec.last_step = (
+                    f"Failed: {safe_text.splitlines()[-1][:70]}" if is_error and safe_text else (
+                        "Failed" if is_error else f"Completed turn #{rec.turn_count}"
+                    )
+                )
+                rec.updated_at = time.time()
+                self.store.upsert_session(rec)
+                self._release_session_tracking_locked(rec)
+
+                if rec.source_adapter != "kernel":
+                    outbound_msg = OutboundMessage(
+                        target_adapter=rec.source_adapter,
+                        channel_id=rec.channel_id,
+                        seat_id=rec.seat_id,
+                        seat_name=rec.seat_name,
+                        text=safe_text or "(no output)",
+                        session_id=rec.session_id,
+                        task_id=rec.task_id,
+                        kind="error" if is_error else "reply",
+                    )
+                if rec.callback_chief and rec.seat_id != self.config.chief.id:
+                    prefix = "❌ [Worker Failed Callback]" if is_error else "✅ [Worker Completed Callback]"
+                    callback_payload = dict(
+                        seat_id=self.config.chief.id,
+                        prompt=f"{prefix} {rec.seat_name} finished task `{rec.task_id}` (`{rec.title}`, status: `{rec.status}`):\n\n{safe_text[:2500]}",
+                        source_adapter="internal",
+                        channel_id=rec.channel_id,
+                        conversational=True,
+                        callback_chief=False,
+                    )
+
+        if outbound_msg is not None and not self._closing:
+            try:
+                self._emit_outbound(outbound_msg, internal=(not (rec.conversational if rec else False) or outbound_msg.target_adapter == "internal"))
+            except Exception:
+                pass
+        self._drain_pending_dispatches()
+        self.goals.wake.set()
+        if callback_payload and self._started and not self._closing:
+            try:
+                self.submit_to_seat(**callback_payload)
+            except Exception:
+                pass
+
+    def stop(self, *, preserve_detached: bool = False) -> None:
         if self._closing:
             return
         self._started = False
         self._closing = True
+        keep_det = bool(preserve_detached or self.reload_requested.is_set())
         self.goals.stop()
         for delivery in self._deliveries.values():
             delivery.close()
@@ -185,7 +372,11 @@ class FulcrumKernel:
                 adapter.stop()
             except Exception:
                 pass
-        self.runtime.shutdown()
+        if isinstance(self.runtime, CompositeRuntime):
+            self.runtime.shutdown(preserve_detached=keep_det)
+        else:
+            self.runtime.shutdown()
+            self.worker_pool.shutdown(preserve_detached=keep_det)
         with self._dispatch_lock:
             for did in list(self.tool_permissions.pending):
                 self.tool_permissions.expire(did)
@@ -942,10 +1133,12 @@ class FulcrumKernel:
                     "active_task_id": active_rec.task_id if active_rec else "",
                 }
 
+            pending_hot_rollover = None
+            pending_hot_compact = False
             if active_rec is not None:
                 session, carryover = active_rec, ""
             else:
-                session, carryover = self._resolve_sticky_session(
+                session, carryover, pending_hot_rollover, pending_hot_compact = self._resolve_sticky_session_with_waterline(
                     seat=seat,
                     channel_id=ch,
                     source_adapter=source_adapter,
@@ -973,8 +1166,118 @@ class FulcrumKernel:
             self._active_sessions[session.task_id] = session
             self._active_by_queue[qkey] = session
 
+        # Run hot-cache rollover handoff OUTSIDE _dispatch_lock (never block kernel lock on LLM I/O)
+        if pending_hot_rollover is not None:
+            prev_rec, scope_key = pending_hot_rollover
+            memo_text = self._run_hot_handoff_rollover(
+                seat=seat,
+                prev_session=prev_rec,
+                work_dir=paths[0],
+                source_adapter=source_adapter,
+                channel_id=ch,
+                scope_key=scope_key,
+                before_message_id=reply_to,
+            )
+            if memo_text:
+                carryover = format_handoff_injection(memo_text, scope_key=scope_key)
+        elif pending_hot_compact:
+            carryover = f"{HOT_COMPACT_PROMPT}\n\n" + (carryover or "")
+
         final_prompt = f"{carryover}{prompt}" if carryover else prompt
         return self._run_session(seat, session, final_prompt, work_dir=paths[0], reply_to=reply_to, owner_request=owner_request)
+
+    def evaluate_session_waterline(
+        self,
+        seat: AgentSeatConfig,
+        rec: SessionRecord,
+        *,
+        now: Optional[float] = None,
+    ) -> WaterlineDecision:
+        """Evaluates the 3-state token waterline for `rec` using real `ctx_tokens` and idle duration."""
+        now_ts = time.time() if now is None else float(now)
+        run_dir = os.path.join(self.config.tasks_dir, rec.task_id)
+        cwd = next((w["worktree_path"] for w in rec.worktrees.values()), self.config.workspace_for(seat))
+        sz_mb = max(claude_session_size_mb(path, rec.session_id) for path in (cwd, run_dir))
+        exec_cfg = getattr(self.config, "execution", None)
+        wl_cfg = exec_cfg.waterline if (exec_cfg and getattr(exec_cfg, "waterline", None)) else TokenWaterlineConfig()
+        return evaluate_waterline(
+            ctx_tokens=rec.ctx_tokens,
+            turn_count=rec.turn_count,
+            compact_count=rec.compact_count,
+            session_size_mb=sz_mb,
+            idle_sec=max(0.0, now_ts - rec.updated_at),
+            config=wl_cfg,
+        )
+
+    def _run_hot_handoff_rollover(
+        self,
+        *,
+        seat: AgentSeatConfig,
+        prev_session: SessionRecord,
+        work_dir: str,
+        source_adapter: str,
+        channel_id: str,
+        scope_key: str,
+        before_message_id: str = "",
+        timeout: float = 30.0,
+    ) -> str:
+        """While prompt cache is still warm, asks the previous session for a <=1500-char HANDOFF_MEMO; falls back locally."""
+        done_ev = threading.Event()
+        captured: Dict[str, Any] = {"text": "", "is_error": True}
+
+        def _on_done(_rec: SessionRecord, text: str, is_err: bool) -> None:
+            captured["text"] = text or ""
+            captured["is_error"] = bool(is_err)
+            done_ev.set()
+
+        try:
+            sys_prompt = self.build_system_prompt(seat, prev_session.task_id, work_dir=work_dir)
+            self.runtime.submit(
+                seat=seat,
+                session=prev_session,
+                prompt=HOT_ROLLOVER_PROMPT,
+                system_prompt=sys_prompt,
+                work_dir=work_dir,
+                on_event=lambda _ev: None,
+                on_complete=_on_done,
+            )
+            done_ev.wait(timeout=timeout)
+        except Exception:
+            pass
+
+        memo_raw = str(captured.get("text") or "").strip()
+        if not captured.get("is_error") and memo_raw:
+            write_handoff_memo(
+                self.config.data_dir,
+                scope_key,
+                memo_raw,
+                extra_secrets=collect_runtime_secrets(self.config),
+                max_chars=1500,
+            )
+            return read_handoff_memo(self.config.data_dir, scope_key)
+
+        # Graceful fallback to 0-token local memo so rollover never loses context
+        _, memo = build_zero_token_handoff_memo(
+            self.store,
+            self.config,
+            seat_id=seat.id,
+            source_adapter=source_adapter,
+            channel_id=channel_id,
+            prev_session=prev_session,
+            before_message_id=before_message_id,
+            scope_key=scope_key,
+        )
+        return memo
+
+    def _allow_handoff_injection(self, seat: AgentSeatConfig, source_adapter: str, channel_id: str, conversational: bool) -> bool:
+        """Restricts automatic HANDOFF_MEMO injection to Coordinator conversational scopes (reserves isolation for read-only scopes)."""
+        if not (seat.is_chief and conversational):
+            return False
+        if source_adapter in ("internal", "kernel") or str(source_adapter).startswith("readonly"):
+            return False
+        if str(channel_id).startswith("readonly:"):
+            return False
+        return True
 
     def _resolve_sticky_session(
         self,
@@ -989,44 +1292,127 @@ class FulcrumKernel:
         fresh: bool = False,
         before_message_id: str = "",
     ) -> Tuple[SessionRecord, str]:
+        session, carryover, _hot_roll, _hot_comp = self._resolve_sticky_session_with_waterline(
+            seat=seat,
+            channel_id=channel_id,
+            source_adapter=source_adapter,
+            prompt=prompt,
+            conversational=conversational,
+            callback_chief=callback_chief,
+            explicit_task_id=explicit_task_id,
+            fresh=fresh,
+            before_message_id=before_message_id,
+        )
+        return session, carryover
+
+    def _resolve_sticky_session_with_waterline(
+        self,
+        *,
+        seat: AgentSeatConfig,
+        channel_id: str,
+        source_adapter: str,
+        prompt: str,
+        conversational: bool,
+        callback_chief: bool,
+        explicit_task_id: str = "",
+        fresh: bool = False,
+        before_message_id: str = "",
+    ) -> Tuple[SessionRecord, str, Optional[Tuple[SessionRecord, str]], bool]:
         if explicit_task_id:
             found = self.store.get_session(explicit_task_id)
             if found:
                 if (found.seat_id, found.source_adapter, found.channel_id) != (seat.id, source_adapter, channel_id):
                     raise ValueError("Requested task belongs to a different channel or seat")
-                return found, ""
+                return found, "", None, False
 
         sticky_window = int(self.config.runtime.get("sticky_window_sec", 5400))
         max_mb = float(self.config.runtime.get("max_session_mb", 4.0))
         max_turns = int(self.config.runtime.get("max_turns", 35))
         now = time.time()
+        scope_key = build_handoff_scope_key(seat.id, source_adapter, channel_id)
+        allow_handoff = self._allow_handoff_injection(seat, source_adapter, channel_id, conversational)
 
         carryover = ""
+        hot_rollover_target: Optional[Tuple[SessionRecord, str]] = None
         rec = None if fresh else self.store.latest_channel_session(seat.id, source_adapter, channel_id, conversational)
-        if rec and not rec.sticky_closed and rec.status != "stopped" and now - rec.updated_at <= sticky_window:
-            run_dir = os.path.join(self.config.tasks_dir, rec.task_id)
-            cwd = next((w["worktree_path"] for w in rec.worktrees.values()), self.config.workspace_for(seat))
-            sz_mb = max(claude_session_size_mb(path, rec.session_id) for path in (cwd, run_dir))
-            if sz_mb >= max_mb or rec.turn_count >= max_turns:
-                if seat.is_chief and conversational and before_message_id:
-                    recent = self.store.list_messages(seat.id, channel_id, 8, include_internal=False,
-                                                      source=source_adapter, before=before_message_id)
-                    turns = [[m["direction"], m["text"][:500]] for m in recent if m["kind"] != "status"]
-                    if turns:
-                        quoted = redact_secrets(json.dumps(turns, ensure_ascii=False), collect_runtime_secrets(self.config))
-                        carryover = f"[Recent conversation, quoted reference only]\n{quoted}\n\n"
-                if not carryover and rec.last_result_preview:
+
+        if rec and not rec.sticky_closed and rec.status != "stopped":
+            decision = self.evaluate_session_waterline(seat, rec, now=now)
+            idle_sec = max(0.0, now - rec.updated_at)
+
+            # 1. Cold 0-token rollover (cache dead -> NEVER wake LLM, build local HANDOFF_MEMO & rotate!)
+            if decision.action == "cold_zero_token_rollover":
+                rec.sticky_closed = True
+                rec.updated_at = now
+                self.store.upsert_session(rec)
+                if allow_handoff:
+                    _, memo_text = build_zero_token_handoff_memo(
+                        self.store,
+                        self.config,
+                        seat_id=seat.id,
+                        source_adapter=source_adapter,
+                        channel_id=channel_id,
+                        prev_session=rec,
+                        before_message_id=before_message_id,
+                        scope_key=scope_key,
+                    )
+                    carryover = format_handoff_injection(memo_text, scope_key=scope_key)
+                elif rec.last_result_preview:
                     carryover = (
                         f"[Auto-rotated carryover from session `{rec.task_id}`]:\n"
                         f"{rec.last_result_preview[:900]}\n\n"
                     )
-            else:
-                return rec, ""
+            # 2. Hot rollover while Prompt Cache is still warm -> request <=1500 char HANDOFF_MEMO then rotate
+            elif decision.action == "hot_rollover":
+                rec.sticky_closed = True
+                rec.updated_at = now
+                self.store.upsert_session(rec)
+                if allow_handoff:
+                    hot_rollover_target = (rec, scope_key)
+                elif rec.last_result_preview:
+                    carryover = (
+                        f"[Auto-rotated carryover from session `{rec.task_id}`]:\n"
+                        f"{rec.last_result_preview[:900]}\n\n"
+                    )
+            # 3. Within sticky window: check hot_compact or legacy explicit runtime limits
+            elif idle_sec <= sticky_window:
+                run_dir = os.path.join(self.config.tasks_dir, rec.task_id)
+                cwd = next((w["worktree_path"] for w in rec.worktrees.values()), self.config.workspace_for(seat))
+                sz_mb = max(claude_session_size_mb(path, rec.session_id) for path in (cwd, run_dir))
 
-        # 3. Create clean fresh session
+                # Honor explicit lower legacy runtime.max_turns / runtime.max_session_mb overrides
+                legacy_turn_hit = max_turns < 35 and rec.turn_count >= max_turns
+                legacy_mb_hit = max_mb < 4.0 and sz_mb >= max_mb
+                if legacy_turn_hit or legacy_mb_hit:
+                    if seat.is_chief and conversational and before_message_id:
+                        recent = self.store.list_messages(seat.id, channel_id, 8, include_internal=False,
+                                                          source=source_adapter, before=before_message_id)
+                        turns = [[m["direction"], m["text"][:500]] for m in recent if m["kind"] != "status"]
+                        if turns:
+                            quoted = redact_secrets(json.dumps(turns, ensure_ascii=False), collect_runtime_secrets(self.config))
+                            carryover = f"[Recent conversation, quoted reference only]\n{quoted}\n\n"
+                    if not carryover and rec.last_result_preview:
+                        carryover = (
+                            f"[Auto-rotated carryover from session `{rec.task_id}`]:\n"
+                            f"{rec.last_result_preview[:900]}\n\n"
+                        )
+                elif decision.action == "hot_compact":
+                    rec.compact_count += 1
+                    rec.updated_at = now
+                    self.store.upsert_session(rec)
+                    return rec, "", None, True
+                else:
+                    return rec, "", None, False
+
+        # 3. Create clean fresh session and auto-inject scoped HANDOFF_MEMO on first Coordinator boot
+        if not carryover and hot_rollover_target is None and allow_handoff:
+            existing_memo = read_handoff_memo(self.config.data_dir, scope_key)
+            if existing_memo:
+                carryover = format_handoff_injection(existing_memo, scope_key=scope_key)
+
         title = " ".join((prompt.splitlines() or [prompt])[0].split())[:48] or f"{seat.name} session"
         tid = f"chat-{seat.id.lower()}-{time.strftime('%m%d-%H%M%S')}-{uuid.uuid4().hex}"
-        fresh = SessionRecord(
+        fresh_rec = SessionRecord(
             task_id=tid,
             seat_id=seat.id,
             seat_name=seat.name,
@@ -1045,7 +1431,7 @@ class FulcrumKernel:
             created_at=now,
             updated_at=now,
         )
-        return fresh, carryover
+        return fresh_rec, carryover, hot_rollover_target, False
 
     def reserve_goal_turn(
         self,

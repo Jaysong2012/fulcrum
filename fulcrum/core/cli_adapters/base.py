@@ -111,6 +111,7 @@ class TurnOutcome:
     assistant_msg_id: str = ""
     raw_result_event: Optional[Dict[str, Any]] = None
     queued_turn_count: Optional[int] = None
+    usage: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
