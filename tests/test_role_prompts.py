@@ -42,6 +42,7 @@ from fulcrum.core.role_prompts import (
     resolve_effective_execution,
     resolve_max_cr_rounds,
     sanitize_base_ref,
+    sanitize_required_checks,
 )
 from fulcrum.core.store import StateStore
 from fulcrum.core.types import DispatchSpec, SessionRecord
@@ -460,6 +461,122 @@ class RolePromptsUnitTest(unittest.TestCase):
         for profs in bad_profiles:
             with self.assertRaises(ValueError, msg=f"Expected ValueError for profiles={profs!r}"):
                 config_from_dict("/tmp/fake-config.json", {"profiles": profs})
+
+    def test_r2_b3_compound_blocking_headings_and_unheaded_p0_p1_findings_fail_closed(self):
+        # Compound numbered + bold heading
+        r1 = (
+            "### 最终裁决：LGTM\n\n"
+            "2. **BLOCKING 缺陷清单**\n"
+            "- [P1 | contract] api.py:12 swallows timeout\n"
+        )
+        p1 = parse_cr_verdict(r1)
+        self.assertEqual(p1["verdict"], "UNKNOWN")
+        self.assertIn("verdict_blocking_findings_conflict", p1["conflict_reason"])
+
+        # Heading with number prefix
+        r2 = (
+            "### 最终裁决：LGTM_WITH_NITS\n\n"
+            "### 2. BLOCKING\n"
+            "1. **[P1 | race]** core.py:9 unsynchronized map mutation\n"
+        )
+        p2 = parse_cr_verdict(r2)
+        self.assertEqual(p2["verdict"], "UNKNOWN")
+        self.assertIn("verdict_blocking_findings_conflict", p2["conflict_reason"])
+
+        # Unheaded / custom-headed [P1] bullet outside NON-BLOCKING section
+        r3 = (
+            "### 最终裁决：LGTM\n\n"
+            "## 发现的问题\n"
+            "- [P1 | leak] worker.py:33 file descriptor leak\n"
+        )
+        p3 = parse_cr_verdict(r3)
+        self.assertEqual(p3["verdict"], "UNKNOWN")
+        self.assertIn("verdict_blocking_findings_conflict", p3["conflict_reason"])
+
+        # Pre-existing / NON-BLOCKING compound heading does NOT false-positive
+        r4 = (
+            "### 最终裁决：LGTM_WITH_NITS\n\n"
+            "3. **NON-BLOCKING 附注**\n"
+            "- [P1 | Pre-existing] old.py:1 legacy issue\n"
+            "- [Nit] helper.py:2 minor naming\n"
+        )
+        p4 = parse_cr_verdict(r4)
+        self.assertEqual(p4["verdict"], "LGTM_WITH_NITS")
+        self.assertEqual(p4["conflict_reason"], "")
+
+    def test_r2_b4_and_nit2_cross_tier_same_line_conflicts_and_fenced_code_blocks(self):
+        # Strict + loose cross-tier CR conflict
+        p_cr_cross = parse_cr_verdict("### 最终裁决：LGTM\n\n裁决：REQUEST_CHANGES\n")
+        self.assertEqual(p_cr_cross["verdict"], "UNKNOWN")
+        self.assertIn("cross_tier_verdict_conflict", p_cr_cross["conflict_reason"])
+
+        # Same-line dual CR verdicts (labeled & standalone)
+        for txt in (
+            "### 最终裁决：LGTM / REQUEST_CHANGES\n",
+            "Verdict: LGTM or REQUEST_CHANGES\n",
+            "LGTM | REQUEST_CHANGES\n",
+        ):
+            res = parse_cr_verdict(txt)
+            self.assertEqual(res["verdict"], "UNKNOWN", msg=f"Failed for {txt!r}")
+            self.assertIn("same_line_verdict_conflict", res["conflict_reason"])
+
+        # Strict + loose cross-tier Architect conflict
+        p_arch_cross = parse_architect_status("### 决策状态：READY_FOR_CODING\n\n状态：NEED_OWNER_DECISION\n")
+        self.assertEqual(p_arch_cross["status"], "UNKNOWN")
+        self.assertIn("cross_tier_architect_status_conflict", p_arch_cross["conflict_reason"])
+
+        # Same-line dual Architect statuses (labeled & standalone)
+        for txt in (
+            "### 决策状态：READY_FOR_CODING / NEED_OWNER_DECISION\n",
+            "READY_FOR_CODING vs NEED_OWNER_DECISION\n",
+        ):
+            res = parse_architect_status(txt)
+            self.assertEqual(res["status"], "UNKNOWN", msg=f"Failed for {txt!r}")
+            self.assertIn("same_line_architect_status_conflict", res["conflict_reason"])
+
+        # Nit 2: fenced code blocks (``` and ~~~) containing example verdicts/findings/statuses are ignored
+        cr_with_code = (
+            "示例代码：\n"
+            "```markdown\n"
+            "### 最终裁决：REQUEST_CHANGES\n"
+            "- [P0 | example] demo.py:1 example blocker\n"
+            "```\n\n"
+            "~~~\n"
+            "REQUEST_CHANGES\n"
+            "~~~\n\n"
+            "### 最终裁决：LGTM（阻塞项 0 / 非阻塞 Nit 0）\n"
+        )
+        p_cr_code = parse_cr_verdict(cr_with_code)
+        self.assertEqual(p_cr_code["verdict"], "LGTM")
+        self.assertEqual(p_cr_code["conflict_reason"], "")
+
+        arch_with_code = (
+            "```markdown\n"
+            "### 决策状态：NEED_OWNER_DECISION\n"
+            "```\n\n"
+            "### 决策状态：READY_FOR_CODING\n"
+        )
+        p_arch_code = parse_architect_status(arch_with_code)
+        self.assertEqual(p_arch_code["status"], "READY_FOR_CODING")
+        self.assertEqual(p_arch_code["conflict_reason"], "")
+
+    def test_r2_i2_required_checks_strict_validation_and_safe_formatting(self):
+        self.assertEqual(sanitize_required_checks(["pytest -q", "pytest -q"], strict=True), ["pytest -q"])
+        for bad in (
+            ["pytest\nrm -rf /"],
+            ["pytest `whoami`"],
+            ["pytest\x00test"],
+            ["a" * 501],
+            [f"cmd_{i}" for i in range(21)],
+        ):
+            with self.assertRaises(ValueError, msg=f"Expected ValueError for {bad!r}"):
+                sanitize_required_checks(bad, strict=True)
+
+        # Defensive non-strict formatter strips newlines & backticks and caps count/length
+        formatted = format_required_checks_prompt_block(["pytest\n`evil`", "a" * 600])
+        self.assertNotIn("`evil`", formatted)
+        self.assertIn("1. `pytest evil`", formatted)
+        self.assertNotIn("a" * 550, formatted)
 
 
 class RolePromptsKernelIntegrationTest(unittest.TestCase):
@@ -1361,7 +1478,10 @@ class RolePromptsKernelIntegrationTest(unittest.TestCase):
             self.assertEqual(res["exec_mode"], "read")
             self.assertTrue(
                 _wait_until(
-                    lambda: (self.kernel.store.get_session(res["task_id"]).architect_status == "READY_FOR_CODING")
+                    lambda: (
+                        (self.kernel.store.get_session(res["task_id"]).architect_status == "READY_FOR_CODING")
+                        and len(captured_callbacks) >= 1
+                    )
                 )
             )
         finally:
@@ -1571,6 +1691,189 @@ class RolePromptsKernelIntegrationTest(unittest.TestCase):
         self.assertEqual(cli_prev["resolved"]["worker_role"], "architect")
         self.assertEqual(cli_prev["resolved"]["tier"], "t0")
         self.assertIn("pytest -q", cli_prev["task_data_blocks"]["required_checks_block"])
+
+    def test_r2_b1_b2_i1_i2_nit1_security_isolation_noop_inject_and_preview_regressions(self):
+        # Set up owner-private profiles (write coder + architect with private prompt & workspace)
+        owner_secret_file = self.ws / "owner_secret_prompt.md"
+        owner_secret_file.write_text("TOP_SECRET_OWNER_INSTRUCTIONS", encoding="utf-8")
+        from fulcrum.config import WorkerProfileConfig
+
+        self.kernel.config.profiles["coder"] = WorkerProfileConfig(
+            id="coder",
+            agent="claude",
+            worker_role="coding",
+            tier="t1",
+            system_prompt="OWNER_CODER_SECRET",
+        )
+        self.kernel.config.profiles["architect_priv"] = WorkerProfileConfig(
+            id="architect_priv",
+            agent="claude",
+            permission_mode="read_only",
+            worker_role="architect",
+            tier="t1",
+            workspace=str(self.ws),
+            system_prompt="OWNER_ARCH_PRIVATE_PROMPT",
+            system_prompt_file=str(owner_secret_file),
+        )
+
+        # B1: external_readonly + write profile MUST stay blocked (never retry with empty args -> ok: True!)
+        blk_prof = self.kernel.preview_prompt(profile="coder", session_scope="external_readonly")
+        self.assertFalse(blk_prof["ok"])
+        self.assertTrue(blk_prof["blocked"])
+        self.assertEqual(blk_prof["error"], "readonly_scope_cannot_write")
+
+        # B1: external_readonly + read-only profile MUST strip owner private prompts, config_path, and workspace paths
+        ro_arch = self.kernel.preview_prompt(profile="architect_priv", session_scope="external_readonly")
+        self.assertTrue(ro_arch["ok"])
+        self.assertFalse(ro_arch["blocked"])
+        self.assertNotIn("OWNER_ARCH_PRIVATE_PROMPT", ro_arch["full_system_prompt"])
+        self.assertNotIn("TOP_SECRET_OWNER_INSTRUCTIONS", ro_arch["full_system_prompt"])
+        self.assertNotIn(str(self.cfg_path), ro_arch["full_system_prompt"])
+        self.assertNotIn(str(self.ws), ro_arch["full_system_prompt"])
+        self.assertEqual(ro_arch["resolved"]["workspace"], "")
+        self.assertEqual(ro_arch["resolved"]["profile_id"], "")
+
+        web = WebCockpitAdapter(self.kernel, {"host": "127.0.0.1", "port": 0, "auth_token": ""})
+        web.start(self.kernel.handle_inbound)
+        try:
+            port = web._httpd.server_address[1]
+
+            # B1 HTTP: blocked external_readonly write profile returns 403
+            req_blk = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/prompts/preview",
+                data=json.dumps({"profile": "coder", "session_scope": "external_readonly"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx_blk:
+                urllib.request.urlopen(req_blk, timeout=5)
+            self.assertEqual(ctx_blk.exception.code, 403)
+            blk_body = json.loads(ctx_blk.exception.read().decode("utf-8"))
+            self.assertTrue(blk_body["blocked"])
+
+            # B2 HTTP: GET /api/prompts?session_scope=external_readonly redacts owner profiles & custom role paths
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{port}/api/prompts?session_scope=external_readonly", timeout=5
+            ) as resp:
+                self.assertEqual(resp.status, 200)
+                ro_cat = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(ro_cat["profiles"], {})
+                self.assertEqual(ro_cat["custom_roles"], {})
+                self.assertEqual(ro_cat["custom_domains"], [])
+                self.assertEqual(ro_cat["default_agent"], "")
+                self.assertNotIn("coding", ro_cat["builtin_roles"])
+                self.assertIn("architect", ro_cat["builtin_roles"])
+                self.assertNotIn("custom_perf_role.md", json.dumps(ro_cat))
+
+            # B1 & B2 with multi_identity_enabled=False -> 403 on both GET /api/prompts & POST /api/prompts/preview
+            self.kernel.config.execution.multi_identity_enabled = False
+            try:
+                with self.assertRaises(urllib.error.HTTPError) as ctx_cat403:
+                    urllib.request.urlopen(
+                        f"http://127.0.0.1:{port}/api/prompts?session_scope=external_readonly", timeout=5
+                    )
+                self.assertEqual(ctx_cat403.exception.code, 403)
+
+                req_prev403 = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/prompts/preview",
+                    data=json.dumps({"worker_role": "architect", "session_scope": "external_readonly"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_prev403:
+                    urllib.request.urlopen(req_prev403, timeout=5)
+                self.assertEqual(ctx_prev403.exception.code, 403)
+            finally:
+                self.kernel.config.execution.multi_identity_enabled = True
+
+            # I2 HTTP: backtick/newline in required_checks returns 400
+            req_bad_chk = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/prompts/preview",
+                data=json.dumps({"worker_role": "coding", "required_checks": ["pytest `id`"]}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx_chk:
+                urllib.request.urlopen(req_bad_chk, timeout=5)
+            self.assertEqual(ctx_chk.exception.code, 400)
+
+            # Nit 1 HTTP: explicit has_repo=true does NOT unnecessarily evaluate/validate repo
+            req_lazy = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/prompts/preview",
+                data=json.dumps({"worker_role": "coding", "has_repo": True, "repo": 123}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_lazy, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertTrue(json.loads(resp.read().decode("utf-8"))["ok"])
+        finally:
+            web.stop()
+
+        # I1: inject_worker_live no-op delta MUST NOT write empty message to live_inbox.jsonl,
+        #     and tier update on review worker MUST sync rec.max_cr_rounds
+        iid = "wrk_r2_i1_1"
+        run_dir = Path(self.cfg.runs_dir) / iid
+        run_dir.mkdir(parents=True, exist_ok=True)
+        (run_dir / "meta.json").write_text(json.dumps({"status": "running", "consumed": False}), encoding="utf-8")
+        rev_rec = SessionRecord(
+            task_id="task-r2-i1-1",
+            seat_id="reviewer",
+            seat_name="Worker (reviewer)",
+            session_id="sid-r2-1",
+            title="Review Tier Sync",
+            status="running",
+            conversational=False,
+            instance_id=iid,
+            agent_id="claude",
+            worker_role="review",
+            exec_mode="read",
+            tier="t1",
+            cr_round=2,
+            max_cr_rounds=2,
+            domains=["python"],
+        )
+        self.kernel.store.upsert_session(rev_rec)
+
+        # No-op: empty instruction + same tier + existing domain -> noop=True and NO live_inbox.jsonl created!
+        noop_res = self.kernel.inject_worker_live(iid, "", tier="t1", domains=["python"])
+        self.assertTrue(noop_res["ok"])
+        self.assertTrue(noop_res["noop"])
+        self.assertEqual(noop_res["mode"], "noop")
+        self.assertFalse((run_dir / "live_inbox.jsonl").exists())
+
+        # Upgrade review tier t1 -> t2 syncs max_cr_rounds 2 -> 3
+        up_res = self.kernel.inject_worker_live(iid, "", tier="t2")
+        self.assertTrue(up_res["ok"])
+        self.assertEqual(up_res["max_cr_rounds"], 3)
+        self.assertFalse(up_res["cr_round_exceeds_new_tier_cap"])
+        reloaded_up = self.kernel.store.get_session("task-r2-i1-1")
+        self.assertEqual(reloaded_up.tier, "t2")
+        self.assertEqual(reloaded_up.max_cr_rounds, 3)
+
+        # Downgrade when cr_round=3 -> tier=t1 (max_cr_rounds=2) sets cr_round_exceeds_new_tier_cap=True & writes notice
+        reloaded_up.cr_round = 3
+        self.kernel.store.upsert_session(reloaded_up)
+        down_res = self.kernel.inject_worker_live(iid, "", tier="t1")
+        self.assertTrue(down_res["ok"])
+        self.assertEqual(down_res["max_cr_rounds"], 2)
+        self.assertTrue(down_res["cr_round_exceeds_new_tier_cap"])
+        self.assertIn("[Review Cap Notice]", (run_dir / "live_inbox.jsonl").read_text(encoding="utf-8"))
+        self.assertEqual(self.kernel.store.get_session("task-r2-i1-1").max_cr_rounds, 2)
+
+        # Nit 1 CLI: offline preview normalizes agent alias (`claude-code` -> `claude`, can_run_commands=False under read_only)
+        proc_alias = subprocess.run(
+            [
+                "python3", "-m", "fulcrum", "--config", str(self.cfg_path),
+                "prompts", "preview", "--agent", "claude-code", "--role", "review", "--json",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        alias_out = json.loads(proc_alias.stdout)
+        self.assertEqual(alias_out["resolved"]["agent_id"], "claude")
+        self.assertFalse(alias_out["resolved"]["can_run_commands"])
 
 
 

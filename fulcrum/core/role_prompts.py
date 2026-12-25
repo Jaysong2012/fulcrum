@@ -26,7 +26,10 @@ VALID_TIERS = ("t0", "t1", "t2")
 VALID_CR_SCOPES = ("full", "incremental")
 MAX_CR_ROUNDS_LIMIT = 100
 MAX_NIT_CAP_LIMIT = 100
+MAX_REQUIRED_CHECKS_COUNT = 20
+MAX_REQUIRED_CHECK_LENGTH = 500
 _BASE_REF_RE = re.compile(r"^[A-Za-z0-9._/~^@+-]{1,128}$")
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _TEMPLATE_VAR_RE = re.compile(r"\{([a-z_]+)\}")
 
 TIER_DEFAULTS: Dict[str, Dict[str, int]] = {
@@ -412,16 +415,64 @@ def normalize_cr_scope(cr_scope: Any, *, strict: bool = False) -> str:
     return "full"
 
 
+def sanitize_required_checks(
+    required_checks: Optional[Sequence[Any]] = None,
+    *,
+    strict: bool = False,
+) -> List[str]:
+    """Validates and normalizes `required_checks` with strict bounds, single-line & no-backtick guarantees."""
+    if not required_checks:
+        return []
+    if isinstance(required_checks, (str, bytes)):
+        if strict:
+            raise ValueError("required_checks must be a list of strings")
+        items: Sequence[Any] = [required_checks]
+    else:
+        items = list(required_checks)
+    if strict and len(items) > MAX_REQUIRED_CHECKS_COUNT:
+        raise ValueError(
+            f"Too many required_checks ({len(items)}); maximum allowed is {MAX_REQUIRED_CHECKS_COUNT}"
+        )
+    out: List[str] = []
+    for raw in items:
+        if raw is None:
+            continue
+        if not isinstance(raw, str):
+            if strict:
+                raise ValueError(f"Invalid required_check: must be a string, got {type(raw).__name__}")
+            raw = str(raw)
+        s = raw.strip()
+        if not s:
+            continue
+        if strict:
+            if _CONTROL_CHAR_RE.search(s):
+                raise ValueError("Invalid required_check: control characters and newlines are not allowed")
+            if "`" in s:
+                raise ValueError("Invalid required_check: backticks are not allowed")
+            if len(s) > MAX_REQUIRED_CHECK_LENGTH:
+                raise ValueError(
+                    f"Invalid required_check: length {len(s)} exceeds maximum {MAX_REQUIRED_CHECK_LENGTH}"
+                )
+        else:
+            s = _CONTROL_CHAR_RE.sub(" ", s)
+            s = s.replace("`", "")
+            s = " ".join(s.split())
+            if len(s) > MAX_REQUIRED_CHECK_LENGTH:
+                s = s[:MAX_REQUIRED_CHECK_LENGTH].rstrip()
+        if s and s not in out:
+            out.append(s)
+            if len(out) >= MAX_REQUIRED_CHECKS_COUNT:
+                break
+    return out
+
+
 def format_required_checks_prompt_block(required_checks: Optional[Sequence[str]] = None) -> str:
     """Formats configured acceptance commands (`required_checks`) as a clear upfront task data block.
 
+    Sanitizes newlines, control characters, backticks, count, and length bounds to prevent prompt escape or bloat.
     Returns an empty string when no checks are configured so prompts stay zero-noise.
     """
-    cmds: List[str] = []
-    for c in required_checks or []:
-        s = str(c or "").strip()
-        if s and s not in cmds:
-            cmds.append(s)
+    cmds = sanitize_required_checks(required_checks, strict=False)
     if not cmds:
         return ""
     lines = [
@@ -1199,9 +1250,9 @@ def _normalize_verdict_token(raw_token: str) -> str:
 def _extract_verdict_counts(text: str) -> Tuple[Optional[int], Optional[int], Optional[int]]:
     if not text:
         return None, None, None
-    m_blk = re.search(r"(?:阻塞项|阻塞缺陷|BLOCKING|P0/P1)\s*[:：=]?\s*(\d+)", text, re.IGNORECASE)
-    m_nit = re.search(r"(?:非阻塞\s*Nit|Nits|Nit)\s*[:：=]?\s*(\d+)", text, re.IGNORECASE)
-    m_pre = re.search(r"(?:Pre-existing|存量问题)\s*[:：=]?\s*(\d+)", text, re.IGNORECASE)
+    m_blk = re.search(r"(?:阻塞项|阻塞缺陷|BLOCKING|P0/P1)[ \t]*[:：=]?[ \t]*(\d+)", text, re.IGNORECASE)
+    m_nit = re.search(r"(?:非阻塞[ \t]*Nit|Nits|Nit)[ \t]*[:：=]?[ \t]*(\d+)", text, re.IGNORECASE)
+    m_pre = re.search(r"(?:Pre-existing|存量问题)[ \t]*[:：=]?[ \t]*(\d+)", text, re.IGNORECASE)
     return (
         int(m_blk.group(1)) if m_blk else None,
         int(m_nit.group(1)) if m_nit else None,
@@ -1209,55 +1260,81 @@ def _extract_verdict_counts(text: str) -> Tuple[Optional[int], Optional[int], Op
     )
 
 
+_FENCE_OPEN_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+
+
+def _strip_fenced_code_blocks(text: str) -> List[str]:
+    """Returns report lines outside Markdown fenced code blocks (``` / ~~~)."""
+    out: List[str] = []
+    fence_char = ""
+    fence_len = 0
+    for ln in text.splitlines():
+        if not fence_char:
+            m = _FENCE_OPEN_RE.match(ln)
+            if m:
+                seq = m.group(1)
+                fence_char = seq[0]
+                fence_len = len(seq)
+                continue
+            out.append(ln)
+        else:
+            stripped = ln.strip()
+            if stripped and len(stripped) >= fence_len and set(stripped) == {fence_char}:
+                fence_char = ""
+                fence_len = 0
+    return out
+
+
+_SECTION_PREFIX = r"^\s*(?:#{1,6}\s*)?(?:[-*•]\s*)?(?:\d+[.)、]\s*)?[*_`\[【(（\s]*"
 _BLOCKING_SECTION_RE = re.compile(
-    r"^\s*(?:#{1,6}\s*|\d+[.)]\s*|\*\*)\s*(?:BLOCKING|阻塞缺陷|阻塞项|阻断缺陷)",
+    _SECTION_PREFIX + r"(?:BLOCKING|阻塞缺陷|阻塞项|阻断缺陷)",
     re.IGNORECASE,
 )
 _NON_BLOCKING_SECTION_RE = re.compile(
-    r"^\s*(?:#{1,6}\s*|\d+[.)]\s*|\*\*)\s*(?:NON[\s_-]*BLOCKING|非阻塞|Pre-existing|存量|外部上线前置|五刀核验|增量核验|实跑验证)",
+    _SECTION_PREFIX + r"(?:NON[\s_-]*BLOCKING|非阻塞|Pre-existing|存量|外部上线前置|五刀核验|增量核验|实跑验证)",
     re.IGNORECASE,
 )
 _P0_FINDING_RE = re.compile(
-    r"^\s*(?:[-*•]\s*|\d+[.)]\s*)?[*_`]*\[P0(?:\s*[\|:/\-][^\]]*)?\][*_`]*(?:\s|$)",
+    r"^\s*(?:[-*•]\s*|\d+[.)、]\s*)?[*_`]*\[P0(?:\s*[\|:/\-][^\]]*)?\][*_`]*(?:\s|$)",
     re.IGNORECASE,
 )
 _P1_FINDING_RE = re.compile(
-    r"^\s*(?:[-*•]\s*|\d+[.)]\s*)?[*_`]*\[P1(?:\s*[\|:/\-][^\]]*)?\][*_`]*(?:\s|$)",
+    r"^\s*(?:[-*•]\s*|\d+[.)、]\s*)?[*_`]*\[P1(?:\s*[\|:/\-][^\]]*)?\][*_`]*(?:\s|$)",
     re.IGNORECASE,
 )
+_NON_BLOCKING_INLINE_RE = re.compile(r"(?:pre-existing|存量问题|存量缺陷|非阻塞)", re.IGNORECASE)
 
 
 def _count_structured_blocking_findings(lines: Sequence[str]) -> Tuple[int, int]:
-    """Counts concrete structured `[P0 ...]` findings (outside non-blocking sections) and `[P1 ...]` in BLOCKING sections."""
-    in_blocking = False
+    """Counts concrete structured `[P0 ...]` and `[P1 ...]` findings outside non-blocking sections."""
     in_non_blocking = False
     p0_count = 0
-    p1_in_blocking_count = 0
+    p1_count = 0
     for ln in lines:
         if _NON_BLOCKING_SECTION_RE.match(ln):
-            in_blocking = False
             in_non_blocking = True
             continue
         if _BLOCKING_SECTION_RE.match(ln):
-            in_blocking = True
             in_non_blocking = False
             continue
-        if in_non_blocking:
+        if in_non_blocking or _NON_BLOCKING_INLINE_RE.search(ln):
             continue
         if _P0_FINDING_RE.match(ln):
             p0_count += 1
-        elif in_blocking and _P1_FINDING_RE.match(ln):
-            p1_in_blocking_count += 1
-    return p0_count, p1_in_blocking_count
+        elif _P1_FINDING_RE.match(ln):
+            p1_count += 1
+    return p0_count, p1_count
 
 
 def parse_cr_verdict(report_text: str) -> Dict[str, Any]:
     """Parses tri-state CR verdict (`LGTM` / `LGTM_WITH_NITS` / `REQUEST_CHANGES` / `UNKNOWN`) and counts.
 
+    - Ignores Markdown fenced code blocks (``` / ~~~).
     - Strictly anchors verdict headings/lines to line start (never matches mid-sentence prose mentions).
-    - Scans all lines across labeled AND standalone tiers; conflicting verdicts fail closed to `UNKNOWN`.
+    - Detects same-line dual verdicts AND cross-tier conflicts across strict, loose, and standalone lines;
+      any contradiction fails closed to `UNKNOWN`.
     - Cross-checks `LGTM*` against both explicit `blocking_count > 0` AND uncounted structured `[P0]`/`[P1]`
-      blocking findings to prevent false approvals.
+      blocking findings outside non-blocking sections to prevent false approvals.
     - Never raises; safely returns `UNKNOWN` when absent or ambiguous.
     """
     empty: Dict[str, Any] = {
@@ -1272,70 +1349,106 @@ def parse_cr_verdict(report_text: str) -> Dict[str, Any]:
         return empty
 
     verdict_token_pat = r"(LGTM[\s_\-]+WITH[\s_\-]+NITS|REQUEST[\s_\-]+CHANGES|LGTM)"
-    line_prefix = r"^\s*(?:#{1,6}\s*)?(?:[-*•]\s*)?(?:\d+[.)]\s*)?[*_`\[【(（\s]*"
+    token_find_re = re.compile(r"\b" + verdict_token_pat + r"\b", re.IGNORECASE)
+    line_prefix = r"^\s*(?:#{1,6}\s*)?(?:[-*•]\s*)?(?:\d+[.)、]\s*)?[*_`\[【(（\s]*"
     strict_labeled_re = re.compile(
         line_prefix
-        + r"(?:最终裁决|审查裁决|审查结论|最终结论|裁决结果|Verdict|Conclusion)\s*[*_`\]）】]*\s*[:：][^\w\n]{0,12}"
-        + verdict_token_pat
-        + r"\b",
+        + r"(?:最终裁决|审查裁决|审查结论|最终结论|裁决结果|Verdict|Conclusion)\s*[*_`\]）】]*\s*[:：]([^\n]*)",
         re.IGNORECASE,
     )
     loose_labeled_re = re.compile(
         line_prefix
-        + r"裁决\s*[*_`\]）】]*\s*[:：][^\w\n]{0,12}"
-        + verdict_token_pat
-        + r"\b",
+        + r"裁决\s*[*_`\]）】]*\s*[:：]([^\n]*)",
         re.IGNORECASE,
     )
     standalone_re = re.compile(
-        r"^\s*(?:#{1,6}\s*)?(?:[-*•]\s*)?(?:\d+[.)]\s*)?[^\w\n]{0,12}"
+        r"^\s*(?:#{1,6}\s*)?(?:[-*•]\s*)?(?:\d+[.)、]\s*)?[^\w\n]{0,12}"
         + verdict_token_pat
+        + r"(?:[*_`\]\)）\s]*(?:[/|,、]|\bvs\.?\b|\bor\b)[*_`\[（(\s]*"
+        + verdict_token_pat
+        + r")*"
         + r"[*_`\]\)）\s]*(?:[（(].*)?$",
         re.IGNORECASE,
     )
 
-    lines = report_text.splitlines()
+    lines = _strip_fenced_code_blocks(report_text)
+    clean_body = "\n".join(lines)
     matched_verdict = "UNKNOWN"
     matched_line = ""
     conflict_reason = ""
 
-    def _collect_matches(pattern: re.Pattern) -> List[Tuple[str, str]]:
+    def _collect_labeled(pattern: re.Pattern) -> Tuple[List[Tuple[str, str]], Optional[Tuple[List[str], str]]]:
         hits: List[Tuple[str, str]] = []
+        same_line_conflict: Optional[Tuple[List[str], str]] = None
         for ln in lines:
             m = pattern.match(ln)
-            if m:
-                hits.append((_normalize_verdict_token(m.group(1)), ln.strip()))
-        return hits
+            if not m:
+                continue
+            rhs = m.group(1)
+            # Ensure the first token appears near the label colon (matching anchored verdict header).
+            head_m = re.match(r"[^\w\n]{0,12}" + verdict_token_pat + r"\b", rhs, re.IGNORECASE)
+            if not head_m:
+                continue
+            tokens = list(dict.fromkeys(_normalize_verdict_token(t) for t in token_find_re.findall(rhs)))
+            if len(tokens) > 1 and same_line_conflict is None:
+                same_line_conflict = (tokens, ln.strip())
+            for tok in tokens:
+                hits.append((tok, ln.strip()))
+        return hits, same_line_conflict
 
-    strict_hits = _collect_matches(strict_labeled_re)
-    loose_hits = _collect_matches(loose_labeled_re)
-    standalone_hits = _collect_matches(standalone_re)
+    def _collect_standalone() -> Tuple[List[Tuple[str, str]], Optional[Tuple[List[str], str]]]:
+        hits: List[Tuple[str, str]] = []
+        same_line_conflict: Optional[Tuple[List[str], str]] = None
+        for ln in lines:
+            if not standalone_re.match(ln):
+                continue
+            tokens = list(dict.fromkeys(_normalize_verdict_token(t) for t in token_find_re.findall(ln)))
+            if not tokens:
+                continue
+            if len(tokens) > 1 and same_line_conflict is None:
+                same_line_conflict = (tokens, ln.strip())
+            for tok in tokens:
+                hits.append((tok, ln.strip()))
+        return hits, same_line_conflict
 
-    # Priority 1a -> 1b -> 2; within the winning tier, conflicting tokens fail closed to UNKNOWN.
-    hits = strict_hits or loose_hits or standalone_hits
-    used_labeled = bool(strict_hits or loose_hits)
+    strict_hits, strict_slc = _collect_labeled(strict_labeled_re)
+    loose_hits, loose_slc = _collect_labeled(loose_labeled_re)
+    standalone_hits, standalone_slc = _collect_standalone()
 
-    if hits:
-        distinct = list(dict.fromkeys(tok for tok, _ in hits))
-        if len(distinct) > 1:
-            matched_verdict = "UNKNOWN"
-            matched_line = " | ".join(ln for _, ln in hits[:3])
-            conflict_reason = f"conflicting_verdicts:{','.join(distinct)}"
-        else:
-            matched_verdict, matched_line = hits[0]
+    slc = strict_slc or loose_slc or standalone_slc
+    if slc is not None:
+        toks, bad_ln = slc
+        matched_verdict = "UNKNOWN"
+        matched_line = bad_ln
+        conflict_reason = f"same_line_verdict_conflict:{','.join(toks)}"
+    else:
+        primary_hits = strict_hits or loose_hits or standalone_hits
+        secondary_hits = (
+            (loose_hits + standalone_hits)
+            if strict_hits
+            else (standalone_hits if loose_hits else [])
+        )
+        if primary_hits:
+            distinct = list(dict.fromkeys(tok for tok, _ in primary_hits))
+            if len(distinct) > 1:
+                matched_verdict = "UNKNOWN"
+                matched_line = " | ".join(ln for _, ln in primary_hits[:3])
+                conflict_reason = f"conflicting_verdicts:{','.join(distinct)}"
+            else:
+                matched_verdict, matched_line = primary_hits[0]
 
-    # Cross-tier consistency check: a labeled verdict contradicting a standalone verdict line fails closed!
-    if matched_verdict != "UNKNOWN" and used_labeled and standalone_hits:
-        standalone_tokens = list(dict.fromkeys(tok for tok, _ in standalone_hits))
-        contradictions = [tok for tok in standalone_tokens if tok != matched_verdict]
-        if contradictions:
-            conflict_reason = f"cross_tier_verdict_conflict:{matched_verdict}_vs_{','.join(contradictions)}"
-            matched_line = f"{matched_line} | {standalone_hits[0][1]}"
-            matched_verdict = "UNKNOWN"
+        if matched_verdict != "UNKNOWN" and secondary_hits:
+            sec_tokens = list(dict.fromkeys(tok for tok, _ in secondary_hits))
+            contradictions = [tok for tok in sec_tokens if tok != matched_verdict]
+            if contradictions:
+                first_bad = next(ln for tok, ln in secondary_hits if tok != matched_verdict)
+                conflict_reason = f"cross_tier_verdict_conflict:{matched_verdict}_vs_{','.join(contradictions)}"
+                matched_line = f"{matched_line} | {first_bad}"
+                matched_verdict = "UNKNOWN"
 
     b_cnt, n_cnt, p_cnt = _extract_verdict_counts(matched_line)
     if b_cnt is None or n_cnt is None or p_cnt is None:
-        fb, fn, fp = _extract_verdict_counts(report_text)
+        fb, fn, fp = _extract_verdict_counts(clean_body)
         if b_cnt is None:
             b_cnt = fb
         if n_cnt is None:
@@ -1348,12 +1461,12 @@ def parse_cr_verdict(report_text: str) -> Dict[str, Any]:
         conflict_reason = f"verdict_blocking_conflict:{matched_verdict}_with_blocking_{b_cnt}"
         matched_verdict = "UNKNOWN"
 
-    # Cross-check LGTM* against concrete uncounted structured [P0] or BLOCKING-section [P1] findings!
+    # Cross-check LGTM* against concrete uncounted structured [P0] or [P1] findings outside non-blocking sections!
     if matched_verdict in ("LGTM", "LGTM_WITH_NITS"):
-        p0_findings, p1_blk_findings = _count_structured_blocking_findings(lines)
-        if p0_findings > 0 or p1_blk_findings > 0:
+        p0_findings, p1_findings = _count_structured_blocking_findings(lines)
+        if p0_findings > 0 or p1_findings > 0:
             conflict_reason = (
-                f"verdict_blocking_findings_conflict:{matched_verdict}_with_p0_{p0_findings}_p1_{p1_blk_findings}"
+                f"verdict_blocking_findings_conflict:{matched_verdict}_with_p0_{p0_findings}_p1_{p1_findings}"
             )
             matched_verdict = "UNKNOWN"
 
@@ -1434,8 +1547,10 @@ def _normalize_architect_status_token(raw_token: str) -> str:
 def parse_architect_status(report_text: str) -> Dict[str, Any]:
     """Parses two-state Architect status (`READY_FOR_CODING` / `NEED_OWNER_DECISION` / `UNKNOWN`).
 
+    - Ignores Markdown fenced code blocks (``` / ~~~).
     - Strictly anchored to line start (never matches mid-sentence prose examples).
-    - Scans all lines across labeled AND standalone tiers; conflicting statuses fail closed to `UNKNOWN`.
+    - Detects same-line dual statuses AND cross-tier conflicts across strict, loose, and standalone lines;
+      any contradiction fails closed to `UNKNOWN`.
     - Never raises; safely returns `UNKNOWN` when absent or ambiguous.
     """
     empty: Dict[str, Any] = {
@@ -1447,64 +1562,100 @@ def parse_architect_status(report_text: str) -> Dict[str, Any]:
         return empty
 
     status_token_pat = r"(READY[\s_\-]+FOR[\s_\-]+CODING|NEEDS?[\s_\-]+OWNER[\s_\-]+DECISION)"
-    line_prefix = r"^\s*(?:#{1,6}\s*)?(?:[-*•]\s*)?(?:\d+[.)]\s*)?[*_`\[【(（\s]*"
+    token_find_re = re.compile(r"\b" + status_token_pat + r"\b", re.IGNORECASE)
+    line_prefix = r"^\s*(?:#{1,6}\s*)?(?:[-*•]\s*)?(?:\d+[.)、]\s*)?[*_`\[【(（\s]*"
     strict_labeled_re = re.compile(
         line_prefix
-        + r"(?:决策状态|架构决策状态|架构状态|设计状态|架构结论|最终状态|Decision[\s_\-]+Status|Architect[\s_\-]+Status)\s*[*_`\]）】]*\s*[:：][^\w\n]{0,12}"
-        + status_token_pat
-        + r"\b",
+        + r"(?:决策状态|架构决策状态|架构状态|设计状态|架构结论|最终状态|Decision[\s_\-]+Status|Architect[\s_\-]+Status)\s*[*_`\]）】]*\s*[:：]([^\n]*)",
         re.IGNORECASE,
     )
     loose_labeled_re = re.compile(
         line_prefix
-        + r"(?:状态|Status|Decision)\s*[*_`\]）】]*\s*[:：][^\w\n]{0,12}"
-        + status_token_pat
-        + r"\b",
+        + r"(?:状态|Status|Decision)\s*[*_`\]）】]*\s*[:：]([^\n]*)",
         re.IGNORECASE,
     )
     standalone_re = re.compile(
-        r"^\s*(?:#{1,6}\s*)?(?:[-*•]\s*)?(?:\d+[.)]\s*)?[^\w\n]{0,12}"
+        r"^\s*(?:#{1,6}\s*)?(?:[-*•]\s*)?(?:\d+[.)、]\s*)?[^\w\n]{0,12}"
         + status_token_pat
+        + r"(?:[*_`\]\)）\s]*(?:[/|,、]|\bvs\.?\b|\bor\b)[*_`\[（(\s]*"
+        + status_token_pat
+        + r")*"
         + r"[*_`\]\)）\s]*(?:[（(].*)?$",
         re.IGNORECASE,
     )
 
-    lines = report_text.splitlines()
+    lines = _strip_fenced_code_blocks(report_text)
     matched_status = "UNKNOWN"
     matched_line = ""
     conflict_reason = ""
 
-    def _collect(pattern: re.Pattern) -> List[Tuple[str, str]]:
+    def _collect_labeled(pattern: re.Pattern) -> Tuple[List[Tuple[str, str]], Optional[Tuple[List[str], str]]]:
         hits: List[Tuple[str, str]] = []
+        same_line_conflict: Optional[Tuple[List[str], str]] = None
         for ln in lines:
             m = pattern.match(ln)
-            if m:
-                hits.append((_normalize_architect_status_token(m.group(1)), ln.strip()))
-        return hits
+            if not m:
+                continue
+            rhs = m.group(1)
+            head_m = re.match(r"[^\w\n]{0,12}" + status_token_pat + r"\b", rhs, re.IGNORECASE)
+            if not head_m:
+                continue
+            tokens = list(dict.fromkeys(_normalize_architect_status_token(t) for t in token_find_re.findall(rhs)))
+            if len(tokens) > 1 and same_line_conflict is None:
+                same_line_conflict = (tokens, ln.strip())
+            for tok in tokens:
+                hits.append((tok, ln.strip()))
+        return hits, same_line_conflict
 
-    strict_hits = _collect(strict_labeled_re)
-    loose_hits = _collect(loose_labeled_re)
-    standalone_hits = _collect(standalone_re)
+    def _collect_standalone() -> Tuple[List[Tuple[str, str]], Optional[Tuple[List[str], str]]]:
+        hits: List[Tuple[str, str]] = []
+        same_line_conflict: Optional[Tuple[List[str], str]] = None
+        for ln in lines:
+            if not standalone_re.match(ln):
+                continue
+            tokens = list(dict.fromkeys(_normalize_architect_status_token(t) for t in token_find_re.findall(ln)))
+            if not tokens:
+                continue
+            if len(tokens) > 1 and same_line_conflict is None:
+                same_line_conflict = (tokens, ln.strip())
+            for tok in tokens:
+                hits.append((tok, ln.strip()))
+        return hits, same_line_conflict
 
-    hits = strict_hits or loose_hits or standalone_hits
-    used_labeled = bool(strict_hits or loose_hits)
+    strict_hits, strict_slc = _collect_labeled(strict_labeled_re)
+    loose_hits, loose_slc = _collect_labeled(loose_labeled_re)
+    standalone_hits, standalone_slc = _collect_standalone()
 
-    if hits:
-        distinct = list(dict.fromkeys(tok for tok, _ in hits))
-        if len(distinct) > 1:
-            matched_status = "UNKNOWN"
-            matched_line = " | ".join(ln for _, ln in hits[:3])
-            conflict_reason = f"conflicting_architect_status:{','.join(distinct)}"
-        else:
-            matched_status, matched_line = hits[0]
+    slc = strict_slc or loose_slc or standalone_slc
+    if slc is not None:
+        toks, bad_ln = slc
+        matched_status = "UNKNOWN"
+        matched_line = bad_ln
+        conflict_reason = f"same_line_architect_status_conflict:{','.join(toks)}"
+    else:
+        primary_hits = strict_hits or loose_hits or standalone_hits
+        secondary_hits = (
+            (loose_hits + standalone_hits)
+            if strict_hits
+            else (standalone_hits if loose_hits else [])
+        )
+        if primary_hits:
+            distinct = list(dict.fromkeys(tok for tok, _ in primary_hits))
+            if len(distinct) > 1:
+                matched_status = "UNKNOWN"
+                matched_line = " | ".join(ln for _, ln in primary_hits[:3])
+                conflict_reason = f"conflicting_architect_status:{','.join(distinct)}"
+            else:
+                matched_status, matched_line = primary_hits[0]
 
-    if matched_status != "UNKNOWN" and used_labeled and standalone_hits:
-        standalone_tokens = list(dict.fromkeys(tok for tok, _ in standalone_hits))
-        contradictions = [tok for tok in standalone_tokens if tok != matched_status]
-        if contradictions:
-            conflict_reason = f"cross_tier_architect_status_conflict:{matched_status}_vs_{','.join(contradictions)}"
-            matched_line = f"{matched_line} | {standalone_hits[0][1]}"
-            matched_status = "UNKNOWN"
+        if matched_status != "UNKNOWN" and secondary_hits:
+            sec_tokens = list(dict.fromkeys(tok for tok, _ in secondary_hits))
+            contradictions = [tok for tok in sec_tokens if tok != matched_status]
+            if contradictions:
+                first_bad = next(ln for tok, ln in secondary_hits if tok != matched_status)
+                conflict_reason = f"cross_tier_architect_status_conflict:{matched_status}_vs_{','.join(contradictions)}"
+                matched_line = f"{matched_line} | {first_bad}"
+                matched_status = "UNKNOWN"
 
     return {
         "status": matched_status,
@@ -1543,11 +1694,14 @@ def format_architect_callback_guidance(
 # ── Introspection Catalog & Dry-Run Prompt Preview ────────────────────────────
 
 
-def describe_role_prompts_catalog(prompts_config: Any = None) -> Dict[str, Any]:
-    """Returns a machine-readable catalog of built-in & custom roles, domains, aliases, and tier policies."""
-    custom_roles = _custom_roles_map(prompts_config)
-    custom_domains = _custom_domains_map(prompts_config)
-    tiers = {t: resolve_tier_policy(t, prompts_config=prompts_config) for t in VALID_TIERS}
+def describe_role_prompts_catalog(prompts_config: Any = None, *, public_only: bool = False) -> Dict[str, Any]:
+    """Returns a machine-readable catalog of built-in & custom roles, domains, aliases, and tier policies.
+
+    When `public_only=True` (e.g. `external_readonly`), strips owner-private custom role file paths and custom overrides.
+    """
+    custom_roles = {} if public_only else _custom_roles_map(prompts_config)
+    custom_domains = {} if public_only else _custom_domains_map(prompts_config)
+    tiers = {t: resolve_tier_policy(t, prompts_config=None if public_only else prompts_config) for t in VALID_TIERS}
     builtin_role_meta = {
         "normal": {"read_only": False, "description": "General worker; resolves to research (read) or coding (write) by exec_mode."},
         "research": {"read_only": True, "description": "Read-only investigation, root-cause tracing, and evidence verification."},
@@ -1556,6 +1710,8 @@ def describe_role_prompts_catalog(prompts_config: Any = None) -> Dict[str, Any]:
         "review": {"read_only": True, "aliases": ["cr"], "description": "Independent adversarial Code Review (5-cut full or lean incremental) with Anti-Noise verification and tier circuit breaker."},
         "audit": {"read_only": True, "description": "Independent read-only security, compliance, or quality audit with P0/P1/Nit & Pre-existing separation."},
     }
+    if public_only:
+        builtin_role_meta = {k: v for k, v in builtin_role_meta.items() if v.get("read_only")}
     custom_role_meta: Dict[str, Any] = {}
     for rk in sorted(custom_roles.keys()):
         mode, content, file_path, req_write = _role_override_entry(rk, custom_roles, raw_role=rk)
@@ -1614,6 +1770,7 @@ def preview_role_prompt(
         strict=True,
     )
     clean_base_ref = sanitize_base_ref(base_ref, strict=True)
+    clean_checks = sanitize_required_checks(required_checks, strict=True)
     eff_perm = "read_only" if plan["force_read_only"] else (str(permission_mode or "").strip().lower() or "full_auto")
     can_run = agent_supports_command_execution(agent_id, eff_perm)
     cr_limit_exceeded = bool(
@@ -1667,7 +1824,7 @@ def preview_role_prompt(
         if plan["worker_role"] in REVIEW_ROLES
         else ""
     )
-    checks_block = format_required_checks_prompt_block(required_checks)
+    checks_block = format_required_checks_prompt_block(clean_checks)
     return {
         "ok": True,
         "blocked": False,

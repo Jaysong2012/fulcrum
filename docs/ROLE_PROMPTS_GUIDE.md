@@ -166,7 +166,7 @@ python3 -m fulcrum worker spawn \
   --repo my-service \
   --verification-evidence "HEAD=a1b2c3d4 clean=true unittest=48/48 exit=0" \
   --title "CR1 Full Review: Idempotent State Machine" \
-  --prompt "Verify contract alignment, transaction lock ordering, and failure contracts. Start with `### 最终裁决：<LGTM|LGTM_WITH_NITS|REQUEST_CHANGES>`."
+  --prompt 'Verify contract alignment, transaction lock ordering, and failure contracts. Start with `### 最终裁决：<LGTM|LGTM_WITH_NITS|REQUEST_CHANGES>`.'
 ```
 
 ### 5.4 Round-2+ Incremental Re-Review

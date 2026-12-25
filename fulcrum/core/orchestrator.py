@@ -53,7 +53,9 @@ from fulcrum.core.role_prompts import (
     parse_cr_verdict,
     preview_role_prompt,
     resolve_effective_execution,
+    resolve_max_cr_rounds,
     sanitize_base_ref,
+    sanitize_required_checks,
 )
 from fulcrum.core.runtime import (
     BaseAgentRuntime,
@@ -1135,7 +1137,7 @@ class FulcrumKernel:
             "base_ref": clean_base_ref,
             "prior_review_summary": str(prior_review_summary or "").strip(),
             "verification_evidence": str(verification_evidence or "").strip(),
-            "required_checks": [str(c).strip() for c in (required_checks or []) if str(c).strip()],
+            "required_checks": sanitize_required_checks(required_checks, strict=True),
             "can_run_commands": can_run_cmds,
             "prompts_snapshot": prompts_snapshot,
             "has_repo": bool(has_repo),
@@ -3528,15 +3530,26 @@ class FulcrumKernel:
             return False
         return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", raw))
 
-    def describe_prompts(self) -> Dict[str, Any]:
-        """Returns the live catalog of built-in & configured custom roles, domains, aliases, tiers, and profiles."""
+    def describe_prompts(self, *, session_scope: str = "owner") -> Dict[str, Any]:
+        """Returns the live catalog of built-in & configured custom roles, domains, aliases, tiers, and profiles.
+
+        For `external_readonly`, enforces `multi_identity_enabled` and strips owner-private profiles & file paths.
+        """
+        eff_scope = normalize_session_scope(session_scope)
+        if eff_scope == "external_readonly":
+            if not self.is_multi_identity_enabled():
+                raise PermissionError("multi_identity_disabled")
+            catalog = describe_role_prompts_catalog(None, public_only=True)
+            catalog["profiles"] = {}
+            catalog["default_agent"] = ""
+            return catalog
         with self._dispatch_lock:
             prompts_snap = copy.deepcopy(getattr(self.config, "prompts", None))
             profiles_snap = {
                 pid: pc.to_dict() for pid, pc in (getattr(self.config, "profiles", None) or {}).items()
             }
             default_agent = self.config.execution.default_agent
-        catalog = describe_role_prompts_catalog(prompts_snap)
+        catalog = describe_role_prompts_catalog(prompts_snap, public_only=False)
         catalog["profiles"] = profiles_snap
         catalog["default_agent"] = default_agent
         return catalog
@@ -3568,6 +3581,25 @@ class FulcrumKernel:
     ) -> Dict[str, Any]:
         """Dry-run prompt resolver & renderer using the exact live kernel resolution rules (zero side effects)."""
         eff_scope = normalize_session_scope(session_scope)
+        if eff_scope == "external_readonly" and not self.is_multi_identity_enabled():
+            return {
+                "ok": False,
+                "blocked": True,
+                "error": "multi_identity_disabled",
+                "cr_limit_exceeded": False,
+                "resolved": {
+                    "blocked": True,
+                    "error": "multi_identity_disabled",
+                    "session_scope": eff_scope,
+                    "effective_permission_mode": "read_only",
+                    "can_run_commands": False,
+                },
+                "role_prompt_section": "",
+                "full_system_prompt": "",
+                "task_data_blocks": {"review_task_data": "", "required_checks_block": ""},
+                "stats": {"role_section_chars": 0, "full_system_prompt_chars": 0, "approx_tokens": 0},
+            }
+
         with self._dispatch_lock:
             prompts_snap = copy.deepcopy(getattr(self.config, "prompts", None))
             try:
@@ -3577,9 +3609,9 @@ class FulcrumKernel:
                     effort=effort,
                     profile=profile,
                     worker=worker,
-                    workspace=workspace,
+                    workspace="" if eff_scope == "external_readonly" else workspace,
                     permission_mode=permission_mode,
-                    system_prompt=system_prompt,
+                    system_prompt="" if eff_scope == "external_readonly" else system_prompt,
                     session_scope=eff_scope,
                     worker_role=worker_role,
                     exec_mode=exec_mode,
@@ -3595,33 +3627,52 @@ class FulcrumKernel:
                     has_repo=has_repo,
                 )
             except PermissionError as exc:
-                return preview_role_prompt(
-                    worker_role=worker_role,
-                    exec_mode=exec_mode,
-                    tier=tier,
-                    cr_round=cr_round,
-                    max_cr_rounds=max_cr_rounds,
-                    cr_scope=cr_scope,
-                    domains=domains,
-                    base_ref=base_ref,
-                    session_scope=eff_scope,
-                    permission_mode=permission_mode,
-                    agent_id=agent or self.config.execution.default_agent,
-                    prompts_config=prompts_snap,
-                )
-        base_only = self.build_system_prompt(
-            seat,
-            "preview-task",
-            work_dir=spec["workspace"],
-            session_scope=eff_scope,
-            worker_role="",
-            exec_mode="",
-            tier="",
-            domains=[],
-            has_repo=bool(has_repo),
-            agent_id=spec["agent_id"],
-            prompts_config=prompts_snap,
-        )
+                err_code = str(exc) or "readonly_scope_cannot_write"
+                return {
+                    "ok": False,
+                    "blocked": True,
+                    "error": err_code,
+                    "cr_limit_exceeded": False,
+                    "resolved": {
+                        "blocked": True,
+                        "error": err_code,
+                        "session_scope": eff_scope,
+                        "profile_id": str(profile or "").strip(),
+                        "worker_role": str(worker_role or "").strip().lower(),
+                        "exec_mode": str(exec_mode or "").strip().lower(),
+                        "effective_permission_mode": "read_only",
+                        "can_run_commands": False,
+                    },
+                    "role_prompt_section": "",
+                    "full_system_prompt": "",
+                    "task_data_blocks": {"review_task_data": "", "required_checks_block": ""},
+                    "stats": {"role_section_chars": 0, "full_system_prompt_chars": 0, "approx_tokens": 0},
+                }
+
+        if eff_scope == "external_readonly":
+            # Never leak owner's local config_path, workspace path, private profile system_prompt, or prompt files.
+            base_only = (
+                "[SessionScope: external_readonly] You are serving a read-only external session. "
+                "Do not edit or write files, do not run mutating shell commands, do not read configs or secrets, "
+                "do not change Fulcrum configuration, and do not approve L2 decisions."
+            )
+            eff_file_loader = None
+        else:
+            base_only = self.build_system_prompt(
+                seat,
+                "preview-task",
+                work_dir=spec["workspace"],
+                session_scope=eff_scope,
+                worker_role="",
+                exec_mode="",
+                tier="",
+                domains=[],
+                has_repo=bool(has_repo),
+                agent_id=spec["agent_id"],
+                prompts_config=prompts_snap,
+            )
+            eff_file_loader = self._load_prompt_file
+
         res = preview_role_prompt(
             base_prompt=base_only,
             worker_role=spec["worker_role"],
@@ -3640,12 +3691,12 @@ class FulcrumKernel:
             permission_mode=spec["permission_mode"],
             agent_id=spec["agent_id"],
             prompts_config=prompts_snap,
-            file_loader=self._load_prompt_file,
+            file_loader=eff_file_loader,
         )
-        res["resolved"]["profile_id"] = spec["profile_id"]
+        res["resolved"]["profile_id"] = "" if eff_scope == "external_readonly" else spec["profile_id"]
         res["resolved"]["model"] = spec["model"]
         res["resolved"]["effort"] = spec["effort"]
-        res["resolved"]["workspace"] = spec["workspace"]
+        res["resolved"]["workspace"] = "" if eff_scope == "external_readonly" else spec["workspace"]
         return res
 
     def inject_worker_live(
@@ -3678,7 +3729,7 @@ class FulcrumKernel:
         prompts_cfg = getattr(self.config, "prompts", None)
         clean_tier = normalize_tier(tier, default="", strict=True) if str(tier or "").strip() else ""
         clean_domains = normalize_domains(domains, prompts_config=prompts_cfg, strict=True) if domains else []
-        clean_checks = [str(c).strip() for c in (required_checks or []) if str(c).strip()]
+        clean_checks = sanitize_required_checks(required_checks, strict=True) if required_checks else []
 
         if not text and not clean_tier and not clean_domains and not clean_checks:
             return {"ok": False, "error": "empty_instruction", "instance_id": raw_iid}
@@ -3695,6 +3746,13 @@ class FulcrumKernel:
         old_tier = rec.tier if rec is not None else ""
         existing_domains = list(rec.domains) if rec is not None else []
         added_domains = [d for d in clean_domains if d not in existing_domains]
+        tier_changed = bool(clean_tier and clean_tier != old_tier)
+        new_max_cr: Optional[int] = None
+        cr_exceeds_cap = False
+        if rec is not None and tier_changed and rec.worker_role in REVIEW_ROLES:
+            new_max_cr = resolve_max_cr_rounds(clean_tier, prompts_config=prompts_cfg)
+            cr_exceeds_cap = bool(rec.cr_round > new_max_cr)
+
         delta_block = format_live_role_delta_block(
             worker_role=rec.worker_role if rec is not None else "",
             exec_mode=rec.exec_mode if rec is not None else "",
@@ -3704,14 +3762,34 @@ class FulcrumKernel:
             required_checks=clean_checks,
             prompts_config=prompts_cfg,
         )
+        if delta_block and cr_exceeds_cap and new_max_cr is not None and rec is not None:
+            delta_block += (
+                f"\n\n[Review Cap Notice] Current cr_round={rec.cr_round} exceeds updated {clean_tier.upper()} "
+                f"max_cr_rounds={new_max_cr}; apply final-round stop rules and do not trigger another automated CR round."
+            )
         effective_text = f"{delta_block}\n\n{text}".strip() if delta_block else text
 
+        # No-op guard: if instruction is empty and tier/domains/checks yielded zero effective delta, do NOT write empty messages.
+        if not effective_text:
+            return {
+                "ok": True,
+                "mode": "noop",
+                "noop": True,
+                "instance_id": target_iid,
+                "tier": old_tier,
+                "added_domains": [],
+                "max_cr_rounds": rec.max_cr_rounds if rec is not None else 0,
+                "detail": "no_effective_changes",
+            }
+
         def _persist_live_role_updates() -> None:
-            if rec is None or (not clean_tier and not added_domains):
+            if rec is None or (not tier_changed and not added_domains):
                 return
             with self._dispatch_lock:
-                if clean_tier:
+                if tier_changed:
                     rec.tier = clean_tier
+                    if new_max_cr is not None:
+                        rec.max_cr_rounds = new_max_cr
                 if added_domains:
                     rec.domains = list(dict.fromkeys([*rec.domains, *added_domains]))
                 rec.updated_at = time.time()
@@ -3732,7 +3810,7 @@ class FulcrumKernel:
                     "added_domains": added_domains,
                 },
             )
-            return {
+            out: Dict[str, Any] = {
                 "ok": True,
                 "mode": "live_inject",
                 "instance_id": target_iid,
@@ -3741,6 +3819,10 @@ class FulcrumKernel:
                 "tier": clean_tier or old_tier,
                 "added_domains": added_domains,
             }
+            if new_max_cr is not None:
+                out["max_cr_rounds"] = new_max_cr
+                out["cr_round_exceeds_new_tier_cap"] = cr_exceeds_cap
+            return out
 
         # 2. Direct fallback to verified detached run directory strictly inside `<data_dir>/runs/<instance_id>/`
         runs_root = os.path.realpath(
@@ -3795,7 +3877,7 @@ class FulcrumKernel:
                         "added_domains": added_domains,
                     },
                 )
-                return {
+                out_fb: Dict[str, Any] = {
                     "ok": True,
                     "mode": "live_inject",
                     "instance_id": target_iid,
@@ -3804,6 +3886,10 @@ class FulcrumKernel:
                     "tier": clean_tier or old_tier,
                     "added_domains": added_domains,
                 }
+                if new_max_cr is not None:
+                    out_fb["max_cr_rounds"] = new_max_cr
+                    out_fb["cr_round_exceeds_new_tier_cap"] = cr_exceeds_cap
+                return out_fb
             except OSError as exc:
                 return {"ok": False, "error": str(exc), "instance_id": target_iid}
 

@@ -354,6 +354,7 @@ def _add_role_prompt_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def cmd_prompts(args: argparse.Namespace) -> int:
+    from fulcrum.config import normalize_agent_id
     from fulcrum.core.guardrails import check_protected_file_path, collect_protected_paths
     from fulcrum.core.role_prompts import describe_role_prompts_catalog, preview_role_prompt
 
@@ -436,7 +437,10 @@ def cmd_prompts(args: argparse.Namespace) -> int:
                 prof = (cfg.profiles or {}).get(args.profile) if args.profile else None
                 if args.profile and prof is None:
                     raise ValueError(f"Unknown worker profile: {args.profile}")
-                eff_agent = (args.agent or (prof.agent if prof else "") or cfg.execution.default_agent or "claude").strip().lower()
+                eff_agent = (
+                    normalize_agent_id(args.agent or (prof.agent if prof else "") or cfg.execution.default_agent or "claude")
+                    or "claude"
+                )
                 eff_perm = (
                     args.permission_mode
                     or (prof.permission_mode if prof else "")

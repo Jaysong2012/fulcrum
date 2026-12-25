@@ -381,7 +381,11 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
             )
             return
         if path == "/api/prompts":
-            self._send_json(k.describe_prompts())
+            req_scope = normalize_session_scope((qs.get("session_scope") or ["owner"])[0])
+            if req_scope == "external_readonly" and not k.is_multi_identity_enabled():
+                self._send_json({"error": "multi_identity_disabled"}, HTTPStatus.FORBIDDEN)
+                return
+            self._send_json(k.describe_prompts(session_scope=req_scope))
             return
 
         self._send_json({"error": "not_found"}, HTTPStatus.NOT_FOUND)
@@ -610,6 +614,12 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                 else:
                     raise ValueError("required_checks must be a list of strings")
                 raw_cr_round = 1 if body.get("cr_round") is None else body.get("cr_round")
+                if "has_repo" in body and body.get("has_repo") is not None:
+                    if not isinstance(body.get("has_repo"), bool):
+                        raise ValueError("has_repo must be a boolean")
+                    has_repo_flag = bool(body.get("has_repo"))
+                else:
+                    has_repo_flag = bool(_opt_pstr("repo"))
                 res = k.preview_prompt(
                     worker=_opt_pstr("worker") or "auto",
                     agent=_opt_pstr("agent"),
@@ -631,9 +641,9 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                     prior_review_summary=_opt_pstr("prior_review_summary"),
                     verification_evidence=_opt_pstr("verification_evidence"),
                     required_checks=req_checks,
-                    has_repo=bool(body.get("has_repo", bool(_opt_pstr("repo")))),
+                    has_repo=has_repo_flag,
                 )
-                self._send_json(res)
+                self._send_json(res, HTTPStatus.FORBIDDEN if res.get("blocked") else HTTPStatus.OK)
                 return
 
             if resource == "instances" and action == "inject":
