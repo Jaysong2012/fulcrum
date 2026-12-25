@@ -235,8 +235,10 @@ class StateStore:
             ("tier", "TEXT NOT NULL DEFAULT ''"),
             ("cr_round", "INTEGER NOT NULL DEFAULT 1"),
             ("max_cr_rounds", "INTEGER NOT NULL DEFAULT 0"),
+            ("cr_scope", "TEXT NOT NULL DEFAULT ''"),
             ("domains_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("cr_verdict", "TEXT NOT NULL DEFAULT ''"),
+            ("architect_status", "TEXT NOT NULL DEFAULT ''"),
         )
         for col, ddl in session_additions:
             if col not in session_cols:
@@ -364,9 +366,9 @@ class StateStore:
                     turn_count, worktrees_json, last_step, last_result_preview, gateway_slot,
                     instance_id, agent_id, model, effort, keep_open, profile_id,
                     ctx_tokens, compact_count, session_scope,
-                    worker_role, exec_mode, tier, cr_round, max_cr_rounds, domains_json, cr_verdict,
+                    worker_role, exec_mode, tier, cr_round, max_cr_rounds, cr_scope, domains_json, cr_verdict, architect_status,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(task_id) DO UPDATE SET
                     seat_id=excluded.seat_id,
                     seat_name=excluded.seat_name,
@@ -398,8 +400,10 @@ class StateStore:
                     tier=excluded.tier,
                     cr_round=excluded.cr_round,
                     max_cr_rounds=excluded.max_cr_rounds,
+                    cr_scope=excluded.cr_scope,
                     domains_json=excluded.domains_json,
                     cr_verdict=excluded.cr_verdict,
+                    architect_status=excluded.architect_status,
                     updated_at=excluded.updated_at
                 """,
                 (
@@ -434,8 +438,10 @@ class StateStore:
                     rec.tier or "",
                     max(1, int(rec.cr_round or 1)),
                     max(0, int(rec.max_cr_rounds or 0)),
+                    rec.cr_scope or "",
                     json.dumps(list(rec.domains or []), ensure_ascii=False),
                     rec.cr_verdict or "",
+                    rec.architect_status or "",
                     rec.created_at,
                     rec.updated_at,
                 ),
@@ -482,8 +488,10 @@ class StateStore:
             tier=(row["tier"] or "") if "tier" in keys else "",
             cr_round=int(row["cr_round"] or 1) if "cr_round" in keys else 1,
             max_cr_rounds=int(row["max_cr_rounds"] or 0) if "max_cr_rounds" in keys else 0,
+            cr_scope=(row["cr_scope"] or "") if "cr_scope" in keys else "",
             domains=[str(d) for d in parsed_domains if str(d).strip()],
             cr_verdict=(row["cr_verdict"] or "") if "cr_verdict" in keys else "",
+            architect_status=(row["architect_status"] or "") if "architect_status" in keys else "",
             created_at=float(row["created_at"]),
             updated_at=float(row["updated_at"]),
         )

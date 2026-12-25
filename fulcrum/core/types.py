@@ -61,15 +61,17 @@ class DispatchSpec:
     topic_mode: str = ""  # "" (auto-derive from exec_mode) | read | write
     exclusive_write: bool = False
     caller_key: str = ""
-    worker_role: str = ""  # "" | normal | research | coding | review | cr | audit | custom
+    worker_role: str = ""  # "" | normal | research | architect | coding | review | cr | audit | custom
     exec_mode: str = ""    # "" | auto | read | write
     tier: str = ""         # "" | t0 | t1 | t2
     cr_round: int = 1
     max_cr_rounds: Optional[int] = None
+    cr_scope: str = ""     # "" | full | incremental
     domains: List[str] = field(default_factory=list)
     base_ref: str = ""
     prior_review_summary: str = ""
     verification_evidence: str = ""
+    required_checks: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -193,8 +195,10 @@ class SessionRecord:
     tier: str = ""
     cr_round: int = 1
     max_cr_rounds: int = 0
+    cr_scope: str = ""
     domains: List[str] = field(default_factory=list)
     cr_verdict: str = ""
+    architect_status: str = ""
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
 

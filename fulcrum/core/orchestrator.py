@@ -36,13 +36,22 @@ from fulcrum.core.guardrails import (
     redact_secrets,
 )
 from fulcrum.core.role_prompts import (
+    ARCHITECT_ROLES,
     READONLY_ROLES,
     REVIEW_ROLES,
     agent_supports_command_execution,
     compose_role_prompt_section,
+    describe_role_prompts_catalog,
+    format_architect_callback_guidance,
     format_cr_verdict_callback_guidance,
+    format_live_role_delta_block,
+    format_required_checks_prompt_block,
     format_review_task_data_block,
+    normalize_domains,
+    normalize_tier,
+    parse_architect_status,
     parse_cr_verdict,
+    preview_role_prompt,
     resolve_effective_execution,
     sanitize_base_ref,
 )
@@ -372,19 +381,29 @@ class FulcrumKernel:
         safe_text: str,
         is_error: bool,
     ) -> Tuple[Optional[Dict[str, Any]], str]:
-        """Shared CR verdict parsing & stop-rule guidance for both live turns and detached recovery."""
-        if rec.seat_id == self.config.chief.id or rec.worker_role not in REVIEW_ROLES or is_error:
+        """Shared CR verdict & Architect status parsing + callback guidance for live turns and detached recovery."""
+        if rec.seat_id == self.config.chief.id or is_error:
             return None, ""
-        verdict_info = parse_cr_verdict(safe_text)
-        rec.cr_verdict = verdict_info["verdict"]
-        guidance = format_cr_verdict_callback_guidance(
-            verdict_info,
-            tier=rec.tier or "t1",
-            cr_round=rec.cr_round,
-            max_cr_rounds=rec.max_cr_rounds or None,
-            prompts_config=getattr(self.config, "prompts", None),
-        )
-        return verdict_info, guidance
+        if rec.worker_role in REVIEW_ROLES:
+            verdict_info = parse_cr_verdict(safe_text)
+            rec.cr_verdict = verdict_info["verdict"]
+            guidance = format_cr_verdict_callback_guidance(
+                verdict_info,
+                tier=rec.tier or "t1",
+                cr_round=rec.cr_round,
+                max_cr_rounds=rec.max_cr_rounds or None,
+                prompts_config=getattr(self.config, "prompts", None),
+            )
+            return {"kind": "cr", "info": verdict_info}, guidance
+        if rec.worker_role in ARCHITECT_ROLES:
+            arch_info = parse_architect_status(safe_text)
+            rec.architect_status = arch_info["status"]
+            guidance = format_architect_callback_guidance(
+                arch_info,
+                tier=rec.tier or "t1",
+            )
+            return {"kind": "architect", "info": arch_info}, guidance
+        return None, ""
 
     def _build_worker_callback_prompt(
         self,
@@ -451,7 +470,7 @@ class FulcrumKernel:
                 if ctx > 0:
                     rec.ctx_tokens = ctx
                 rec.status = status if status in ("done", "failed", "timeout", "interrupted", "warm_standby") else ("failed" if is_error else "done")
-                cr_verdict_info, cr_guidance = self._finalize_worker_completion_metadata(rec, safe_text, is_error)
+                role_meta, cr_guidance = self._finalize_worker_completion_metadata(rec, safe_text, is_error)
                 rec.last_result_preview = safe_text[:800]
                 rec.last_step = (
                     f"Failed: {safe_text.splitlines()[-1][:70]}" if is_error and safe_text else (
@@ -468,9 +487,13 @@ class FulcrumKernel:
                     "is_error": is_error,
                     "recovered": True,
                 }
-                if cr_verdict_info is not None:
-                    done_detail["cr_verdict"] = cr_verdict_info["verdict"]
-                    done_detail["cr_verdict_detail"] = cr_verdict_info
+                if role_meta is not None:
+                    if role_meta["kind"] == "cr":
+                        done_detail["cr_verdict"] = role_meta["info"]["verdict"]
+                        done_detail["cr_verdict_detail"] = role_meta["info"]
+                    elif role_meta["kind"] == "architect":
+                        done_detail["architect_status"] = role_meta["info"]["status"]
+                        done_detail["architect_status_detail"] = role_meta["info"]
                 done_ev = StreamEvent(
                     seat_id=rec.seat_id,
                     seat_name=rec.seat_name,
@@ -598,6 +621,7 @@ class FulcrumKernel:
         tier: str = "",
         cr_round: int = 1,
         max_cr_rounds: Optional[int] = None,
+        cr_scope: str = "",
         domains: Optional[Sequence[str]] = None,
         base_ref: str = "",
         prior_review_summary: str = "",
@@ -646,6 +670,7 @@ class FulcrumKernel:
                 tier=tier,
                 cr_round=cr_round,
                 max_cr_rounds=max_cr_rounds,
+                cr_scope=cr_scope,
                 domains=domains,
                 base_ref=base_ref,
                 prior_review_summary=prior_review_summary,
@@ -955,10 +980,12 @@ class FulcrumKernel:
         tier: str = "",
         cr_round: int = 1,
         max_cr_rounds: Optional[int] = None,
+        cr_scope: str = "",
         domains: Optional[Sequence[str]] = None,
         base_ref: str = "",
         prior_review_summary: str = "",
         verification_evidence: str = "",
+        required_checks: Optional[Sequence[str]] = None,
         has_repo: bool = False,
     ) -> Tuple[AgentSeatConfig, Dict[str, Any]]:
         """Resolves dynamic worker execution target from (agent, model, effort, profile, role, legacy worker)."""
@@ -1032,6 +1059,7 @@ class FulcrumKernel:
             tier=req_tier,
             cr_round=cr_round,
             max_cr_rounds=max_cr_rounds,
+            cr_scope=cr_scope,
             domains=req_domains,
             session_scope=eff_scope,
             has_repo=has_repo,
@@ -1101,11 +1129,13 @@ class FulcrumKernel:
             "tier": role_plan["tier"],
             "cr_round": role_plan["cr_round"],
             "max_cr_rounds": role_plan["max_cr_rounds"],
+            "cr_scope": role_plan["cr_scope"],
             "nit_cap": role_plan["nit_cap"],
             "domains": list(role_plan["domains"]),
             "base_ref": clean_base_ref,
             "prior_review_summary": str(prior_review_summary or "").strip(),
             "verification_evidence": str(verification_evidence or "").strip(),
+            "required_checks": [str(c).strip() for c in (required_checks or []) if str(c).strip()],
             "can_run_commands": can_run_cmds,
             "prompts_snapshot": prompts_snapshot,
             "has_repo": bool(has_repo),
@@ -1233,10 +1263,12 @@ class FulcrumKernel:
             tier=spec.tier,
             cr_round=spec.cr_round,
             max_cr_rounds=spec.max_cr_rounds,
+            cr_scope=spec.cr_scope,
             domains=spec.domains,
             base_ref=spec.base_ref,
             prior_review_summary=spec.prior_review_summary,
             verification_evidence=spec.verification_evidence,
+            required_checks=spec.required_checks,
             allow_zero_static_workers=allow_zero_static_workers,
         )
 
@@ -1270,10 +1302,12 @@ class FulcrumKernel:
         tier: str = "",
         cr_round: int = 1,
         max_cr_rounds: Optional[int] = None,
+        cr_scope: str = "",
         domains: Optional[Sequence[str]] = None,
         base_ref: str = "",
         prior_review_summary: str = "",
         verification_evidence: str = "",
+        required_checks: Optional[Sequence[str]] = None,
     ) -> Dict[str, Any]:
         """Orca-aligned dynamic worker dispatch backed by `WorkerPool` and `max_concurrent_workers`."""
         return self.dispatch_worker_task(
@@ -1305,10 +1339,12 @@ class FulcrumKernel:
             tier=tier,
             cr_round=cr_round,
             max_cr_rounds=max_cr_rounds,
+            cr_scope=cr_scope,
             domains=domains,
             base_ref=base_ref,
             prior_review_summary=prior_review_summary,
             verification_evidence=verification_evidence,
+            required_checks=required_checks,
             allow_zero_static_workers=True,
         )
 
@@ -1343,10 +1379,12 @@ class FulcrumKernel:
         tier: str = "",
         cr_round: int = 1,
         max_cr_rounds: Optional[int] = None,
+        cr_scope: str = "",
         domains: Optional[Sequence[str]] = None,
         base_ref: str = "",
         prior_review_summary: str = "",
         verification_evidence: str = "",
+        required_checks: Optional[Sequence[str]] = None,
         allow_zero_static_workers: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """Dispatches an isolated non-conversational worker task, queuing smoothly at concurrency budget."""
@@ -1393,10 +1431,12 @@ class FulcrumKernel:
                     tier=tier,
                     cr_round=cr_round,
                     max_cr_rounds=max_cr_rounds,
+                    cr_scope=cr_scope,
                     domains=domains,
                     base_ref=base_ref,
                     prior_review_summary=prior_review_summary,
                     verification_evidence=verification_evidence,
+                    required_checks=required_checks,
                     has_repo=bool(repo),
                 )
             except PermissionError as exc:
@@ -1506,10 +1546,12 @@ class FulcrumKernel:
                             tier=tier,
                             cr_round=cr_round,
                             max_cr_rounds=max_cr_rounds,
+                            cr_scope=cr_scope,
                             domains=domains,
                             base_ref=base_ref,
                             prior_review_summary=prior_review_summary,
                             verification_evidence=verification_evidence,
+                            required_checks=required_checks,
                             has_repo=bool(repo),
                         )
                     except PermissionError as exc:
@@ -1561,6 +1603,7 @@ class FulcrumKernel:
                         tier=spec["tier"],
                         cr_round=spec["cr_round"],
                         max_cr_rounds=spec["max_cr_rounds"] if spec["worker_role"] in REVIEW_ROLES else 0,
+                        cr_scope=spec["cr_scope"] if spec["worker_role"] in REVIEW_ROLES else "",
                         domains=list(spec["domains"]),
                         created_at=now,
                         updated_at=now,
@@ -1607,6 +1650,7 @@ class FulcrumKernel:
                             "tier": spec["tier"],
                             "cr_round": spec["cr_round"],
                             "max_cr_rounds": spec["max_cr_rounds"] if spec["worker_role"] in REVIEW_ROLES else 0,
+                            "cr_scope": spec["cr_scope"] if spec["worker_role"] in REVIEW_ROLES else "",
                             "domains": list(spec["domains"]),
                             "queue_position": qpos,
                         }
@@ -1703,15 +1747,19 @@ class FulcrumKernel:
                 raise
 
         eff_prompt = prompt
+        checks_block = format_required_checks_prompt_block(spec.get("required_checks"))
+        if checks_block:
+            eff_prompt = f"{eff_prompt}{checks_block}"
         if rec.worker_role in REVIEW_ROLES:
             review_block = format_review_task_data_block(
                 cr_round=rec.cr_round,
+                cr_scope=rec.cr_scope,
                 base_ref=str(spec.get("base_ref") or ""),
                 prior_review_summary=str(spec.get("prior_review_summary") or ""),
                 verification_evidence=str(spec.get("verification_evidence") or ""),
             )
             if review_block:
-                eff_prompt = f"{prompt}{review_block}"
+                eff_prompt = f"{eff_prompt}{review_block}"
 
         role_ctx = {
             "base_ref": spec.get("base_ref", ""),
@@ -2215,6 +2263,7 @@ class FulcrumKernel:
         tier: str = "",
         cr_round: int = 1,
         max_cr_rounds: int = 0,
+        cr_scope: str = "",
         domains: Optional[Sequence[str]] = None,
     ) -> SessionRecord:
         iid = new_id("pln" if planner else "wrk")
@@ -2241,6 +2290,7 @@ class FulcrumKernel:
             tier=tier,
             cr_round=max(1, int(cr_round or 1)),
             max_cr_rounds=max(0, int(max_cr_rounds or 0)),
+            cr_scope=cr_scope,
             domains=list(domains or []),
         )
         previous = self.store.get_session(task_id) if planner else None
@@ -2517,7 +2567,7 @@ class FulcrumKernel:
                     safe_text, is_error = f"处理助理回复时遇到异常（{type(exc).__name__}）。请核对执行记录。", True
             if is_error:
                 done_session.status = "failed"
-            cr_verdict_info, cr_guidance = self._finalize_worker_completion_metadata(done_session, safe_text, is_error)
+            role_meta, cr_guidance = self._finalize_worker_completion_metadata(done_session, safe_text, is_error)
             done_session.last_result_preview = safe_text[:800]
             done_session.last_step = (
                 f"Failed: {safe_text.splitlines()[-1][:70]}" if is_error and safe_text else (
@@ -2532,9 +2582,13 @@ class FulcrumKernel:
                 "status": done_session.status,
                 "is_error": is_error,
             }
-            if cr_verdict_info is not None:
-                done_detail["cr_verdict"] = cr_verdict_info["verdict"]
-                done_detail["cr_verdict_detail"] = cr_verdict_info
+            if role_meta is not None:
+                if role_meta["kind"] == "cr":
+                    done_detail["cr_verdict"] = role_meta["info"]["verdict"]
+                    done_detail["cr_verdict_detail"] = role_meta["info"]
+                elif role_meta["kind"] == "architect":
+                    done_detail["architect_status"] = role_meta["info"]["status"]
+                    done_detail["architect_status_detail"] = role_meta["info"]
             done_ev = StreamEvent(
                 seat_id=seat.id,
                 seat_name=seat.name,
@@ -2600,6 +2654,7 @@ class FulcrumKernel:
                 tier=session.tier,
                 cr_round=session.cr_round,
                 max_cr_rounds=session.max_cr_rounds or None,
+                cr_scope=session.cr_scope,
                 domains=session.domains,
                 base_ref=str(rc.get("base_ref") or ""),
                 has_repo=bool(rc.get("has_repo", bool(session.worktrees))),
@@ -2662,6 +2717,7 @@ class FulcrumKernel:
             "tier": session.tier,
             "cr_round": session.cr_round,
             "max_cr_rounds": session.max_cr_rounds,
+            "cr_scope": session.cr_scope,
             "domains": list(session.domains),
         }
 
@@ -2996,8 +3052,10 @@ class FulcrumKernel:
                 "tier": rec.tier,
                 "cr_round": rec.cr_round,
                 "max_cr_rounds": rec.max_cr_rounds,
+                "cr_scope": rec.cr_scope,
                 "domains": list(rec.domains),
                 "cr_verdict": rec.cr_verdict,
+                "architect_status": rec.architect_status,
                 "status": status,
                 "keep_open": bool(pool_inst.keep_open),
                 "workspace": pool_inst.workspace or self.config.workspace_root,
@@ -3051,8 +3109,10 @@ class FulcrumKernel:
             "tier": rec.tier,
             "cr_round": rec.cr_round,
             "max_cr_rounds": rec.max_cr_rounds,
+            "cr_scope": rec.cr_scope,
             "domains": list(rec.domains),
             "cr_verdict": rec.cr_verdict,
+            "architect_status": rec.architect_status,
             "status": rec.status,
             "keep_open": bool(rec.keep_open),
             "workspace": next((w.get("worktree_path", "") for w in (rec.worktrees or {}).values()), self.config.workspace_root),
@@ -3468,6 +3528,126 @@ class FulcrumKernel:
             return False
         return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", raw))
 
+    def describe_prompts(self) -> Dict[str, Any]:
+        """Returns the live catalog of built-in & configured custom roles, domains, aliases, tiers, and profiles."""
+        with self._dispatch_lock:
+            prompts_snap = copy.deepcopy(getattr(self.config, "prompts", None))
+            profiles_snap = {
+                pid: pc.to_dict() for pid, pc in (getattr(self.config, "profiles", None) or {}).items()
+            }
+            default_agent = self.config.execution.default_agent
+        catalog = describe_role_prompts_catalog(prompts_snap)
+        catalog["profiles"] = profiles_snap
+        catalog["default_agent"] = default_agent
+        return catalog
+
+    def preview_prompt(
+        self,
+        *,
+        worker: str = "auto",
+        agent: str = "",
+        model: str = "",
+        effort: str = "",
+        profile: str = "",
+        workspace: str = "",
+        permission_mode: str = "",
+        system_prompt: str = "",
+        session_scope: str = "owner",
+        worker_role: str = "",
+        exec_mode: str = "",
+        tier: str = "",
+        cr_round: Any = 1,
+        max_cr_rounds: Any = None,
+        cr_scope: str = "",
+        domains: Optional[Sequence[str]] = None,
+        base_ref: str = "",
+        prior_review_summary: str = "",
+        verification_evidence: str = "",
+        required_checks: Optional[Sequence[str]] = None,
+        has_repo: bool = False,
+    ) -> Dict[str, Any]:
+        """Dry-run prompt resolver & renderer using the exact live kernel resolution rules (zero side effects)."""
+        eff_scope = normalize_session_scope(session_scope)
+        with self._dispatch_lock:
+            prompts_snap = copy.deepcopy(getattr(self.config, "prompts", None))
+            try:
+                seat, spec = self.resolve_dynamic_target(
+                    agent=agent,
+                    model=model,
+                    effort=effort,
+                    profile=profile,
+                    worker=worker,
+                    workspace=workspace,
+                    permission_mode=permission_mode,
+                    system_prompt=system_prompt,
+                    session_scope=eff_scope,
+                    worker_role=worker_role,
+                    exec_mode=exec_mode,
+                    tier=tier,
+                    cr_round=cr_round,
+                    max_cr_rounds=max_cr_rounds,
+                    cr_scope=cr_scope,
+                    domains=domains,
+                    base_ref=base_ref,
+                    prior_review_summary=prior_review_summary,
+                    verification_evidence=verification_evidence,
+                    required_checks=required_checks,
+                    has_repo=has_repo,
+                )
+            except PermissionError as exc:
+                return preview_role_prompt(
+                    worker_role=worker_role,
+                    exec_mode=exec_mode,
+                    tier=tier,
+                    cr_round=cr_round,
+                    max_cr_rounds=max_cr_rounds,
+                    cr_scope=cr_scope,
+                    domains=domains,
+                    base_ref=base_ref,
+                    session_scope=eff_scope,
+                    permission_mode=permission_mode,
+                    agent_id=agent or self.config.execution.default_agent,
+                    prompts_config=prompts_snap,
+                )
+        base_only = self.build_system_prompt(
+            seat,
+            "preview-task",
+            work_dir=spec["workspace"],
+            session_scope=eff_scope,
+            worker_role="",
+            exec_mode="",
+            tier="",
+            domains=[],
+            has_repo=bool(has_repo),
+            agent_id=spec["agent_id"],
+            prompts_config=prompts_snap,
+        )
+        res = preview_role_prompt(
+            base_prompt=base_only,
+            worker_role=spec["worker_role"],
+            exec_mode=spec["exec_mode"],
+            tier=spec["tier"],
+            cr_round=spec["cr_round"],
+            max_cr_rounds=spec["max_cr_rounds"],
+            cr_scope=spec["cr_scope"],
+            domains=spec["domains"],
+            base_ref=spec["base_ref"],
+            prior_review_summary=spec["prior_review_summary"],
+            verification_evidence=spec["verification_evidence"],
+            required_checks=spec["required_checks"],
+            has_repo=bool(has_repo),
+            session_scope=eff_scope,
+            permission_mode=spec["permission_mode"],
+            agent_id=spec["agent_id"],
+            prompts_config=prompts_snap,
+            file_loader=self._load_prompt_file,
+        )
+        res["resolved"]["profile_id"] = spec["profile_id"]
+        res["resolved"]["model"] = spec["model"]
+        res["resolved"]["effort"] = spec["effort"]
+        res["resolved"]["workspace"] = spec["workspace"]
+        return res
+
     def inject_worker_live(
         self,
         instance_id: str,
@@ -3475,8 +3655,15 @@ class FulcrumKernel:
         *,
         sender: str = "owner",
         session_scope: str = "owner",
+        tier: str = "",
+        domains: Optional[Sequence[str]] = None,
+        required_checks: Optional[Sequence[str]] = None,
     ) -> Dict[str, Any]:
-        """0-Token direct hot injection into an active worker's `live_inbox.jsonl` or streaming stdin."""
+        """0-Token direct hot injection into an active worker's `live_inbox.jsonl` or streaming stdin.
+
+        Optionally updates live governance (`tier`, `domains`, `required_checks`) by prepending a compact
+        incremental delta block (`format_live_role_delta_block`) and persisting updated metadata to SQLite.
+        """
         if normalize_session_scope(session_scope) == "external_readonly":
             return {
                 "ok": False,
@@ -3487,7 +3674,13 @@ class FulcrumKernel:
         if not self._is_safe_instance_id(raw_iid):
             return {"ok": False, "error": "invalid_instance_id", "instance_id": raw_iid}
         text = str(instruction or "").strip()
-        if not text:
+
+        prompts_cfg = getattr(self.config, "prompts", None)
+        clean_tier = normalize_tier(tier, default="", strict=True) if str(tier or "").strip() else ""
+        clean_domains = normalize_domains(domains, prompts_config=prompts_cfg, strict=True) if domains else []
+        clean_checks = [str(c).strip() for c in (required_checks or []) if str(c).strip()]
+
+        if not text and not clean_tier and not clean_domains and not clean_checks:
             return {"ok": False, "error": "empty_instruction", "instance_id": raw_iid}
 
         pool_inst, rec = self._find_instance_records(raw_iid)
@@ -3499,14 +3692,55 @@ class FulcrumKernel:
         if not self._is_safe_instance_id(target_iid):
             return {"ok": False, "error": "invalid_instance_id", "instance_id": raw_iid}
 
+        old_tier = rec.tier if rec is not None else ""
+        existing_domains = list(rec.domains) if rec is not None else []
+        added_domains = [d for d in clean_domains if d not in existing_domains]
+        delta_block = format_live_role_delta_block(
+            worker_role=rec.worker_role if rec is not None else "",
+            exec_mode=rec.exec_mode if rec is not None else "",
+            old_tier=old_tier,
+            new_tier=clean_tier,
+            added_domains=added_domains,
+            required_checks=clean_checks,
+            prompts_config=prompts_cfg,
+        )
+        effective_text = f"{delta_block}\n\n{text}".strip() if delta_block else text
+
+        def _persist_live_role_updates() -> None:
+            if rec is None or (not clean_tier and not added_domains):
+                return
+            with self._dispatch_lock:
+                if clean_tier:
+                    rec.tier = clean_tier
+                if added_domains:
+                    rec.domains = list(dict.fromkeys([*rec.domains, *added_domains]))
+                rec.updated_at = time.time()
+                self.store.upsert_session(rec)
+
         # 1. Try active WorkerPool handle (handles both detached live_inbox.jsonl and in-process stream stdin)
-        ok, method, detail = self.worker_pool.send_live(target_iid, text, sender=sender)
+        ok, method, detail = self.worker_pool.send_live(target_iid, effective_text, sender=sender)
         if ok:
+            _persist_live_role_updates()
             self.event_bus.publish(
                 "worker.injected",
-                {"instance_id": target_iid, "method": method, "sender": sender, "instruction": text[:500]},
+                {
+                    "instance_id": target_iid,
+                    "method": method,
+                    "sender": sender,
+                    "instruction": effective_text[:500],
+                    "tier": clean_tier or old_tier,
+                    "added_domains": added_domains,
+                },
             )
-            return {"ok": True, "mode": "live_inject", "instance_id": target_iid, "method": method, "detail": detail}
+            return {
+                "ok": True,
+                "mode": "live_inject",
+                "instance_id": target_iid,
+                "method": method,
+                "detail": detail,
+                "tier": clean_tier or old_tier,
+                "added_domains": added_domains,
+            }
 
         # 2. Direct fallback to verified detached run directory strictly inside `<data_dir>/runs/<instance_id>/`
         runs_root = os.path.realpath(
@@ -3537,7 +3771,7 @@ class FulcrumKernel:
                 return {"ok": False, "error": "instance_not_found", "instance_id": target_iid}
 
             inbox_path = os.path.join(real_run_dir, INBOX_FILE)
-            payload = f"[Owner live injection ({sender})]:\n{text}"
+            payload = f"[Owner live injection ({sender})]:\n{effective_text}"
             try:
                 append_jsonl_line(
                     inbox_path,
@@ -3549,9 +3783,17 @@ class FulcrumKernel:
                         "source": "owner_inject",
                     },
                 )
+                _persist_live_role_updates()
                 self.event_bus.publish(
                     "worker.injected",
-                    {"instance_id": target_iid, "method": "live_inbox", "sender": sender, "instruction": text[:500]},
+                    {
+                        "instance_id": target_iid,
+                        "method": "live_inbox",
+                        "sender": sender,
+                        "instruction": effective_text[:500],
+                        "tier": clean_tier or old_tier,
+                        "added_domains": added_domains,
+                    },
                 )
                 return {
                     "ok": True,
@@ -3559,6 +3801,8 @@ class FulcrumKernel:
                     "instance_id": target_iid,
                     "method": "live_inbox",
                     "detail": inbox_path,
+                    "tier": clean_tier or old_tier,
+                    "added_domains": added_domains,
                 }
             except OSError as exc:
                 return {"ok": False, "error": str(exc), "instance_id": target_iid}

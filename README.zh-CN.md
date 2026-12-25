@@ -123,7 +123,7 @@ CLI 按 `--config`、`FULCRUM_CONFIG`、已有的 `./config.json`、`~/.fulcrum/
 | `python3 -m fulcrum status [--json]` | 查看动态池并发预算、已注册 Agent CLI、活跃动态实例、委托进度、网关与待决事项。 |
 | `python3 -m fulcrum agents list [--json]` | 列出所有已注册 `AgentCliAdapter` 适配器、二进制路径、网关协议与能力矩阵。 |
 | `python3 -m fulcrum agents probe [--agent <id>] [--timeout 15] [--json]` | 并发执行本机 Agent CLI 实时探活与登录态检查。 |
-| `python3 -m fulcrum worker spawn [--agent <id>] [--model <m>] [--effort <e>] [--profile <p>] [--worktree <策略>] [--repo <r>] [--branch <b>] [--keep-open] [--title <t>] (--prompt <p> \| --prompt-file <path>)` | 拉起动态 Worker CLI 实例（达到并发预算上限时自动排队）。 |
+| `python3 -m fulcrum worker spawn [--agent <id>] [--model <m>] [--effort <e>] [--profile <p>] [--role architect\|coding\|review\|research\|audit] [--tier t0\|t1\|t2] [--cr-scope full\|incremental] [--domain ...] [--require-check <命令>] [--worktree <策略>] [--repo <r>] [--branch <b>] [--keep-open] [--title <t>] (--prompt <p> \| --prompt-file <path>)` | 拉起动态 Worker CLI 实例，支持按角色分层 Prompt、分级治理与前置验收命令（达到并发预算上限时自动排队）。 |
 | `python3 -m fulcrum worker list [--all] [--agent <id>] [--status <s>] [--json]` | 查看动态实例列表（`instance_id`、`agent_id`、`model`、`status`、`keep_open`）。 |
 | `python3 -m fulcrum worker read <instance_id> [--since N] [--json]` | 读取实例状态、最近输出与增量流式事件。 |
 | `python3 -m fulcrum worker stop <instance_id> [--json]` | 安全停止运行中的动态实例并释放槽位。 |
@@ -133,7 +133,8 @@ CLI 按 `--config`、`FULCRUM_CONFIG`、已有的 `./config.json`、`~/.fulcrum/
 | `python3 -m fulcrum goal list [--json]` / `goal show <id>` | 查看委托列表或单个委托的完整工单、报告与决定详情。 |
 | `python3 -m fulcrum goal note <id> --text <说明>` | 向执行中或待答复的委托追加补充要求。 |
 | `python3 -m fulcrum goal pause <id>` / `goal resume <id>` | 暂停执行中的委托，或恢复已中断/失败的委托。 |
-| `python3 -m fulcrum dispatch --title <t> --prompt <p> [--agent ...] [--profile ...] [--role coding\|review\|research\|audit] [--tier t0\|t1\|t2] [--domain ...] [--worktree ...]` | 直接派发独立工单，支持按角色动态注入策略 Prompt、分级治理与领域微清单。 |
+| `python3 -m fulcrum dispatch --title <t> --prompt <p> [--agent ...] [--profile ...] [--role architect\|coding\|review\|research\|audit] [--tier t0\|t1\|t2] [--cr-scope full\|incremental] [--domain ...] [--require-check <命令>] [--worktree ...]` | 直接派发独立工单，支持按角色动态注入策略 Prompt、分级治理与领域微清单。 |
+| `python3 -m fulcrum prompts list [--json]` / `prompts preview [--profile ...] [--role ...] [--tier ...] [--cr-scope ...] [--domain ...] [--full] [--json]` | 查看角色/领域/分级目录，或在不拉起子进程的前提下 dry-run 预览实际装配出的分层 System Prompt。 |
 | `python3 -m fulcrum worktree --task-id <id> --repo <r> [--branch <b>]` / `worktree-clean --task-id <id> [--force]` | 为任务挂载或清理隔离的 Git 工作树。 |
 | `python3 -m fulcrum todo` / `decision log-l1\|ask-l2\|resolve-l2` / `gateway [auto\|<id>]` | 查看待决项、记录/签批决策，或探测/固定网关路由。 |
 | `python3 -m fulcrum automation list\|add\|run\|runs\|rm` | 管理标准库 5 字段 `cron`、`interval` 与签名 `webhook` 自动化规则（支持 0-Token `--precheck` 前置门控）。 |
@@ -209,7 +210,9 @@ python3 -m fulcrum worker release <instance_id>
 | `POST /api/instances/<id>/stop` | 停止运行中的动态实例。 |
 | `POST /api/instances/<id>/release` | 取消 `keep_open`、终止并释放该动态实例槽位。 |
 | `POST /api/instances/<id>/keep-open` | 切换空闲回收保护（`{"enabled": true\|false}`）。 |
-| `POST /api/dispatch` | 动态派发任务，支持 `title`、`prompt`，以及可选 `agent`、`model`、`effort`、`profile`、`worker_role`（`normal`\|`research`\|`coding`\|`review`\|`cr`\|`audit`\|自定义）、`exec_mode`（`auto`\|`read`\|`write`）、`tier`（`t0`\|`t1`\|`t2`）、`cr_round`、`max_cr_rounds`、`domains`、`base_ref`、`prior_review_summary`、`worktree`（`none`\|`inherit_goal`\|`new_child`\|`existing_path`）、`repo`、`branch`、`workspace`、`permission_mode`、`keep_open`、`callback_chief`、`session_scope`、`topic_key`、`topic_mode`、`exclusive_write`。 |
+| `POST /api/instances/<id>/inject` | 对运行中动态实例执行 0-Token 热注入，并支持同步热更新 `tier`、`domains` 与 `required_checks` 增量治理块。 |
+| `POST /api/dispatch` | 动态派发任务，支持 `title`、`prompt`，以及可选 `agent`、`model`、`effort`、`profile`、`worker_role`（`normal`\|`research`\|`architect`\|`coding`\|`review`\|`cr`\|`audit`\|自定义）、`exec_mode`（`auto`\|`read`\|`write`）、`tier`（`t0`\|`t1`\|`t2`）、`cr_round`、`max_cr_rounds`、`cr_scope`（`full`\|`incremental`）、`domains`、`base_ref`、`prior_review_summary`、`verification_evidence`、`required_checks`、`worktree`（`none`\|`inherit_goal`\|`new_child`\|`existing_path`）、`repo`、`branch`、`workspace`、`permission_mode`、`keep_open`、`callback_chief`、`session_scope`、`topic_key`、`topic_mode`、`exclusive_write`。 |
+| `GET /api/prompts` / `POST /api/prompts/preview` | 查询内置/自定义角色与领域微清单目录，或零副作用 dry-run 预览分层 Prompt 与权限边界。 |
 | `GET\|POST /api/automations`、`POST /api/automations/<id>/run`、`GET /api/automations/<id>/runs`、`DELETE /api/automations/<id>` | 创建、查看、手动运行、查日志与删除 Cron/Interval/Webhook 自动化规则。 |
 | `POST /api/webhooks/<id>` | 签名入站 Webhook 触发端点（校验 `X-Fulcrum-Token` 或 HMAC-SHA256 `X-Fulcrum-Signature`）。 |
 | `GET\|POST /api/items`、`POST /api/items/<id>` | 查询、创建与 CAS 乐观锁更新四态事项分流（`in_progress` / `waiting` / `needs_you` / `done`）。 |
@@ -271,7 +274,7 @@ python3 -m fulcrum serve
 | 真实 `ctx_tokens` 三态水位 | 统一提取 Claude/Codex/Gemini 真实 `ctx_tokens`：热缓存窗内支持 `hot_compact` 与温热 `HANDOFF_MEMO` 轮转；冷缓存窗外直接走 **0-Token** 本地 SQLite 冷轮转，绝不唤醒大模型做无效压缩。 |
 | 自动化、四态事项与 0-Token 交互 | 内置 5 字段 Cron、Interval、签名 Webhook 与 0-Token `--precheck` 门控；四态 `Items`（带 CAS 乐观锁）避免常规进度污染 `needs_you`；支持活进度卡原地编辑、5 段自包含 L2 卡片、`#N` 快捷秒批与 `/inject` / 回复进度卡热注入。 |
 | 可选 `SessionScope` 与 `TopicCoordinator` | 默认单主人闭环模式（`multi_identity_enabled: false`）直接拒绝非主人 `external_readonly` 外部会话（`multi_identity_disabled` / HTTP `403`）。显式开启后，`external_readonly` 强制收敛 `read_only` 并通过只读 `PreToolUse` Hook/流式强杀阻断写工具、包装/解释器命令与敏感目录读取，物理隔离主人 `HANDOFF_MEMO` 与私有斜杠命令（仅开放 `/agents` 与公开 `/topics`），硬拒绝改配置、热注入与代批 L2。`TopicCoordinator` 强制 `session_scope` 隔离与锁外探活，实现同作用域在途读复用（`subscribed_inflight` + 完工广播）、可选独占写锁（`write_locked`）与僵尸锁自愈。 |
-| 按角色分层 Prompt 与 CR 硬熔断 | `role_prompts.py` 按「通用底座 + 正交角色策略（`research`/`coding`/`review`/`audit`/自定义）+ 分级规则（`T0`/`T1`/`T2`）+ 领域微清单（`python`/`java`/`go`/`frontend`/`database`/`security`）」分层组装，缺省 100% 向后兼容，支持 `prompts.{roles,domains,tiers}` 扩展覆盖。硬拦截 `external_readonly` 提权为写角色，自动解析 CR 三态裁决（`LGTM` / `LGTM_WITH_NITS` / `REQUEST_CHANGES`），并在 `cr_round > max_cr_rounds` 时调度层硬熔断自动转 L2 `DecisionCenter`。 |
+| 按角色分层 Prompt 与 CR 硬熔断 | `role_prompts.py` 按「通用底座 + 正交角色策略（`research`/`architect`/`coding`/`review`/`audit`/自定义）+ 分级规则（`T0`/`T1`/`T2`）+ `cr_scope`（`full`/`incremental`）+ 领域微清单（`python`/`java`/`go`/`frontend`/`database`/`security`/`distributed`）」分层组装，缺省 100% 向后兼容，支持 `prompts.{roles,domains,tiers}` 扩展覆盖、`fulcrum prompts preview` 离线预览与运行中 Tier/Domain 增量热注入。硬拦截 `external_readonly` 提权为写角色，fail-closed 解析 Architect 两态（`READY_FOR_CODING` / `NEED_OWNER_DECISION`）与 CR 三态裁决（`LGTM` / `LGTM_WITH_NITS` / `REQUEST_CHANGES`），并在 `cr_round > max_cr_rounds` 时调度层硬熔断自动转 L2 `DecisionCenter`。详见 [角色分层 Prompt 使用与扩展指南](docs/ROLE_PROMPTS_GUIDE.zh-CN.md)。 |
 | 工作树、持久化与有界上下文 | 支持 `inherit_goal`、`new_child`、`existing_path`、`none` 四种工作树策略，带 GC 安全快照引用与跨批次无损回并。SQLite WAL 持久化全部状态，完整工单报告落盘至 `reports/<job_id>/report.md`（`0600`），长任务自动提供分级摘要。 |
 
 用户在助理对话中交代执行任务时，助理可直接创建持久化委托。每份委托默认最多连续规划 15 轮（`runtime.max_planning_turns`），达到上限时保留工件并暂停，核查恢复后授予新一轮预算。
@@ -308,7 +311,7 @@ python3 -m unittest discover -s tests -v
 
 全套 23 个测试模块覆盖 `AgentCliAdapter` SPI 与注册表（`test_cli_adapters.py`）、`WorkerPool` 并发预算/回收/`keep_open`（`test_worker_pool.py`）、Detached Runner 重连与双阈值看门狗（`test_detached_runner.py`）、真实 `ctx_tokens` 三态水位与 0-Token 冷轮转（`test_waterline.py`）、Cron/Webhook/`--precheck` 与四态 `Items`（`test_automations.py`）、活进度卡/5 段 L2 卡/`#N` 秒批/热注入（`test_interactive_ux.py`）、`SessionScope` 隔离与 `TopicCoordinator`（`test_topic_coordinator.py`）、按角色分层 Prompt/Tier 分级/领域微清单与 CR 硬熔断（`test_role_prompts.py`）、动态派发/工作树策略/任务级非阻塞 Gate（`test_dynamic_dispatch.py`）、委托全链路（`test_goal_workflow.py`）、网关容灾（`test_gateway.py`）、Web API（`test_web_api.py`）、并发锁与回归保护（`test_review_regressions.py`），以及模拟 Claude、Codex、Gemini 和第三方自定义 CLI 真实子进程的端到端测试（`test_end_to_end_scenarios.py`）。本机已安装 Claude Code 时，`test_claude_permissions.py` 还会通过回环端点验证原生权限与 Hook 拒绝恢复，全程无需付费模型调用。
 
-当前实现面向单工作站，已内置 Cron/Interval/签名 Webhook 自动化，Web、微信与飞书共享同一内核。多工作站节点联邦协同属于后续规划。详见 [架构说明（英文）](docs/ARCHITECTURE.md) 与 [助理内核设计与能力盘点](docs/ASSISTANT_KERNEL.zh-CN.md)。
+当前实现面向单工作站，已内置 Cron/Interval/签名 Webhook 自动化，Web、微信与飞书共享同一内核。多工作站节点联邦协同属于后续规划。详见 [架构说明（英文）](docs/ARCHITECTURE.md)、[角色分层 Prompt 使用与扩展指南](docs/ROLE_PROMPTS_GUIDE.zh-CN.md) 与 [助理内核设计与能力盘点](docs/ASSISTANT_KERNEL.zh-CN.md)。
 
 ## 许可证
 

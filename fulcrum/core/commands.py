@@ -133,10 +133,17 @@ def format_fleet_markdown(kernel: Any) -> str:
             if wrole in ("review", "cr"):
                 cr_r = int(inst.get("cr_round") or 1)
                 cr_m = int(inst.get("max_cr_rounds") or 0)
+                cr_sc = str(inst.get("cr_scope") or "").strip().lower()
                 cr_str = f"CR {cr_r}/{cr_m}" if cr_m else f"CR {cr_r}"
+                if cr_sc == "incremental":
+                    cr_str += " inc"
                 role_tags.append(f"{wtier} {cr_str}".strip())
                 if inst.get("cr_verdict"):
                     role_tags.append(f"verdict={inst['cr_verdict']}")
+            elif wrole == "architect":
+                role_tags.append(f"architect/{wtier}" if wtier else "architect")
+                if inst.get("architect_status"):
+                    role_tags.append(f"status={inst['architect_status']}")
             elif wrole:
                 role_tags.append(f"{wrole}/{wtier}" if wtier else wrole)
             elif wtier:

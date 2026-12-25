@@ -1054,6 +1054,25 @@ def config_from_dict(path: str, user_raw: Dict[str, Any], *, prepare_dirs: bool 
         explicit_profiles=explicit_profiles,
     )
     prompts_cfg = PromptsConfig.from_dict(merged.get("prompts"))
+    from fulcrum.core.role_prompts import validate_profile_role_fields
+
+    for pid, prof in profiles.items():
+        if prof.worker_role or prof.exec_mode or prof.tier or prof.domains:
+            try:
+                validated = validate_profile_role_fields(
+                    worker_role=prof.worker_role,
+                    exec_mode=prof.exec_mode,
+                    tier=prof.tier,
+                    domains=prof.domains,
+                    permission_mode=prof.permission_mode,
+                    prompts_config=prompts_cfg,
+                )
+            except ValueError as exc:
+                raise ValueError(f"Invalid profile `{pid}` role configuration: {exc}") from exc
+            prof.worker_role = validated["worker_role"]
+            prof.exec_mode = validated["exec_mode"]
+            prof.tier = validated["tier"]
+            prof.domains = validated["domains"]
 
     return FulcrumConfig(
         config_path=path,

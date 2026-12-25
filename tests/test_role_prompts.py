@@ -16,20 +16,28 @@ import urllib.error
 import urllib.request
 
 from fulcrum.adapters.web import WebCockpitAdapter
-from fulcrum.config import PromptsConfig, load_config, write_json_secure
+from fulcrum.config import PromptsConfig, config_from_dict, load_config, write_json_secure
 from fulcrum.core.config_changes import prepare_changes
 from fulcrum.core.orchestrator import FulcrumKernel
 from fulcrum.core.role_prompts import (
     DOMAIN_MICRO_CHECKLISTS,
+    READONLY_ROLES,
     TIER_DEFAULTS,
     agent_supports_command_execution,
     compose_role_prompt_section,
+    describe_role_prompts_catalog,
+    format_architect_callback_guidance,
     format_cr_verdict_callback_guidance,
+    format_live_role_delta_block,
+    format_required_checks_prompt_block,
     format_review_task_data_block,
+    normalize_cr_scope,
     normalize_domains,
     normalize_tier,
     normalize_worker_role,
+    parse_architect_status,
     parse_cr_verdict,
+    preview_role_prompt,
     render_worker_system_prompt,
     resolve_effective_execution,
     resolve_max_cr_rounds,
@@ -91,6 +99,10 @@ elif "EMIT_LGTM_NITS" in prompt:
     reply = "### 最终裁决：LGTM_WITH_NITS（阻塞项 0 / 非阻塞 Nit 2 / Pre-existing 0）\\n\\n仅含轻微命名建议，不阻塞合入。"
 elif "EMIT_REQUEST_CHANGES" in prompt:
     reply = "### 最终裁决：REQUEST_CHANGES（阻塞项 1 / 非阻塞 Nit 0）\\n\\n[P0 | deadlock] core.py:12 锁序反转。"
+elif "EMIT_ARCH_READY" in prompt:
+    reply = "### 决策状态：READY_FOR_CODING\\n\\n《核心结论与待确认假设卡》：SSOT 收口在 store.py，零阻塞假设。"
+elif "EMIT_ARCH_NEED_OWNER" in prompt:
+    reply = "### 决策状态：NEED_OWNER_DECISION\\n\\n1. 需确认是否兼容 v1 旧协议字段（默认推荐：兼容）。"
 else:
     reply = "ok-completed"
 
@@ -188,8 +200,11 @@ class RolePromptsUnitTest(unittest.TestCase):
         self.assertNotIn("编码工程标准", sec)
 
     def test_domain_micro_checklists_and_aliases(self):
-        doms = normalize_domains(["python", "db-tx, security-auth", "java-concurrency", "go", "frontend", "python"], strict=True)
-        self.assertEqual(doms, ["python", "database", "security", "java", "go", "frontend"])
+        doms = normalize_domains(
+            ["python", "db-tx, security-auth", "java-concurrency", "go", "frontend", "distributed-consistency", "python"],
+            strict=True,
+        )
+        self.assertEqual(doms, ["python", "database", "security", "java", "go", "frontend", "distributed"])
         sec = compose_role_prompt_section(worker_role="coding", domains=doms)
         for key in DOMAIN_MICRO_CHECKLISTS:
             self.assertIn(f"[Domain: {key}]", sec)
@@ -286,7 +301,165 @@ class RolePromptsUnitTest(unittest.TestCase):
         private_path_re = re.compile(r"/(?:Users|home)/[A-Za-z0-9._-]+|C:\\\\Users\\\\")
         self.assertEqual(private_path_re.findall(text), [])
         # Ensure all built-in domain checklists remain generic open-source engineering standards.
-        self.assertEqual(set(DOMAIN_MICRO_CHECKLISTS.keys()), {"python", "java", "go", "frontend", "database", "security"})
+        self.assertEqual(
+            set(DOMAIN_MICRO_CHECKLISTS.keys()),
+            {"python", "java", "go", "frontend", "database", "security", "distributed"},
+        )
+
+    def test_architect_role_prompt_tiers_readonly_and_status_parser(self):
+        self.assertIn("architect", READONLY_ROLES)
+        with self.assertRaises(ValueError):
+            resolve_effective_execution(worker_role="architect", exec_mode="write", strict=True)
+
+        plan_owner = resolve_effective_execution(worker_role="architect", tier="t2", strict=True)
+        self.assertFalse(plan_owner["blocked"])
+        self.assertEqual(plan_owner["strategy"], "architect")
+        self.assertEqual(plan_owner["exec_mode"], "read")
+        self.assertTrue(plan_owner["force_read_only"])
+
+        plan_ext = resolve_effective_execution(worker_role="architect", session_scope="external_readonly", strict=True)
+        self.assertFalse(plan_ext["blocked"])
+        self.assertTrue(plan_ext["force_read_only"])
+
+        t0 = compose_role_prompt_section(worker_role="architect", tier="t0")
+        t1 = compose_role_prompt_section(worker_role="architect", tier="t1")
+        t2 = compose_role_prompt_section(worker_role="architect", tier="t2")
+        self.assertIn("<= 10 行 / <= 400 字", t0)
+        self.assertIn("<= 1,500 字", t1)
+        self.assertIn("<= 4,500 字", t2)
+        self.assertIn("核心结论与待确认假设卡", t2)
+        self.assertIn("READY_FOR_CODING", t1)
+        self.assertIn("NEED_OWNER_DECISION", t1)
+
+        # Status parser: anchored, ignores mid-sentence prose, fails closed on conflicts
+        rep_ready = "规则说明：若阻塞则写 决策状态：NEED_OWNER_DECISION。\n\n### 决策状态：READY_FOR_CODING\n"
+        st_ready = parse_architect_status(rep_ready)
+        self.assertEqual(st_ready["status"], "READY_FOR_CODING")
+        self.assertIn("READY_FOR_CODING", format_architect_callback_guidance(st_ready, tier="t1"))
+
+        rep_need = "**Architect Status**: NEEDS-OWNER-DECISION\n1. Choose default behavior."
+        st_need = parse_architect_status(rep_need)
+        self.assertEqual(st_need["status"], "NEED_OWNER_DECISION")
+        self.assertIn("严禁直接派发改码", format_architect_callback_guidance(st_need, tier="t2"))
+
+        rep_conflict = "### 决策状态：READY_FOR_CODING\n\nNEED_OWNER_DECISION\n"
+        st_conf = parse_architect_status(rep_conflict)
+        self.assertEqual(st_conf["status"], "UNKNOWN")
+        self.assertIn("cross_tier_architect_status_conflict", st_conf["conflict_reason"])
+        self.assertIn("严禁自动进入编码", format_architect_callback_guidance(st_conf, tier="t1"))
+
+    def test_incremental_cr_scope_coding_triage_handoff_required_checks_and_live_delta(self):
+        self.assertEqual(normalize_cr_scope("", strict=True), "full")
+        self.assertEqual(normalize_cr_scope("incremental", strict=True), "incremental")
+        with self.assertRaises(ValueError):
+            normalize_cr_scope("partial", strict=True)
+
+        inc = compose_role_prompt_section(
+            worker_role="review",
+            tier="t1",
+            cr_round=2,
+            cr_scope="incremental",
+            base_ref="abc1234",
+            can_run_commands=False,
+        )
+        self.assertIn("独立增量 Code Review 标准", inc)
+        self.assertIn("`abc1234..HEAD`", inc)
+        self.assertIn("外部上线前置门禁提示", inc)
+        self.assertIn("无 Bash 只读沙箱", inc)
+        self.assertNotIn("五刀正交审查框架", inc)
+
+        coding = compose_role_prompt_section(worker_role="coding", tier="t1")
+        self.assertIn("有则改之、无则加勉，坚守底线", coding)
+        self.assertIn("免双跑全量构建", coding)
+        self.assertIn("Next-Step Handoff", coding)
+
+        chk = format_required_checks_prompt_block(["pytest -q", "ruff check .", "pytest -q"])
+        self.assertIn("[Required Acceptance Checks", chk)
+        self.assertIn("1. `pytest -q`", chk)
+        self.assertIn("2. `ruff check .`", chk)
+        self.assertEqual(format_required_checks_prompt_block([]), "")
+
+        delta = format_live_role_delta_block(
+            worker_role="coding",
+            exec_mode="write",
+            old_tier="t1",
+            new_tier="t2",
+            added_domains=["distributed"],
+            required_checks=["python3 -m unittest"],
+        )
+        self.assertIn("[Live Governance Update", delta)
+        self.assertIn("Updated Coding Tier Policy (T2)", delta)
+        self.assertIn("[Domain: distributed]", delta)
+        self.assertIn("python3 -m unittest", delta)
+
+    def test_hardening_parse_cr_verdict_cross_tier_and_uncounted_blocking_findings(self):
+        # 1) Strict heading LGTM contradicted by standalone REQUEST_CHANGES line -> UNKNOWN
+        r_cross = "### 最终裁决：LGTM\n\nREQUEST_CHANGES\n"
+        p_cross = parse_cr_verdict(r_cross)
+        self.assertEqual(p_cross["verdict"], "UNKNOWN")
+        self.assertIn("cross_tier_verdict_conflict", p_cross["conflict_reason"])
+
+        # 2) LGTM without count (or count 0) but containing concrete [P0 | ...] finding -> UNKNOWN
+        r_p0 = (
+            "### 最终裁决：LGTM\n\n"
+            "### BLOCKING 缺陷清单\n"
+            "- [P0 | deadlock] core.py:42 AB-BA lock inversion\n"
+        )
+        p_p0 = parse_cr_verdict(r_p0)
+        self.assertEqual(p_p0["verdict"], "UNKNOWN")
+        self.assertIn("verdict_blocking_findings_conflict", p_p0["conflict_reason"])
+
+        # 3) LGTM_WITH_NITS with [P1 | ...] inside BLOCKING section -> UNKNOWN
+        r_p1 = (
+            "### 最终裁决：LGTM_WITH_NITS（阻塞项 0 / 非阻塞 Nit 1）\n\n"
+            "### BLOCKING 缺陷清单\n"
+            "- [P1 | contract] api.py:18 swallows timeout error\n"
+        )
+        p_p1 = parse_cr_verdict(r_p1)
+        self.assertEqual(p_p1["verdict"], "UNKNOWN")
+        self.assertIn("verdict_blocking_findings_conflict", p_p1["conflict_reason"])
+
+        # 4) Clean LGTM_WITH_NITS with only Nit & Pre-existing stays LGTM_WITH_NITS
+        r_clean = (
+            "### 最终裁决：LGTM_WITH_NITS（阻塞项 0 / 非阻塞 Nit 1 / Pre-existing 1）\n\n"
+            "### NON-BLOCKING 附注\n"
+            "- [Nit] helper.py:9 rename variable\n"
+            "- [Pre-existing] legacy.py:30 old warning\n"
+        )
+        p_clean = parse_cr_verdict(r_clean)
+        self.assertEqual(p_clean["verdict"], "LGTM_WITH_NITS")
+        self.assertEqual(p_clean["conflict_reason"], "")
+
+    def test_hardening_config_from_dict_validates_profile_role_tier_and_combinations(self):
+        # Valid profiles normalize aliases cleanly
+        cfg = config_from_dict(
+            "/tmp/fake-config.json",
+            {
+                "profiles": {
+                    "arch": {"agent": "claude", "worker_role": "architect", "tier": "T2", "domains": ["distributed-consistency"]},
+                    "rev": {"agent": "codex", "worker_role": "cr", "tier": "t1", "domains": ["db-tx"]},
+                }
+            },
+        )
+        self.assertEqual(cfg.profiles["arch"].worker_role, "architect")
+        self.assertEqual(cfg.profiles["arch"].tier, "t2")
+        self.assertEqual(cfg.profiles["arch"].domains, ["distributed"])
+        self.assertEqual(cfg.profiles["rev"].worker_role, "review")
+        self.assertEqual(cfg.profiles["rev"].domains, ["database"])
+
+        # Invalid profile role / tier / domain / permission combinations fail fast at config load time
+        bad_profiles = [
+            {"bad_role": {"worker_role": "unknown_role"}},
+            {"bad_tier": {"worker_role": "coding", "tier": "t9"}},
+            {"bad_domain": {"worker_role": "coding", "domains": ["nonexistent_domain"]}},
+            {"bad_arch_write": {"worker_role": "architect", "exec_mode": "write"}},
+            {"bad_rev_write": {"worker_role": "review", "exec_mode": "write"}},
+            {"bad_code_read": {"worker_role": "coding", "exec_mode": "read"}},
+            {"bad_code_perm": {"worker_role": "coding", "permission_mode": "read_only"}},
+        ]
+        for profs in bad_profiles:
+            with self.assertRaises(ValueError, msg=f"Expected ValueError for profiles={profs!r}"):
+                config_from_dict("/tmp/fake-config.json", {"profiles": profs})
 
 
 class RolePromptsKernelIntegrationTest(unittest.TestCase):
@@ -1167,6 +1340,237 @@ class RolePromptsKernelIntegrationTest(unittest.TestCase):
         self.assertIn("[SessionScope: external_readonly]", sp)
         self.assertNotIn("只读调研与证据核查约定", sp)
         self.assertNotIn("编码工程标准", sp)
+
+    def test_architect_dispatch_detached_recovery_and_sqlite_migration(self):
+        # 1) Live dispatch of architect worker enforces read_only CLI flags, parses status, and notifies Chief
+        captured_callbacks = []
+        orig_submit = self.kernel.submit_to_seat
+        self.kernel._started = True
+        self.kernel.submit_to_seat = lambda **kw: captured_callbacks.append(kw)
+        try:
+            res = self.kernel.dispatch_dynamic(
+                title="Design Distributed Cache",
+                prompt="EMIT_ARCH_READY design contract",
+                worker_role="architect",
+                tier="t2",
+                domains=["distributed-consistency"],
+                callback_chief=True,
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["worker_role"], "architect")
+            self.assertEqual(res["exec_mode"], "read")
+            self.assertTrue(
+                _wait_until(
+                    lambda: (self.kernel.store.get_session(res["task_id"]).architect_status == "READY_FOR_CODING")
+                )
+            )
+        finally:
+            self.kernel.submit_to_seat = orig_submit
+            self.kernel._started = False
+
+        call = self._read_cli_calls()[-1]
+        self.assertIn("独立架构设计与方案收敛标准", call["system_prompt"])
+        self.assertIn("[Domain: distributed]", call["system_prompt"])
+        self.assertIn("--disallowedTools", call["args"])
+        self.assertEqual(len(captured_callbacks), 1)
+        self.assertIn("READY_FOR_CODING", captured_callbacks[0]["prompt"])
+        self.assertIn("核心结论与待确认假设卡", captured_callbacks[0]["prompt"])
+
+        # 2) Detached recovery parses NEED_OWNER_DECISION and injects architect callback guidance
+        tid = "detached-arch-rec-1"
+        rec = SessionRecord(
+            task_id=tid,
+            seat_id="architect",
+            seat_name="Worker (architect)",
+            session_id="sid-arch-1",
+            title="Offline Arch",
+            source_adapter="web",
+            channel_id="web:chief",
+            status="running",
+            conversational=False,
+            callback_chief=True,
+            instance_id="wrk_arch_1",
+            agent_id="claude",
+            worker_role="architect",
+            exec_mode="read",
+            tier="t1",
+        )
+        self.kernel.store.upsert_session(rec)
+        captured_callbacks.clear()
+        self.kernel._started = True
+        self.kernel.submit_to_seat = lambda **kw: captured_callbacks.append(kw)
+        try:
+            self.kernel._apply_detached_completion(
+                instance_id="wrk_arch_1",
+                task_id=tid,
+                agent_id="claude",
+                status="done",
+                text="### 决策状态：NEED_OWNER_DECISION\n\n1. Choose retention window.",
+                is_error=False,
+                session_id="sid-arch-1",
+                turn_count=1,
+                usage={},
+                spec={},
+            )
+        finally:
+            self.kernel.submit_to_seat = orig_submit
+            self.kernel._started = False
+
+        loaded = self.kernel.store.get_session(tid)
+        self.assertIsNotNone(loaded)
+        self.assertEqual(loaded.architect_status, "NEED_OWNER_DECISION")
+        self.assertEqual(len(captured_callbacks), 1)
+        self.assertIn("严禁直接派发改码", captured_callbacks[0]["prompt"])
+
+    def test_prompts_catalog_preview_api_cli_and_live_inject_delta(self):
+        # 1) Direct kernel describe_prompts & preview_prompt
+        cat = self.kernel.describe_prompts()
+        self.assertIn("architect", cat["builtin_roles"])
+        self.assertIn("distributed", cat["builtin_domains"])
+        self.assertEqual(cat["cr_scopes"], ["full", "incremental"])
+
+        prev = self.kernel.preview_prompt(
+            worker_role="review",
+            tier="t1",
+            cr_round=2,
+            cr_scope="incremental",
+            base_ref="origin/main",
+            domains=["security-auth"],
+            required_checks=["python3 -m unittest"],
+        )
+        self.assertTrue(prev["ok"])
+        self.assertEqual(prev["resolved"]["cr_scope"], "incremental")
+        self.assertEqual(prev["resolved"]["domains"], ["security"])
+        self.assertIn("独立增量 Code Review 标准", prev["role_prompt_section"])
+        self.assertIn("python3 -m unittest", prev["task_data_blocks"]["required_checks_block"])
+
+        # Blocked external_readonly write preview returns blocked=True cleanly
+        prev_blk = self.kernel.preview_prompt(
+            worker_role="coding",
+            session_scope="external_readonly",
+        )
+        self.assertFalse(prev_blk["ok"])
+        self.assertTrue(prev_blk["blocked"])
+        self.assertEqual(prev_blk["error"], "readonly_scope_cannot_write")
+
+        # 2) Web API: GET /api/prompts, POST /api/prompts/preview, POST /api/instances/<id>/inject
+        web = WebCockpitAdapter(self.kernel, {"host": "127.0.0.1", "port": 0, "auth_token": ""})
+        web.start(self.kernel.handle_inbound)
+        try:
+            port = web._httpd.server_address[1]
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/prompts", timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                api_cat = json.loads(resp.read().decode("utf-8"))
+                self.assertIn("architect", api_cat["builtin_roles"])
+                self.assertIn("reviewer", api_cat["profiles"])
+
+            req_prev = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/prompts/preview",
+                data=json.dumps({
+                    "profile": "reviewer",
+                    "cr_round": 2,
+                    "cr_scope": "incremental",
+                    "base_ref": "abc1234",
+                    "required_checks": ["pytest -q"],
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_prev, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                api_prev = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(api_prev["ok"])
+                self.assertEqual(api_prev["resolved"]["cr_scope"], "incremental")
+                self.assertIn("`abc1234..HEAD`", api_prev["role_prompt_section"])
+
+            # Live inject delta on an active detached run directory
+            iid = "wrk_live_delta_1"
+            run_dir = Path(self.cfg.runs_dir) / iid
+            run_dir.mkdir(parents=True, exist_ok=True)
+            (run_dir / "meta.json").write_text(json.dumps({"status": "running", "consumed": False}), encoding="utf-8")
+            rec = SessionRecord(
+                task_id="task-live-delta-1",
+                seat_id="coding",
+                seat_name="Worker (coding)",
+                session_id="sid-ld-1",
+                title="Live Delta Task",
+                status="running",
+                conversational=False,
+                instance_id=iid,
+                agent_id="claude",
+                worker_role="coding",
+                exec_mode="write",
+                tier="t1",
+                domains=["python"],
+            )
+            self.kernel.store.upsert_session(rec)
+
+            req_inj = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/instances/{iid}/inject",
+                data=json.dumps({
+                    "instruction": "Focus on lock ordering.",
+                    "tier": "t2",
+                    "domains": ["distributed-consistency"],
+                    "required_checks": ["python3 -m unittest"],
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_inj, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                inj_res = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(inj_res["ok"])
+                self.assertEqual(inj_res["tier"], "t2")
+                self.assertEqual(inj_res["added_domains"], ["distributed"])
+
+            inbox_text = (run_dir / "live_inbox.jsonl").read_text(encoding="utf-8")
+            self.assertIn("[Live Governance Update", inbox_text)
+            self.assertIn("Updated Coding Tier Policy (T2)", inbox_text)
+            self.assertIn("[Domain: distributed]", inbox_text)
+            self.assertIn("Focus on lock ordering.", inbox_text)
+            reloaded = self.kernel.store.get_session("task-live-delta-1")
+            self.assertEqual(reloaded.tier, "t2")
+            self.assertEqual(reloaded.domains, ["python", "distributed"])
+
+            # external_readonly MUST be rejected with 403 on inject endpoint
+            req_ro = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/instances/{iid}/inject",
+                data=json.dumps({"instruction": "bad", "session_scope": "external_readonly"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req_ro, timeout=5)
+            self.assertEqual(ctx.exception.code, 403)
+        finally:
+            web.stop()
+
+        # 3) CLI offline smoke: fulcrum prompts list & preview --json
+        proc_list = subprocess.run(
+            ["python3", "-m", "fulcrum", "--config", str(self.cfg_path), "prompts", "list", "--json"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        cli_cat = json.loads(proc_list.stdout)
+        self.assertIn("architect", cli_cat["builtin_roles"])
+
+        proc_prev = subprocess.run(
+            [
+                "python3", "-m", "fulcrum", "--config", str(self.cfg_path),
+                "prompts", "preview",
+                "--role", "architect", "--tier", "t0", "--domain", "distributed",
+                "--require-check", "pytest -q", "--json",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        cli_prev = json.loads(proc_prev.stdout)
+        self.assertTrue(cli_prev["ok"])
+        self.assertEqual(cli_prev["resolved"]["worker_role"], "architect")
+        self.assertEqual(cli_prev["resolved"]["tier"], "t0")
+        self.assertIn("pytest -q", cli_prev["task_data_blocks"]["required_checks_block"])
 
 
 

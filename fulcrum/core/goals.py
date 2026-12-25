@@ -18,9 +18,12 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from fulcrum.core.config_changes import PROTOCOL, config_document, public_value
 from fulcrum.core.role_prompts import (
+    ARCHITECT_ROLES,
     READONLY_ROLES,
     REVIEW_ROLES,
+    format_required_checks_prompt_block,
     format_review_task_data_block,
+    parse_architect_status,
     parse_cr_verdict,
 )
 from fulcrum.core.types import OutboundMessage, new_id
@@ -252,10 +255,16 @@ class GoalEngine:
                 if not current or current.get("status") != "running":
                     continue
                 current.update(status="failed" if failed else "done", result=text)
-                if not failed and str(current.get("worker_role") or "").strip().lower() in REVIEW_ROLES:
-                    verdict_info = parse_cr_verdict(text)
-                    current["cr_verdict"] = verdict_info["verdict"]
-                    current["cr_verdict_detail"] = verdict_info
+                if not failed:
+                    role_l = str(current.get("worker_role") or "").strip().lower()
+                    if role_l in REVIEW_ROLES:
+                        verdict_info = parse_cr_verdict(text)
+                        current["cr_verdict"] = verdict_info["verdict"]
+                        current["cr_verdict_detail"] = verdict_info
+                    elif role_l in ARCHITECT_ROLES:
+                        arch_info = parse_architect_status(text)
+                        current["architect_status"] = arch_info["status"]
+                        current["architect_status_detail"] = arch_info
                 if report_path:
                     current["report_path"] = report_path
                     current.update(_compact_task_for_context(current, char_limit=_RECENT_REPORT_CHAR_LIMIT))
@@ -811,10 +820,12 @@ class GoalEngine:
                         tier=str(job.get("tier") or ""),
                         cr_round=job.get("cr_round", 1),
                         max_cr_rounds=job.get("max_cr_rounds"),
+                        cr_scope=str(job.get("cr_scope") or ""),
                         domains=job.get("domains") or None,
                         base_ref=str(job.get("base_ref") or ""),
                         prior_review_summary=str(job.get("prior_review_summary") or ""),
                         verification_evidence=str(job.get("verification_evidence") or ""),
+                        required_checks=goal.get("required_checks") or None,
                         has_repo=bool(job.get("repo")),
                     )
                 except (ValueError, PermissionError) as exc:
@@ -858,6 +869,7 @@ class GoalEngine:
                     prompt += f"\nOwner gate decision for this task: {job['gate_resolution']}"
                 if goal.get("required_checks"):
                     prompt += "\nOwner acceptance commands: " + json.dumps(goal["required_checks"], ensure_ascii=False)
+                    prompt += format_required_checks_prompt_block(goal["required_checks"])
                 if goal.get("notes"):
                     prompt += "\nOwner updates: " + json.dumps(goal["notes"], ensure_ascii=False)
                 answers = [d for d in goal["decisions"] if d["status"] == "resolved"]
@@ -866,6 +878,7 @@ class GoalEngine:
                 if spec["worker_role"] in REVIEW_ROLES:
                     review_block = format_review_task_data_block(
                         cr_round=spec["cr_round"],
+                        cr_scope=str(spec.get("cr_scope") or ""),
                         base_ref=str(spec.get("base_ref") or ""),
                         prior_review_summary=str(spec.get("prior_review_summary") or ""),
                         verification_evidence=str(spec.get("verification_evidence") or ""),
@@ -934,10 +947,16 @@ class GoalEngine:
                     if not current or current["status"] != "running":
                         return
                     current.update(status="failed" if failed else "done", result=text)
-                    if not failed and str(current.get("worker_role") or "").strip().lower() in REVIEW_ROLES:
-                        verdict_info = parse_cr_verdict(text)
-                        current["cr_verdict"] = verdict_info["verdict"]
-                        current["cr_verdict_detail"] = verdict_info
+                    if not failed:
+                        role_l = str(current.get("worker_role") or "").strip().lower()
+                        if role_l in REVIEW_ROLES:
+                            verdict_info = parse_cr_verdict(text)
+                            current["cr_verdict"] = verdict_info["verdict"]
+                            current["cr_verdict_detail"] = verdict_info
+                        elif role_l in ARCHITECT_ROLES:
+                            arch_info = parse_architect_status(text)
+                            current["architect_status"] = arch_info["status"]
+                            current["architect_status_detail"] = arch_info
                     if not failed and current.get("integrates"):
                         source = next((j for j in latest["tasks"] if j["id"] == current["integrates"]), None)
                         if source:
@@ -997,6 +1016,11 @@ class GoalEngine:
                 (spec or {}).get("max_cr_rounds", 0)
                 if (spec or {}).get("worker_role", "") in REVIEW_ROLES
                 else 0
+            ),
+            cr_scope=(
+                (spec or {}).get("cr_scope", "")
+                if (spec or {}).get("worker_role", "") in REVIEW_ROLES
+                else ""
             ),
             domains=(spec or {}).get("domains") or [],
         )
@@ -1389,6 +1413,7 @@ class GoalEngine:
                 raw_tier = str(task.get("tier") or "").strip()
                 raw_cr_round = 1 if task.get("cr_round") is None else task.get("cr_round")
                 raw_max_cr = task.get("max_cr_rounds")
+                raw_cr_scope = str(task.get("cr_scope") or "").strip()
                 raw_dom_val = task.get("domains") if "domains" in task else task.get("focus")
                 if raw_dom_val is None:
                     raw_domains: List[str] = []
@@ -1416,6 +1441,7 @@ class GoalEngine:
                     tier=raw_tier,
                     cr_round=raw_cr_round,
                     max_cr_rounds=raw_max_cr,
+                    cr_scope=raw_cr_scope,
                     domains=raw_domains,
                     base_ref=raw_base_ref,
                     prior_review_summary=raw_prior,
@@ -1444,6 +1470,7 @@ class GoalEngine:
                     tier=resolved_spec["tier"],
                     cr_round=resolved_spec["cr_round"],
                     max_cr_rounds=raw_max_cr,
+                    cr_scope=resolved_spec["cr_scope"] if resolved_spec["worker_role"] in REVIEW_ROLES else "",
                     domains=list(resolved_spec["domains"]),
                     base_ref=resolved_spec["base_ref"],
                     prior_review_summary=resolved_spec["prior_review_summary"],

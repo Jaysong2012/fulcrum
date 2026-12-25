@@ -380,6 +380,9 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                 }
             )
             return
+        if path == "/api/prompts":
+            self._send_json(k.describe_prompts())
+            return
 
         self._send_json({"error": "not_found"}, HTTPStatus.NOT_FOUND)
 
@@ -527,6 +530,13 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                     req_domains = []
                 else:
                     raise ValueError("domains must be a list of strings or a comma-separated string")
+                raw_checks = body.get("required_checks")
+                if raw_checks is None:
+                    req_checks: List[str] = []
+                elif isinstance(raw_checks, list) and all(isinstance(c, str) for c in raw_checks):
+                    req_checks = [c.strip() for c in raw_checks if c.strip()]
+                else:
+                    raise ValueError("required_checks must be a list of strings")
                 raw_cr_round = 1 if body.get("cr_round") is None else body.get("cr_round")
                 res = k.dispatch_worker_task(
                     worker=raw_worker or "auto",
@@ -557,13 +567,120 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                     tier=_opt_str("tier"),
                     cr_round=raw_cr_round,
                     max_cr_rounds=body.get("max_cr_rounds"),
+                    cr_scope=_opt_str("cr_scope"),
                     domains=req_domains,
                     base_ref=_opt_str("base_ref"),
                     prior_review_summary=_opt_str("prior_review_summary"),
                     verification_evidence=_opt_str("verification_evidence"),
+                    required_checks=req_checks,
                     allow_zero_static_workers=not bool(getattr(k.config, "solo_mode", False)),
                 )
                 self._send_json(res)
+                return
+
+            if path == "/api/prompts/preview":
+                req_scope = normalize_session_scope(str(body.get("session_scope") or "owner"))
+                if req_scope == "external_readonly" and not k.is_multi_identity_enabled():
+                    self._send_json({"error": "multi_identity_disabled"}, HTTPStatus.FORBIDDEN)
+                    return
+
+                def _opt_pstr(key: str) -> str:
+                    val = body.get(key)
+                    if val is None:
+                        return ""
+                    if not isinstance(val, str):
+                        raise ValueError(f"{key} must be a string")
+                    return val.strip()
+
+                raw_role = _opt_pstr("worker_role") if body.get("worker_role") is not None else _opt_pstr("role")
+                raw_domains = body.get("domains") if body.get("domains") is not None else body.get("focus")
+                if isinstance(raw_domains, str):
+                    req_domains = [p.strip() for p in raw_domains.split(",") if p.strip()]
+                elif isinstance(raw_domains, list) and all(isinstance(d, str) for d in raw_domains):
+                    req_domains = [d.strip() for d in raw_domains if d.strip()]
+                elif raw_domains is None:
+                    req_domains = []
+                else:
+                    raise ValueError("domains must be a list of strings or a comma-separated string")
+                raw_checks = body.get("required_checks")
+                if raw_checks is None:
+                    req_checks = []
+                elif isinstance(raw_checks, list) and all(isinstance(c, str) for c in raw_checks):
+                    req_checks = [c.strip() for c in raw_checks if c.strip()]
+                else:
+                    raise ValueError("required_checks must be a list of strings")
+                raw_cr_round = 1 if body.get("cr_round") is None else body.get("cr_round")
+                res = k.preview_prompt(
+                    worker=_opt_pstr("worker") or "auto",
+                    agent=_opt_pstr("agent"),
+                    model=_opt_pstr("model"),
+                    effort=_opt_pstr("effort"),
+                    profile=_opt_pstr("profile"),
+                    workspace=_opt_pstr("workspace"),
+                    permission_mode=_opt_pstr("permission_mode"),
+                    system_prompt=_opt_pstr("system_prompt"),
+                    session_scope=req_scope,
+                    worker_role=raw_role,
+                    exec_mode=_opt_pstr("exec_mode"),
+                    tier=_opt_pstr("tier"),
+                    cr_round=raw_cr_round,
+                    max_cr_rounds=body.get("max_cr_rounds"),
+                    cr_scope=_opt_pstr("cr_scope"),
+                    domains=req_domains,
+                    base_ref=_opt_pstr("base_ref"),
+                    prior_review_summary=_opt_pstr("prior_review_summary"),
+                    verification_evidence=_opt_pstr("verification_evidence"),
+                    required_checks=req_checks,
+                    has_repo=bool(body.get("has_repo", bool(_opt_pstr("repo")))),
+                )
+                self._send_json(res)
+                return
+
+            if resource == "instances" and action == "inject":
+                req_scope = normalize_session_scope(str(body.get("session_scope") or "owner"))
+                if req_scope == "external_readonly":
+                    self._send_json({"ok": False, "error": "readonly_scope_forbidden"}, HTTPStatus.FORBIDDEN)
+                    return
+                raw_inst = body.get("instruction")
+                if raw_inst is None:
+                    inst_text = ""
+                elif isinstance(raw_inst, str):
+                    inst_text = raw_inst
+                else:
+                    raise ValueError("instruction must be a string")
+                raw_tier = body.get("tier")
+                if raw_tier is None:
+                    req_tier = ""
+                elif isinstance(raw_tier, str):
+                    req_tier = raw_tier.strip()
+                else:
+                    raise ValueError("tier must be a string")
+                raw_domains = body.get("domains") if body.get("domains") is not None else body.get("focus")
+                if isinstance(raw_domains, str):
+                    req_domains = [p.strip() for p in raw_domains.split(",") if p.strip()]
+                elif isinstance(raw_domains, list) and all(isinstance(d, str) for d in raw_domains):
+                    req_domains = [d.strip() for d in raw_domains if d.strip()]
+                elif raw_domains is None:
+                    req_domains = []
+                else:
+                    raise ValueError("domains must be a list of strings or a comma-separated string")
+                raw_checks = body.get("required_checks")
+                if raw_checks is None:
+                    req_checks = []
+                elif isinstance(raw_checks, list) and all(isinstance(c, str) for c in raw_checks):
+                    req_checks = [c.strip() for c in raw_checks if c.strip()]
+                else:
+                    raise ValueError("required_checks must be a list of strings")
+                res = k.inject_worker_live(
+                    item_id,
+                    inst_text,
+                    sender=str(body.get("sender") or "web"),
+                    session_scope=req_scope,
+                    tier=req_tier,
+                    domains=req_domains,
+                    required_checks=req_checks,
+                )
+                self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
                 return
 
             if resource == "instances" and action == "stop":
