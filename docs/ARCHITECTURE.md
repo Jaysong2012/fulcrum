@@ -100,7 +100,7 @@ Once registered, the custom CLI automatically participates in `fulcrum agents li
 
 ### 4.1 Tiered Read/Write Concurrency Budget & Overflow Queueing
 
-- **Total & write quotas.** `execution.max_concurrent_workers` (default `3`) caps total active worker instances (`starting`, `running`, `warm_standby`, `idle`, or `keep_open=True` / pending tool permissions), while `execution.max_write_workers` (clamped to `1..max_concurrent_workers`, default equal to `max_concurrent_workers`) caps concurrent mutating workers (`exec_mode="write"`).
+- **Total & write quotas.** `execution.max_concurrent_workers` (default `3`) caps total active worker instances (`starting`, `running`, `warm_standby`, `idle`, or `keep_open=True` / pending tool permissions), while `execution.max_write_workers` (clamped to `1..max_concurrent_workers`, defaulting to `max(1, min(3, max_concurrent_workers))`) caps concurrent mutating workers (`exec_mode="write"`).
 - **Read bypass:** Read-only tasks (`exec_mode="read"`, explicit or inferred from `permission_mode="read_only"` / `session_scope="external_readonly"`) never consume write quota and launch immediately whenever total budget permits—even if all write slots are occupied.
 - **Graceful slot reclamation.** Before queueing a dispatch at total or write budget, the kernel calls `WorkerPool.reclaim_one_idle()` (or `reclaim_one_idle(exec_mode="write")` when only the write cap is saturated) **outside** `_dispatch_lock` to evict the oldest idle/warm-standby instance that is neither `keep_open` nor waiting on an unresolved tool permission.
 - **Overflow queue & `required_checks` circuit breaker (`fulcrum/core/verification.py`).** Overflow dispatches persist with `status="queued"` and wake automatically via `on_slot_freed` -> `_drain_pending_dispatches()`. Write workers configured with `required_checks` automatically run each command in a sanitized environment (stripping provider credentials) after completion; on failure, the kernel feeds concise stdout/stderr diagnostics back to the same worker for up to `MAX_CHECK_REPAIR_ROUNDS = 2` auto-repair rounds before tripping a circuit breaker that transitions the worker to `waiting_gate` and opens a non-blocking task-scoped L2 Gate (`scope="task"`).
@@ -226,7 +226,7 @@ Work orders and Goal batches support four explicit `worktree` strategies:
 
 **Idempotent incremental schema migration (`_migrate_schema_locked`):**
 Existing databases upgrade automatically on startup via `ALTER TABLE ... ADD COLUMN` without data loss:
-- `sessions` adds: `instance_id`, `agent_id`, `model`, `effort`, `keep_open`, `profile_id`, `ctx_tokens`, `compact_count`, `session_scope`, `leader_key`, `caller_leader_key`, `exec_mode`, `trigger_message_id` (indexed by `idx_sessions_instance_id`, `idx_sessions_leader_key`, `idx_sessions_trigger_msg`).
+- `sessions` adds: `instance_id`, `agent_id`, `model`, `effort`, `keep_open`, `profile_id`, `ctx_tokens`, `compact_count`, `session_scope`, `leader_key`, `caller_leader_key`, `exec_mode`, `trigger_message_id` (indexed by `idx_sessions_instance_id`, `idx_sessions_leader_key`, `idx_sessions_trigger_message_id`).
 - `decisions` adds: `scope` (`goal` | `task` | `tool`), `dispatch_id`, `short_no`, `initiator`, `source_channel`, `origin_quote`, `impact_summary` (indexed by `idx_decisions_dispatch_id`, `idx_decisions_short_no`).
 - `automations`, `automation_runs`, `items`, `topics`, `topic_subscribers`, and `leaders` are created idempotently with `CREATE TABLE IF NOT EXISTS`.
 

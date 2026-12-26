@@ -65,6 +65,7 @@ class DispatchSpec:
     required_checks: List[str] = field(default_factory=list)
     check_timeout_sec: float = 120.0
     caller_leader_key: str = ""
+    peer_id: str = ""
     trigger_message_id: str = ""
 
     def to_dict(self) -> Dict[str, Any]:

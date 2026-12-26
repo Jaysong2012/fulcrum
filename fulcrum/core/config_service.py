@@ -352,8 +352,10 @@ class ConfigService:
             pool.worker_max_wall_sec = max(1.0, float(cfg.execution.worker_max_wall_sec))
         lpool = getattr(self.kernel, "leader_pool", None)
         if lpool is not None and cfg.execution is not None:
-            lpool.max_active_leaders = max(1, int(cfg.execution.max_active_leaders))
-            lpool.leader_idle_sec = max(0, int(cfg.execution.leader_idle_sec))
+            lpool.update_limits(
+                max_active_leaders=cfg.execution.max_active_leaders,
+                leader_idle_sec=cfg.execution.leader_idle_sec,
+            )
 
     def update_settings(
         self,
@@ -637,6 +639,20 @@ class ConfigService:
                     if not isinstance(execution["multi_identity_enabled"], bool):
                         raise ValueError("execution.multi_identity_enabled must be a boolean")
                     cfg.execution.multi_identity_enabled = execution["multi_identity_enabled"]
+                if "max_active_leaders" in execution and execution["max_active_leaders"] is not None:
+                    val = execution["max_active_leaders"]
+                    if type(val) is bool or not isinstance(val, int) or not (1 <= val <= 32):
+                        raise ValueError("execution.max_active_leaders must be an integer between 1 and 32")
+                    cfg.execution.max_active_leaders = val
+                if "leader_idle_sec" in execution and execution["leader_idle_sec"] is not None:
+                    val = execution["leader_idle_sec"]
+                    if type(val) is bool or not isinstance(val, int) or val < 0:
+                        raise ValueError("execution.leader_idle_sec must be a non-negative integer")
+                    cfg.execution.leader_idle_sec = val
+                if "leader_per_channel" in execution and execution["leader_per_channel"] is not None:
+                    if not isinstance(execution["leader_per_channel"], bool):
+                        raise ValueError("execution.leader_per_channel must be a boolean")
+                    cfg.execution.leader_per_channel = execution["leader_per_channel"]
                 if "waterline" in execution and execution["waterline"] is not None:
                     wl_in = execution["waterline"]
                     if not isinstance(wl_in, dict):

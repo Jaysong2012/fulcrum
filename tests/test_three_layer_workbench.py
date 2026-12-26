@@ -521,6 +521,7 @@ class TestRecallEmergencyStop(unittest.TestCase):
                     channel_id="group:pub",
                     callback_chief=False,
                     session_scope="external_readonly",
+                    peer_id="alice",
                     caller_leader_key=ext_route.leader_key,
                     trigger_message_id="msg-alice-1",
                 )

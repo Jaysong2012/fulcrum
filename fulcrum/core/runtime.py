@@ -1974,7 +1974,7 @@ class WorkerPool:
                 if total_ok and write_ok:
                     self._handles[iid] = handle
                     break
-                evict_mode = "write" if (not write_ok and total_ok) else ""
+                evict_mode = "write" if not write_ok else ""
                 candidates = self._collect_eviction_candidates_locked(exclude_id=iid, exec_mode=evict_mode)
 
             if not candidates:

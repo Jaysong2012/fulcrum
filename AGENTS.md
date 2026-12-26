@@ -57,7 +57,7 @@ python3 -m unittest discover -s tests -p 'test_automations.py' -v           # �
 python3 -m unittest discover -s tests -p 'test_interactive_ux.py' -v        # 验证活进度卡、5段 L2 卡、#N 秒批与热注入
 python3 -m unittest discover -s tests -p 'test_topic_coordinator.py' -v     # 验证 SessionScope 隔离与 TopicCoordinator
 python3 -m unittest discover -s tests -p 'test_review_regressions.py' -v    # 验证并发锁、stdio 权限与回归用例
-python3 -m unittest discover -s tests                                       # 运行全套测试（共 24 个测试模块）
+python3 -m unittest discover -s tests                                       # 运行全套测试（共 25 个测试模块）
 ```
 
 涉及真实子进程、跨渠道排队、多 CLI / 第三方自定义 CLI 或会话恢复时，参考 `tests/test_end_to_end_scenarios.py` 与 `tests/test_dynamic_dispatch.py`；它们使用临时目录与模拟 CLI 脚本验证真实进程交互，无需模型密钥即可运行。

@@ -58,7 +58,7 @@ Layer 3 · 读写分级动态 WorkerPool + 防打架 + 机器验收 + 硬护栏
 ### 旧版 `fleet.workers` 无损自动迁移规则
 
 升级已有安装时，无需手工重写配置文件或清空数据库：
-- **并发预算迁移**：若未显式配置 `execution.max_concurrent_workers`，内核自动取旧 `fleet.workers` 数量（至少为 `1`）；未配置 `max_write_workers` 时默认等于 `max_concurrent_workers`。
+- **并发预算迁移**：若未显式配置 `execution.max_concurrent_workers`，内核自动取旧 `fleet.workers` 数量（至少为 `1`）；未配置 `max_write_workers` 时默认为 `max(1, min(3, max_concurrent_workers))`（当 `max_concurrent_workers > 3` 时默认上限为 `3`）。
 - **默认引擎迁移**：若未显式配置 `execution.default_agent`，自动从 `runtime.provider` 归一映射（`claude-code` → `claude`、`openai-codex` → `codex`）。
 - **角色预设派生**：若配置中未显式提供 `profiles`，内核自动将每个旧 `fleet.workers` 条目无损映射为同名 `profiles.<id>`，保留原有提示词、工作目录、权限模式与首选网关；旧式 `worker` 参数在 `/api/dispatch`、CLI 与委托协议中仍可按预设名匹配。
 - **二进制路径合并**：`agents.claude.bin` / `agents.codex.bin` 自动兼容读取旧 `runtime.claude_bin` / `runtime.codex_bin`。
@@ -232,5 +232,5 @@ python3 -m unittest discover -s tests -p 'test_interactive_ux.py' -v        # �
 python3 -m unittest discover -s tests -p 'test_topic_coordinator.py' -v     # 验证 SessionScope 隔离与 TopicCoordinator
 python3 -m unittest discover -s tests -p 'test_dynamic_dispatch.py' -v      # 验证动态派发、工作树策略与任务级 Gate
 python3 -m unittest discover -s tests -p 'test_goal_workflow.py' -v         # 验证委托全链路、跨批次工作树延续与重启恢复
-python3 -m unittest discover -s tests -v                                    # 运行全部 24 个单元与端到端测试模块
+python3 -m unittest discover -s tests -v                                    # 运行全部 25 个单元与端到端测试模块
 ```

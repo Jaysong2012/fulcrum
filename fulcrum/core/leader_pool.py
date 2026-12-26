@@ -232,85 +232,154 @@ class LeaderPool:
         with self._lock:
             in_mem = route.leader_key in self._leaders
         stored_row: Optional[Dict[str, Any]] = None
+        db_checked = False
         if not in_mem and self._store is not None:
             stored_row = self._store.get_leader(route.leader_key)
+            db_checked = True
 
         deadline = (time.monotonic() + float(timeout)) if timeout is not None else None
         ts = float(now if now is not None else time.time())
 
-        with self._cond:
-            while True:
-                existing = self._leaders.get(route.leader_key)
-                already_running = existing is not None and existing.active_turns > 0
-                if already_running or self._active_leader_count_locked() < self.max_active_leaders:
+        inst: Optional[LeaderInstance] = None
+        created_new = False
+        prev_status: Optional[str] = None
+        prev_last_active_at: Optional[float] = None
+        prev_session_id: Optional[str] = None
+        prev_ctx_tokens: Optional[int] = None
+
+        while True:
+            need_db_lookup = False
+            with self._cond:
+                while True:
+                    existing = self._leaders.get(route.leader_key)
+                    already_running = existing is not None and existing.active_turns > 0
+                    if already_running or self._active_leader_count_locked() < self.max_active_leaders:
+                        break
+                    if deadline is not None:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise TimeoutError(
+                                f"Timed out waiting for leader slot (max_active_leaders={self.max_active_leaders})"
+                            )
+                        self._cond.wait(timeout=remaining)
+                    else:
+                        self._cond.wait()
+
+                # Refresh timestamp after any wait when caller did not pin `now`.
+                if now is None:
+                    ts = time.time()
+
+                inst = self._leaders.get(route.leader_key)
+                if inst is None and not db_checked and self._store is not None:
+                    # Shard was concurrently reaped/stopped between pre-check and lock acquisition;
+                    # release self._cond to fetch persisted session_id/ctx_tokens outside the lock.
+                    need_db_lookup = True
+                elif inst is None:
+                    created_new = True
+                    resumed_sid = ""
+                    created_at = ts
+                    prior_tokens = 0
+                    if stored_row is not None:
+                        created_at = float(stored_row.get("created_at") or ts)
+                        prior_active = float(stored_row.get("last_active_at") or 0.0)
+                        stored_sid = str(stored_row.get("session_id") or "")
+                        if stored_sid and (ts - prior_active) <= float(self.resume_window_sec):
+                            resumed_sid = stored_sid
+                            prior_tokens = int(stored_row.get("ctx_tokens") or 0)
+                    inst = LeaderInstance(
+                        leader_key=route.leader_key,
+                        scope=normalize_session_scope(route.scope),
+                        label=route.label,
+                        workspace_dir=workspace_dir,
+                        status="running",
+                        session_id=session_id or resumed_sid,
+                        ctx_tokens=prior_tokens,
+                        active_turns=1,
+                        last_active_at=ts,
+                        created_at=created_at,
+                        is_resident=bool(route.is_resident),
+                        adapter=route.adapter,
+                        channel_id=route.channel_id,
+                        workspace_slug=route.workspace_slug,
+                        turn_count=1,
+                    )
+                    self._leaders[route.leader_key] = inst
+                    snapshot = copy.deepcopy(inst)
                     break
-                if deadline is not None:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise TimeoutError(
-                            f"Timed out waiting for leader slot (max_active_leaders={self.max_active_leaders})"
-                        )
-                    self._cond.wait(timeout=remaining)
                 else:
-                    self._cond.wait()
+                    created_new = False
+                    prev_status = inst.status
+                    prev_last_active_at = inst.last_active_at
+                    prev_session_id = inst.session_id
+                    prev_ctx_tokens = inst.ctx_tokens
+                    if inst.active_turns == 0 and inst.session_id and not inst.is_resident:
+                        if (ts - inst.last_active_at) > float(self.resume_window_sec):
+                            inst.session_id = ""
+                            inst.ctx_tokens = 0
+                    if session_id:
+                        inst.session_id = session_id
+                    inst.scope = normalize_session_scope(route.scope)
+                    inst.label = route.label
+                    inst.workspace_dir = workspace_dir
+                    inst.workspace_slug = route.workspace_slug
+                    inst.adapter = route.adapter or inst.adapter
+                    inst.channel_id = route.channel_id or inst.channel_id
+                    inst.is_resident = bool(route.is_resident)
+                    inst.status = "running"
+                    inst.active_turns += 1
+                    inst.turn_count += 1
+                    inst.last_active_at = ts
+                    snapshot = copy.deepcopy(inst)
+                    break
 
-            # Refresh timestamp after any wait when caller did not pin `now`.
-            if now is None:
-                ts = time.time()
+            if need_db_lookup and self._store is not None:
+                stored_row = self._store.get_leader(route.leader_key)
+                db_checked = True
 
-            inst = self._leaders.get(route.leader_key)
-            if inst is None:
-                resumed_sid = ""
-                created_at = ts
-                prior_tokens = 0
-                if stored_row is not None:
-                    created_at = float(stored_row.get("created_at") or ts)
-                    prior_active = float(stored_row.get("last_active_at") or 0.0)
-                    stored_sid = str(stored_row.get("session_id") or "")
-                    if stored_sid and (ts - prior_active) <= float(self.resume_window_sec):
-                        resumed_sid = stored_sid
-                        prior_tokens = int(stored_row.get("ctx_tokens") or 0)
-                inst = LeaderInstance(
-                    leader_key=route.leader_key,
-                    scope=normalize_session_scope(route.scope),
-                    label=route.label,
-                    workspace_dir=workspace_dir,
-                    status="running",
-                    session_id=session_id or resumed_sid,
-                    ctx_tokens=prior_tokens,
-                    active_turns=1,
-                    last_active_at=ts,
-                    created_at=created_at,
-                    is_resident=bool(route.is_resident),
-                    adapter=route.adapter,
-                    channel_id=route.channel_id,
-                    workspace_slug=route.workspace_slug,
-                    turn_count=1,
-                )
-                self._leaders[route.leader_key] = inst
-            else:
-                if inst.active_turns == 0 and inst.session_id and not inst.is_resident:
-                    if (ts - inst.last_active_at) > float(self.resume_window_sec):
-                        inst.session_id = ""
-                        inst.ctx_tokens = 0
-                if session_id:
-                    inst.session_id = session_id
-                inst.scope = normalize_session_scope(route.scope)
-                inst.label = route.label
-                inst.workspace_dir = workspace_dir
-                inst.workspace_slug = route.workspace_slug
-                inst.adapter = route.adapter or inst.adapter
-                inst.channel_id = route.channel_id or inst.channel_id
-                inst.is_resident = bool(route.is_resident)
-                inst.status = "running"
-                inst.active_turns += 1
-                inst.turn_count += 1
-                inst.last_active_at = ts
-
-            snapshot = copy.deepcopy(inst)
-
-        self._persist_snapshot(snapshot)
+        try:
+            self._persist_snapshot(snapshot)
+        except Exception:
+            with self._cond:
+                cur = self._leaders.get(route.leader_key)
+                if cur is inst:
+                    cur.active_turns = max(0, cur.active_turns - 1)
+                    cur.turn_count = max(0, cur.turn_count - 1)
+                    if created_new and cur.active_turns == 0:
+                        self._leaders.pop(route.leader_key, None)
+                    elif cur.active_turns == 0:
+                        cur.status = (
+                            prev_status
+                            if prev_status in ("idle", "warm", "stopped")
+                            else ("idle" if cur.is_resident else "warm")
+                        )
+                        if prev_last_active_at is not None:
+                            cur.last_active_at = prev_last_active_at
+                        if prev_session_id is not None:
+                            cur.session_id = prev_session_id
+                        if prev_ctx_tokens is not None:
+                            cur.ctx_tokens = prev_ctx_tokens
+                    self._cond.notify_all()
+            raise
         return snapshot
+
+    def update_limits(
+        self,
+        *,
+        max_active_leaders: Optional[int] = None,
+        leader_idle_sec: Optional[int] = None,
+    ) -> None:
+        """Thread-safely updates pool limits and wakes blocked acquisitions when concurrency cap increases."""
+        with self._cond:
+            raised = False
+            if max_active_leaders is not None:
+                new_max = max(1, int(max_active_leaders))
+                if new_max > self.max_active_leaders:
+                    raised = True
+                self.max_active_leaders = new_max
+            if leader_idle_sec is not None:
+                self.leader_idle_sec = max(0, int(leader_idle_sec))
+            if raised:
+                self._cond.notify_all()
 
     def release_turn(
         self,
@@ -398,6 +467,23 @@ class LeaderPool:
             self._persist_snapshot(snapshot)
         return snapshot
 
+    def stop_leader_if_idle(self, leader_key: str, *, now: Optional[float] = None) -> Optional[LeaderInstance]:
+        """Stops a non-resident leader shard ONLY when `active_turns == 0`, preserving concurrent turns."""
+        ts = float(now if now is not None else time.time())
+        snapshot: Optional[LeaderInstance] = None
+        with self._cond:
+            inst = self._leaders.get(leader_key)
+            if inst is None or inst.is_resident or inst.active_turns > 0:
+                return None
+            inst.status = "stopped"
+            inst.last_active_at = ts
+            snapshot = copy.deepcopy(inst)
+            self._leaders.pop(leader_key, None)
+
+        if snapshot is not None:
+            self._persist_snapshot(snapshot)
+        return snapshot
+
     def reap_idle_leaders(self, now: Optional[float] = None) -> List[str]:
         """
         Reaps non-resident shards that have been idle for at least `leader_idle_sec`.
@@ -449,14 +535,59 @@ class LeaderPool:
 
     # ── Scoped Per-Leader HANDOFF_MEMO Isolation ──────────────────────────────
 
-    def _handoff_path_for(self, leader_key: str) -> str:
+    def _verified_handoff_path(self, leader_key: str, *, create_parent: bool = False) -> Tuple[str, str]:
+        """
+        Resolves and strictly verifies `(parent_dir, handoff_file_path)` inside `leaders_root`,
+        rejecting symlinks and any realpath escape outside `<data_dir>/leaders/`.
+        """
+        if create_parent:
+            os.makedirs(self.leaders_root, mode=0o700, exist_ok=True)
+            try:
+                os.chmod(self.leaders_root, 0o700)
+            except OSError:
+                pass
+        root_real = os.path.realpath(self.leaders_root)
+
         inst = self.get_leader(leader_key)
         if inst is not None and inst.workspace_dir:
-            ws_dir = inst.workspace_dir
+            ws_dir = os.path.abspath(inst.workspace_dir)
         else:
             slug = make_workspace_slug(leader_key)
-            ws_dir = self._ensure_workspace_dir(slug)
-        return os.path.join(ws_dir, "handoff", "HANDOFF_MEMO.md")
+            if create_parent:
+                ws_dir = self._ensure_workspace_dir(slug)
+            else:
+                ws_dir = os.path.abspath(os.path.join(self.leaders_root, slug))
+
+        if os.path.islink(ws_dir):
+            raise PermissionError(f"Leader workspace must not be a symlink: {leader_key!r}")
+        ws_real = os.path.realpath(ws_dir)
+        if ws_real == root_real or not ws_real.startswith(root_real + os.sep):
+            raise PermissionError(f"Leader workspace escapes leaders_root: {leader_key!r}")
+
+        parent = os.path.join(ws_dir, "handoff")
+        if os.path.islink(parent):
+            raise PermissionError(f"HANDOFF_MEMO directory must not be a symlink: {leader_key!r}")
+        if create_parent:
+            os.makedirs(parent, mode=0o700, exist_ok=True)
+            try:
+                os.chmod(parent, 0o700)
+            except OSError:
+                pass
+        parent_real = os.path.realpath(parent)
+        if parent_real == root_real or not parent_real.startswith(root_real + os.sep):
+            raise PermissionError(f"HANDOFF_MEMO directory escapes leaders_root: {leader_key!r}")
+
+        target = os.path.join(parent, "HANDOFF_MEMO.md")
+        if os.path.islink(target):
+            raise PermissionError(f"HANDOFF_MEMO target must not be a symlink: {leader_key!r}")
+        target_real = os.path.realpath(target)
+        if target_real == root_real or not target_real.startswith(root_real + os.sep):
+            raise PermissionError(f"HANDOFF_MEMO path escapes leaders_root: {leader_key!r}")
+        return parent, target
+
+    def _handoff_path_for(self, leader_key: str) -> str:
+        _, target = self._verified_handoff_path(leader_key, create_parent=False)
+        return target
 
     def _assert_handoff_access(
         self,
@@ -466,20 +597,22 @@ class LeaderPool:
         caller_leader_key: str = "",
     ) -> None:
         norm_caller = normalize_session_scope(caller_scope)
+        norm_caller_lk = str(caller_leader_key or "").strip()
+        norm_target_lk = str(target_leader_key or "").strip()
         is_ext_caller = (
             norm_caller == "external_readonly"
-            or str(caller_leader_key or "").startswith("ext:")
+            or norm_caller_lk.startswith("ext:")
         )
         if not is_ext_caller:
             return
         # Physical isolation rule: external_readonly shards are strictly forbidden from reading owner:* or other shards' memos.
-        if target_leader_key.startswith("owner:") or not target_leader_key.startswith("ext:"):
+        if norm_target_lk.startswith("owner:") or not norm_target_lk.startswith("ext:"):
             raise PermissionError(
-                f"external_readonly leader is forbidden from accessing HANDOFF_MEMO of `{target_leader_key}`"
+                f"external_readonly leader is forbidden from accessing HANDOFF_MEMO of `{norm_target_lk}`"
             )
-        if caller_leader_key and caller_leader_key != target_leader_key:
+        if not norm_caller_lk or norm_caller_lk != norm_target_lk:
             raise PermissionError(
-                f"external_readonly leader `{caller_leader_key}` cannot access cross-shard HANDOFF_MEMO `{target_leader_key}`"
+                f"external_readonly leader `{norm_caller_lk or '<empty>'}` cannot access cross-shard HANDOFF_MEMO `{norm_target_lk}`"
             )
 
     def write_leader_handoff(
@@ -497,13 +630,7 @@ class LeaderPool:
             caller_scope=caller_scope,
             caller_leader_key=caller_leader_key,
         )
-        target = self._handoff_path_for(leader_key)
-        parent = os.path.dirname(target)
-        os.makedirs(parent, mode=0o700, exist_ok=True)
-        try:
-            os.chmod(parent, 0o700)
-        except OSError:
-            pass
+        parent, target = self._verified_handoff_path(leader_key, create_parent=True)
 
         safe_content = redact_secrets(str(content or "").strip(), self._extra_secrets)
         if max_chars > 0 and len(safe_content) > max_chars:
@@ -540,13 +667,9 @@ class LeaderPool:
             caller_scope=caller_scope,
             caller_leader_key=caller_leader_key,
         )
-        target = self._handoff_path_for(leader_key)
-        if not os.path.isfile(target) or os.path.islink(target):
+        _, target = self._verified_handoff_path(leader_key, create_parent=False)
+        if not os.path.isfile(target):
             return ""
-        root_real = os.path.realpath(self.leaders_root)
-        target_real = os.path.realpath(target)
-        if not target_real.startswith(root_real + os.sep):
-            raise PermissionError(f"HANDOFF_MEMO path escapes leaders_root: {leader_key!r}")
         try:
             with open(target, "r", encoding="utf-8") as fh:
                 return fh.read().strip()

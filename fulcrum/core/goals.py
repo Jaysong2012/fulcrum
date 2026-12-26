@@ -528,11 +528,13 @@ class GoalEngine:
         alternatives: str = "",
         kind: str = "decision",
         title: str = "",
+        context: str = "",
     ):
         """Creates a non-blocking task-scoped L2 Gate: pauses only `job_id` while sibling workers keep running."""
         q_text = required_text({"question": question}, "question")
         rec_text = required_text({"recommend": recommend}, "recommend")
         gate_kind = "authorization" if kind == "authorization" else "decision"
+        extra_ctx = str(context or "").strip()
         with self.lock:
             goal = self.store.get_goal(gid)
             job = next((j for j in goal["tasks"] if j["id"] == job_id), None)
@@ -560,8 +562,15 @@ class GoalEngine:
             if active_session is not None:
                 self.kernel._goal_callbacks.pop(active_session.task_id, None)
         if active_session is not None:
-            self.kernel.stop_reserved_session(active_session)
+            self.kernel.stop_reserved_session(
+                active_session,
+                final_status="waiting_gate",
+                last_step=f"Waiting task gate ({did})",
+                last_result_preview=extra_ctx[:800] if extra_ctx else None,
+            )
         message = self._waiting_message(goal, gate_rec)
+        base_ctx = f"{goal['brief']} (task: {job['title']})"
+        full_ctx = f"{base_ctx}\n\n{extra_ctx}" if extra_ctx else base_ctx
         return self.kernel.decisions.ask_l2(
             message=message,
             decision_id=did,
@@ -569,7 +578,7 @@ class GoalEngine:
             question=q_text,
             recommend=rec_text,
             alternatives=gate_rec["alternatives"],
-            context=f"{goal['brief']} (task: {job['title']})",
+            context=full_ctx,
             source_seat=str(job.get("seat") or self.kernel.config.chief.id),
             links=[{"goal_id": gid, "job_id": job["id"], "dispatch_id": dispatch_id, "kind": gate_kind, "scope": "task"}],
             scope="task",

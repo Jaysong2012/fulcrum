@@ -224,6 +224,11 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "unauthorized"}, HTTPStatus.UNAUTHORIZED)
             return
 
+        req_scope = self._request_session_scope(parsed)
+        if req_scope == "external_readonly" and path not in ("/api/agents", "/api/topics"):
+            self._send_json({"error": "readonly_scope_forbidden"}, HTTPStatus.FORBIDDEN)
+            return
+
         k = self.adapter.kernel
         if path == "/api/channels":
             self._send_json({name: channel.status() for name, channel in k._adapters.items()
@@ -404,7 +409,6 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/topics":
             include_expired = (qs.get("include_expired") or ["0"])[0].lower() in ("1", "true", "yes")
-            req_scope = normalize_session_scope((qs.get("session_scope") or ["owner"])[0])
             if req_scope == "external_readonly" and not k.is_multi_identity_enabled():
                 self._send_json({"error": "multi_identity_disabled"}, HTTPStatus.FORBIDDEN)
                 return
@@ -470,6 +474,15 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": f"bad_request: {exc}"}, HTTPStatus.BAD_REQUEST)
             return
 
+        post_scope = self._request_session_scope(parsed, body)
+        is_scope_aware_post = (
+            path in ("/api/chat", "/api/dispatch", "/api/recall", "/api/settings")
+            or (resource == "decisions" and action == "resolve")
+        )
+        if post_scope == "external_readonly" and not is_scope_aware_post:
+            self._send_json({"error": "readonly_scope_forbidden"}, HTTPStatus.FORBIDDEN)
+            return
+
         try:
             if resource == "channels":
                 channel = k._adapters.get(item_id)
@@ -504,7 +517,7 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                 if not text:
                     self._send_json({"error": "text is required"}, HTTPStatus.BAD_REQUEST)
                     return
-                req_scope = normalize_session_scope(str(body.get("session_scope") or "owner"))
+                req_scope = post_scope
                 if req_scope == "external_readonly" and not k.is_multi_identity_enabled():
                     self._send_json({"error": "multi_identity_disabled"}, HTTPStatus.FORBIDDEN)
                     return
@@ -593,6 +606,7 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
 
                 channel_id = str(body.get("channel_id") or f"web:{k.config.chief.id}")
                 raw_caller_lk = str(body.get("caller_leader_key") or "").strip()
+                raw_peer_id = str(body.get("peer_id") or "").strip()
                 topic_mode = str(body.get("topic_mode") or "read").strip().lower()
                 exclusive_write = bool(body.get("exclusive_write", False))
                 perm_mode = str(body.get("permission_mode") or "")
@@ -605,6 +619,7 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                         self.adapter.name,
                         channel_id,
                         session_scope="external_readonly",
+                        peer_id=raw_peer_id,
                     ).leader_key
                     if raw_caller_lk and (not raw_caller_lk.startswith("ext:") or raw_caller_lk != derived_lk):
                         self._send_json({"error": "forged_caller_leader_key"}, HTTPStatus.FORBIDDEN)
@@ -646,6 +661,7 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                     exec_mode=raw_exec_mode,
                     required_checks=checks_list,
                     caller_leader_key=raw_caller_lk,
+                    peer_id=raw_peer_id,
                     trigger_message_id=str(body.get("trigger_message_id") or ""),
                     allow_zero_static_workers=not bool(getattr(k.config, "solo_mode", False)),
                 )
@@ -726,7 +742,7 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                     status=str(body.get("status") or "resolved"),
                     actor="owner@web",
                     notify_chief=body.get("notify_chief", True),
-                    session_scope=str(body.get("session_scope") or "owner"),
+                    session_scope=post_scope,
                 )
                 k.goals.wake.set()
                 self._send_json({"ok": True, "decision": item.to_dict()})
@@ -776,7 +792,7 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                     chief=body.get("chief"),
                     chief_name=body.get("chief_name"),
                     create_workspace_dir=bool(body.get("create_workspace_dir", False)),
-                    session_scope=str(body.get("session_scope") or "owner"),
+                    session_scope=post_scope,
                 )
                 self._send_json({"ok": True, "preflight": pf, "fleet": k.fleet_snapshot(pf)})
                 return
@@ -929,6 +945,9 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
             return
         if not self._check_auth(parsed):
             self._send_json({"error": "unauthorized"}, HTTPStatus.UNAUTHORIZED)
+            return
+        if self._request_session_scope(parsed) == "external_readonly":
+            self._send_json({"error": "readonly_scope_forbidden"}, HTTPStatus.FORBIDDEN)
             return
         k = self.adapter.kernel
         try:

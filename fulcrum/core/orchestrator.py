@@ -48,6 +48,7 @@ from fulcrum.core.runtime import (
     create_runtime,
     effective_permission_mode,
     effective_runtime_provider,
+    kill_process_group,
     resolve_exec_mode,
 )
 from fulcrum.core.store import StateStore
@@ -126,6 +127,11 @@ class FulcrumKernel:
         )
         self._leader_routes: Dict[str, LeaderRoute] = {}
         self._active_leader_releases: Dict[str, Any] = {}
+        self._active_checks_lock = threading.Lock()
+        self._active_checks: Dict[str, Tuple[threading.Event, List[int]]] = {}
+        self._maintenance_interval_sec: float = 30.0
+        self._maintenance_stop = threading.Event()
+        self._maintenance_thread: Optional[threading.Thread] = None
 
         self._adapters: Dict[str, ChannelAdapter] = {}
         self._deliveries: Dict[str, ChannelDelivery] = {}
@@ -345,9 +351,55 @@ class FulcrumKernel:
                     self._start_next_queued(qkey)
             self.goals.start()
             self.automations.start()
+            self._maintenance_stop.clear()
+            self._maintenance_thread = threading.Thread(
+                target=self._maintenance_loop,
+                daemon=True,
+                name="fulcrum-maintenance",
+            )
+            self._maintenance_thread.start()
         except Exception:
             self.stop()
             raise
+
+    def _run_periodic_maintenance_once(self) -> None:
+        """Runs periodic Layer 2 LeaderPool idle reaping and GroupContextWindow pruning."""
+        try:
+            self.leader_pool.reap_idle_leaders()
+        except Exception:
+            pass
+        try:
+            self.group_context.prune()
+        except Exception:
+            pass
+
+    def _maintenance_loop(self) -> None:
+        while not self._maintenance_stop.is_set() and not self._closing:
+            interval = max(0.05, float(self._maintenance_interval_sec))
+            if self._maintenance_stop.wait(timeout=interval):
+                break
+            if self._closing:
+                break
+            self._run_periodic_maintenance_once()
+
+    def _cancel_active_checks(self, task_id: str) -> bool:
+        """Cancels any running `required_checks` subprocess group for `task_id` outside `_dispatch_lock`."""
+        tid = str(task_id or "").strip()
+        if not tid:
+            return False
+        with self._active_checks_lock:
+            entry = self._active_checks.get(tid)
+            if entry is None:
+                return False
+            cancel_ev, pids = entry
+            cancel_ev.set()
+            pid_snapshot = list(pids)
+        for pid in pid_snapshot:
+            try:
+                kill_process_group(pid)
+            except Exception:
+                pass
+        return True
 
     def _reconcile_detached_runs_on_start(self) -> Tuple[set[str], set[str], set[str]]:
         """Reconciles `<data_dir>/runs/*` on kernel startup: reattaches live workers, collects finished results, cleans crashes."""
@@ -541,6 +593,15 @@ class FulcrumKernel:
             return
         self._started = False
         self._closing = True
+        self._maintenance_stop.set()
+        maint = self._maintenance_thread
+        self._maintenance_thread = None
+        if maint is not None and maint.is_alive() and maint is not threading.current_thread():
+            maint.join(timeout=2.0)
+        with self._active_checks_lock:
+            active_check_tids = list(self._active_checks.keys())
+        for tid in active_check_tids:
+            self._cancel_active_checks(tid)
         keep_det = bool(preserve_detached or self.reload_requested.is_set())
         self.automations.stop()
         self.goals.stop()
@@ -1141,6 +1202,7 @@ class FulcrumKernel:
             required_checks=list(spec.required_checks or []),
             check_timeout_sec=spec.check_timeout_sec,
             caller_leader_key=spec.caller_leader_key,
+            peer_id=spec.peer_id,
             trigger_message_id=spec.trigger_message_id,
             allow_zero_static_workers=allow_zero_static_workers,
         )
@@ -1174,6 +1236,7 @@ class FulcrumKernel:
         required_checks: Optional[List[str]] = None,
         check_timeout_sec: float = DEFAULT_CHECK_TIMEOUT_SEC,
         caller_leader_key: str = "",
+        peer_id: str = "",
         trigger_message_id: str = "",
     ) -> Dict[str, Any]:
         """Orca-aligned dynamic worker dispatch backed by `WorkerPool` and `max_concurrent_workers`."""
@@ -1205,6 +1268,7 @@ class FulcrumKernel:
             required_checks=required_checks,
             check_timeout_sec=check_timeout_sec,
             caller_leader_key=caller_leader_key,
+            peer_id=peer_id,
             trigger_message_id=trigger_message_id,
             allow_zero_static_workers=True,
         )
@@ -1239,6 +1303,7 @@ class FulcrumKernel:
         required_checks: Optional[List[str]] = None,
         check_timeout_sec: float = DEFAULT_CHECK_TIMEOUT_SEC,
         caller_leader_key: str = "",
+        peer_id: str = "",
         trigger_message_id: str = "",
         allow_zero_static_workers: Optional[bool] = None,
     ) -> Dict[str, Any]:
@@ -1258,20 +1323,17 @@ class FulcrumKernel:
         clean_checks = [] if eff_scope == "external_readonly" else normalize_required_checks(required_checks)
         eff_check_timeout = max(0.05, float(check_timeout_sec or DEFAULT_CHECK_TIMEOUT_SEC))
         raw_caller_lk = str(caller_leader_key or "").strip()
+        eff_peer_id = str(peer_id or "").strip()
         if eff_scope == "external_readonly":
             derived_lk = self._resolve_leader_route(
                 source_adapter,
                 channel_id,
                 session_scope="external_readonly",
+                peer_id=eff_peer_id,
             ).leader_key
-            derived_prefix = derived_lk.rsplit(":", 1)[0] + ":"
-            if raw_caller_lk:
-                suffix = raw_caller_lk[len(derived_prefix):] if raw_caller_lk.startswith(derived_prefix) else ""
-                if not suffix or ":" in suffix:
-                    return {"ok": False, "error": "forged_caller_leader_key", "session_scope": eff_scope}
-                eff_caller_lk = raw_caller_lk
-            else:
-                eff_caller_lk = derived_lk
+            if raw_caller_lk and raw_caller_lk != derived_lk:
+                return {"ok": False, "error": "forged_caller_leader_key", "session_scope": eff_scope}
+            eff_caller_lk = derived_lk
             clean_exec_mode = "read"
         else:
             eff_caller_lk = raw_caller_lk
@@ -1768,9 +1830,11 @@ class FulcrumKernel:
                 channel_id=ch,
                 scope_key=scope_key,
                 before_message_id=reply_to,
+                leader_key=eff_leader_key,
             )
             if memo_text:
-                carryover = format_handoff_injection(memo_text, scope_key=scope_key)
+                memo_scope_label = eff_leader_key if (eff_leader_key and eff_leader_key != "owner:main") else scope_key
+                carryover = format_handoff_injection(memo_text, scope_key=memo_scope_label)
         elif pending_hot_compact:
             carryover = f"{HOT_COMPACT_PROMPT}\n\n" + (carryover or "")
 
@@ -1818,6 +1882,7 @@ class FulcrumKernel:
         channel_id: str,
         scope_key: str,
         before_message_id: str = "",
+        leader_key: str = "",
         timeout: float = 30.0,
     ) -> str:
         """While prompt cache is still warm, asks the previous session for a <=1500-char HANDOFF_MEMO; falls back locally."""
@@ -1844,8 +1909,24 @@ class FulcrumKernel:
         except Exception:
             pass
 
+        eff_lk = str(leader_key or getattr(prev_session, "leader_key", "") or "").strip()
+        eff_scope = normalize_session_scope(getattr(prev_session, "session_scope", "owner"))
+        use_shard_memo = bool(eff_lk and eff_lk != "owner:main")
         memo_raw = str(captured.get("text") or "").strip()
         if not captured.get("is_error") and memo_raw:
+            if use_shard_memo:
+                self.leader_pool.write_leader_handoff(
+                    eff_lk,
+                    memo_raw,
+                    caller_scope=eff_scope,
+                    caller_leader_key=eff_lk,
+                    max_chars=1500,
+                )
+                return self.leader_pool.read_leader_handoff(
+                    eff_lk,
+                    caller_scope=eff_scope,
+                    caller_leader_key=eff_lk,
+                )
             write_handoff_memo(
                 self.config.data_dir,
                 scope_key,
@@ -1864,9 +1945,23 @@ class FulcrumKernel:
             channel_id=channel_id,
             prev_session=prev_session,
             before_message_id=before_message_id,
-            scope_key=scope_key,
-            session_scope=normalize_session_scope(getattr(prev_session, "session_scope", "owner")),
+            scope_key=eff_lk if use_shard_memo else scope_key,
+            session_scope=eff_scope,
+            persist=not use_shard_memo,
         )
+        if use_shard_memo:
+            self.leader_pool.write_leader_handoff(
+                eff_lk,
+                memo,
+                caller_scope=eff_scope,
+                caller_leader_key=eff_lk,
+                max_chars=1500,
+            )
+            return self.leader_pool.read_leader_handoff(
+                eff_lk,
+                caller_scope=eff_scope,
+                caller_leader_key=eff_lk,
+            )
         return memo
 
     def _allow_handoff_injection(
@@ -1977,18 +2072,44 @@ class FulcrumKernel:
                 rec.updated_at = now
                 self.store.upsert_session(rec)
                 if allow_handoff:
-                    _, memo_text = build_zero_token_handoff_memo(
-                        self.store,
-                        self.config,
-                        seat_id=seat.id,
-                        source_adapter=source_adapter,
-                        channel_id=channel_id,
-                        prev_session=rec,
-                        before_message_id=before_message_id,
-                        scope_key=scope_key,
-                        session_scope=eff_scope,
-                    )
-                    carryover = format_handoff_injection(memo_text, scope_key=scope_key)
+                    if eff_lk and eff_lk != "owner:main":
+                        _, raw_memo = build_zero_token_handoff_memo(
+                            self.store,
+                            self.config,
+                            seat_id=seat.id,
+                            source_adapter=source_adapter,
+                            channel_id=channel_id,
+                            prev_session=rec,
+                            before_message_id=before_message_id,
+                            scope_key=eff_lk,
+                            session_scope=eff_scope,
+                            persist=False,
+                        )
+                        self.leader_pool.write_leader_handoff(
+                            eff_lk,
+                            raw_memo,
+                            caller_scope=eff_scope,
+                            caller_leader_key=eff_lk,
+                        )
+                        memo_text = self.leader_pool.read_leader_handoff(
+                            eff_lk,
+                            caller_scope=eff_scope,
+                            caller_leader_key=eff_lk,
+                        )
+                        carryover = format_handoff_injection(memo_text, scope_key=eff_lk)
+                    else:
+                        _, memo_text = build_zero_token_handoff_memo(
+                            self.store,
+                            self.config,
+                            seat_id=seat.id,
+                            source_adapter=source_adapter,
+                            channel_id=channel_id,
+                            prev_session=rec,
+                            before_message_id=before_message_id,
+                            scope_key=scope_key,
+                            session_scope=eff_scope,
+                        )
+                        carryover = format_handoff_injection(memo_text, scope_key=scope_key)
                 elif rec.last_result_preview:
                     carryover = (
                         f"[Auto-rotated carryover from session `{rec.task_id}`]:\n"
@@ -2225,14 +2346,16 @@ class FulcrumKernel:
             self.store.upsert_session(session)
         return self.start_reserved_goal_turn(seat, session, prompt, work_dir, charter)
 
-    def _release_active_leader(self, task_id: str, done_session: Optional[SessionRecord] = None) -> None:
+    def _release_active_leader(self, task_id: str, done_session: Optional[SessionRecord] = None) -> bool:
         with self._dispatch_lock:
             release_fn = self._active_leader_releases.pop(task_id, None)
         if callable(release_fn):
             try:
                 release_fn(done_session)
+                return True
             except Exception:
-                pass
+                return False
+        return False
 
     def _run_session(
         self,
@@ -2367,6 +2490,7 @@ class FulcrumKernel:
                         recommend="人工排查失败现场后重试该任务",
                         alternatives="放宽检查条件并继续 | 终止该任务",
                         title=f"机器验收熔断 · {done_session.title or done_session.task_id}",
+                        context=breaker_ctx,
                     )
                     return
                 except Exception:
@@ -2470,13 +2594,40 @@ class FulcrumKernel:
                     pass
 
         def _verify_and_advance(done_session: SessionRecord, final_text: str) -> None:
+            cancel_ev = threading.Event()
+            check_pids: List[int] = []
+            with self._active_checks_lock:
+                self._active_checks[done_session.task_id] = (cancel_ev, check_pids)
+
+            def _on_check_proc_start(proc: subprocess.Popen) -> None:
+                with self._active_checks_lock:
+                    if cancel_ev.is_set():
+                        pid_to_kill = proc.pid
+                    else:
+                        check_pids.append(proc.pid)
+                        pid_to_kill = 0
+                if pid_to_kill:
+                    kill_process_group(pid_to_kill)
+
+            def _on_check_proc_end(proc: subprocess.Popen) -> None:
+                with self._active_checks_lock:
+                    try:
+                        check_pids.remove(proc.pid)
+                    except ValueError:
+                        pass
+
             try:
                 all_ok, results = run_required_checks(
                     clean_checks,
                     work_dir,
                     timeout_sec=eff_check_timeout,
                     extra_secrets=collect_runtime_secrets(self.config),
+                    cancel_event=cancel_ev,
+                    on_proc_start=_on_check_proc_start,
+                    on_proc_end=_on_check_proc_end,
                 )
+                if cancel_ev.is_set():
+                    return
                 if done_session.source_adapter == "kernel" and done_session.channel_id:
                     for res in results:
                         self.store.append_stream_event(
@@ -2536,6 +2687,11 @@ class FulcrumKernel:
                 _trip_checks_circuit_breaker(done_session, results)
             except Exception as exc:
                 _complete_final(done_session, str(exc), True)
+            finally:
+                with self._active_checks_lock:
+                    cur = self._active_checks.get(done_session.task_id)
+                    if cur is not None and cur[0] is cancel_ev:
+                        self._active_checks.pop(done_session.task_id, None)
 
         def _on_complete(done_session: SessionRecord, final_text: str, is_error: bool) -> None:
             if checks_enabled and not is_error:
@@ -2826,18 +2982,31 @@ class FulcrumKernel:
 
     # ── Seat & Dynamic Instance Controls & Snapshots ──────────────────────────
 
-    def stop_reserved_session(self, session: SessionRecord) -> None:
+    def stop_reserved_session(
+        self,
+        session: SessionRecord,
+        *,
+        final_status: str = "interrupted",
+        last_step: Optional[str] = None,
+        last_result_preview: Optional[str] = None,
+    ) -> None:
         seat_id = session.seat_id
         self.tool_permissions.expire_for_task(session.task_id)
         if session.instance_id:
             self.tool_permissions.expire_for_dispatch(session.instance_id)
+        self._cancel_active_checks(session.task_id)
         with self._launch_locks[session.execution_slot]:
             with self._dispatch_lock:
                 if not self.is_session_active(session):
                     return
                 freed_queues = self._release_session_tracking_locked(session)
                 # A reader may have completed while pause waited for submit to register.
-                session.status = "interrupted"
+                session.status = final_status
+                if last_step is not None:
+                    session.last_step = last_step
+                if last_result_preview is not None:
+                    session.last_result_preview = last_result_preview
+                session.updated_at = time.time()
                 self.store.upsert_session(session)
                 for qkey in freed_queues:
                     self._start_next_queued(qkey)
@@ -2883,6 +3052,7 @@ class FulcrumKernel:
             self.tool_permissions.expire_for_task(rec.task_id)
             if rec.instance_id:
                 self.tool_permissions.expire_for_dispatch(rec.instance_id)
+            self._cancel_active_checks(rec.task_id)
             with self._launch_locks[rec.execution_slot]:
                 with self._dispatch_lock:
                     self._release_session_tracking_locked(rec)
@@ -2932,6 +3102,8 @@ class FulcrumKernel:
         norm_mid = str(message_id or "").strip()
         caller_scope = normalize_session_scope(session_scope)
         norm_peer = str(peer_id or "").strip()
+        if caller_scope == "external_readonly" and not self.is_multi_identity_enabled():
+            return {"ok": False, "error": "multi_identity_disabled", "session_scope": caller_scope}
         if not norm_mid:
             return {"ok": False, "error": "empty_message_id"}
 
@@ -3081,6 +3253,7 @@ class FulcrumKernel:
         stopped_leaders: List[str] = []
         target_ids: set[str] = set()
         expired_permissions = 0
+        freed_queues_all: List[str] = []
 
         for rec in matched_sessions.values():
             target_ids.add(rec.task_id)
@@ -3090,15 +3263,15 @@ class FulcrumKernel:
             expired_permissions += self.tool_permissions.expire_for_task(rec.task_id)
             if rec.instance_id:
                 expired_permissions += self.tool_permissions.expire_for_dispatch(rec.instance_id)
+            self._cancel_active_checks(rec.task_id)
 
             was_active = False
+            freed_queues: List[str] = []
             with self._launch_locks[rec.execution_slot]:
                 with self._dispatch_lock:
                     if self.is_session_active(rec):
                         was_active = True
                         freed_queues = self._release_session_tracking_locked(rec)
-                        for qkey in freed_queues:
-                            self._start_next_queued(qkey)
                     self._goal_callbacks.pop(rec.task_id, None)
                     if rec.status in ("starting", "running", "warm_standby", "queued", "waiting_gate"):
                         rec.status = "stopped"
@@ -3114,7 +3287,12 @@ class FulcrumKernel:
                 if was_active or rt_stopped:
                     stopped_leaders.append(rec.leader_key)
                     if rec.leader_key != "owner:main":
-                        self.leader_pool.stop_leader(rec.leader_key)
+                        with self._dispatch_lock:
+                            has_pending = bool(self._pending_by_queue.get(f"leader:{rec.leader_key}")) or any(
+                                bool(self._pending_by_queue.get(qk)) for qk in freed_queues
+                            )
+                        if not has_pending:
+                            self.leader_pool.stop_leader_if_idle(rec.leader_key)
             if was_active or rt_stopped or pool_stopped or rec.status == "stopped":
                 stopped_instances.append(rec.instance_id or rec.task_id)
             if rec.instance_id:
@@ -3122,6 +3300,16 @@ class FulcrumKernel:
                     self.topics.release_holder(rec.instance_id, summary="Stopped by message recall", is_error=True)
                 except Exception:
                     pass
+            freed_queues_all.extend(freed_queues)
+
+        # Drain freed queues strictly AFTER all stop_seat / worker_pool.stop / leader releases complete
+        if freed_queues_all:
+            with self._dispatch_lock:
+                seen_q: set[str] = set()
+                for qkey in freed_queues_all:
+                    if qkey not in seen_q:
+                        seen_q.add(qkey)
+                        self._start_next_queued(qkey)
 
         # 5. Cascade cancel any dangling pending ToolPermissions or task-scoped L2 Gate decisions
         cancelled_decisions: List[str] = []
@@ -3633,6 +3821,7 @@ class FulcrumKernel:
             self.tool_permissions.expire_for_task(rec.task_id)
             if rec.instance_id:
                 self.tool_permissions.expire_for_dispatch(rec.instance_id)
+            self._cancel_active_checks(rec.task_id)
             with self._launch_locks[rec.execution_slot]:
                 with self._dispatch_lock:
                     if self.is_session_active(rec):
@@ -3808,9 +3997,16 @@ class FulcrumKernel:
 
         is_resident = bool(existing.is_resident) if existing is not None else (lk == "owner:main")
         if is_resident:
-            # Keep resident shard alive in pool; only release any remaining active turn count back to idle.
+            # Keep resident shard alive in pool; only release orphan active_turns when no concurrent
+            # channels still hold an active session on this resident shard.
+            with self._dispatch_lock:
+                remaining_active = sum(
+                    1
+                    for s in self._active_sessions.values()
+                    if s.seat_id == self.config.chief.id and s.conversational and s.leader_key == lk
+                )
             snap = self.leader_pool.get_leader(lk)
-            while snap is not None and snap.active_turns > 0:
+            while snap is not None and snap.active_turns > remaining_active:
                 snap = self.leader_pool.release_turn(lk)
                 aborted_turns += 1
             after = self.leader_pool.get_leader(lk)

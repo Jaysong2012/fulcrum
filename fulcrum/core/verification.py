@@ -6,8 +6,9 @@ from dataclasses import asdict, dataclass
 import os
 import re
 import subprocess
+import threading
 import time
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from fulcrum.core.guardrails import redact_secrets
 from fulcrum.core.runtime import kill_process_group
@@ -101,10 +102,14 @@ def run_required_checks(
     *,
     timeout_sec: float = DEFAULT_CHECK_TIMEOUT_SEC,
     extra_secrets: Iterable[str] = (),
+    cancel_event: Optional[threading.Event] = None,
+    on_proc_start: Optional[Callable[[subprocess.Popen], None]] = None,
+    on_proc_end: Optional[Callable[[subprocess.Popen], None]] = None,
 ) -> Tuple[bool, List[CheckResult]]:
     """
     Executes each command in `work_dir` inside an isolated process group (`start_new_session=True`),
-    enforces per-command timeout with `kill_process_group`, strips sensitive env vars, and redacts outputs.
+    enforces per-command timeout with `kill_process_group`, strips sensitive env vars, redacts outputs,
+    and responds immediately to `cancel_event` / subprocess registration callbacks for emergency stops.
     """
     cmds = normalize_required_checks(commands)
     if not cmds:
@@ -116,8 +121,22 @@ def run_required_checks(
     all_passed = True
 
     for cmd in cmds:
+        if cancel_event is not None and cancel_event.is_set():
+            all_passed = False
+            results.append(
+                CheckResult(
+                    command=cmd,
+                    exit_code=-1,
+                    passed=False,
+                    timed_out=False,
+                    output_tail="[Cancelled by emergency stop]",
+                    duration_sec=0.0,
+                )
+            )
+            break
         started = time.monotonic()
         timed_out = False
+        cancelled = False
         exit_code = -1
         raw_output = ""
         proc: Optional[subprocess.Popen] = None
@@ -133,10 +152,22 @@ def run_required_checks(
                 errors="replace",
                 start_new_session=True,
             )
+            if on_proc_start is not None:
+                try:
+                    on_proc_start(proc)
+                except Exception:
+                    pass
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                kill_process_group(proc.pid)
             try:
                 stdout_data, _ = proc.communicate(timeout=per_cmd_timeout)
                 raw_output = stdout_data or ""
                 exit_code = int(proc.returncode if proc.returncode is not None else -1)
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled = True
+                    exit_code = -1
+                    raw_output = f"{raw_output}\n[Cancelled by emergency stop]".strip()
             except subprocess.TimeoutExpired as exc:
                 timed_out = True
                 exit_code = -1
@@ -153,15 +184,21 @@ def run_required_checks(
             raw_output = f"[Check launch error: {exc}]"
             exit_code = -1
         finally:
-            if proc is not None and proc.poll() is None:
-                kill_process_group(proc.pid)
-                try:
-                    proc.wait(timeout=1.0)
-                except Exception:
-                    pass
+            if proc is not None:
+                if proc.poll() is None:
+                    kill_process_group(proc.pid)
+                    try:
+                        proc.wait(timeout=1.0)
+                    except Exception:
+                        pass
+                if on_proc_end is not None:
+                    try:
+                        on_proc_end(proc)
+                    except Exception:
+                        pass
 
         duration = max(0.0, time.monotonic() - started)
-        passed = (not timed_out) and (exit_code == 0)
+        passed = (not timed_out) and (not cancelled) and (exit_code == 0)
         if not passed:
             all_passed = False
         results.append(
@@ -174,6 +211,8 @@ def run_required_checks(
                 duration_sec=round(duration, 3),
             )
         )
+        if cancelled:
+            break
 
     return all_passed, results
 
