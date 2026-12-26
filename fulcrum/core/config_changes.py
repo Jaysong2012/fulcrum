@@ -353,6 +353,10 @@ def prepare_changes(cfg, changes, private=None):
         raise ValueError("execution.worker_idle_timeout_sec 必须大于等于 1。")
     if int(exec_doc.get("worker_max_wall_sec", 3600)) < 1:
         raise ValueError("execution.worker_max_wall_sec 必须大于等于 1。")
+    if not (1 <= int(exec_doc.get("max_active_leaders", 6)) <= 32):
+        raise ValueError("execution.max_active_leaders 必须是 1 至 32 的整数。")
+    if int(exec_doc.get("leader_idle_sec", 300)) < 0:
+        raise ValueError("execution.leader_idle_sec 不能为负数。")
     after = config_from_dict(cfg.config_path, doc)
     if "native_cli" in after.runtime and not after.can_detect_native:
         doc["runtime"]["native_cli"] = []

@@ -179,6 +179,8 @@ class SessionRecord:
     ctx_tokens: int = 0
     compact_count: int = 0
     session_scope: str = "owner"  # owner | external_readonly
+    leader_key: str = "owner:main"
+    caller_leader_key: str = ""
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
 

@@ -33,6 +33,9 @@
     "worker_idle_timeout_sec": 900,
     "worker_max_wall_sec": 3600,
     "multi_identity_enabled": false,
+    "max_active_leaders": 6,
+    "leader_idle_sec": 300,
+    "leader_per_channel": false,
     "waterline": {
       "hot_compact_tokens": 160000,
       "hot_compact_turns": 45,

@@ -285,7 +285,7 @@ class AgentCliConfig:
 
 @dataclass
 class ExecutionConfig:
-    """Dynamic worker pool execution budget, detached runner, watchdog, waterline & multi-identity configuration."""
+    """Dynamic worker pool & multi-leader execution budget, detached runner, watchdog, waterline & multi-identity config."""
 
     max_concurrent_workers: int = 3
     default_agent: str = "claude"
@@ -295,6 +295,9 @@ class ExecutionConfig:
     worker_idle_timeout_sec: int = 900
     worker_max_wall_sec: int = 3600
     multi_identity_enabled: bool = False
+    max_active_leaders: int = 6
+    leader_idle_sec: int = 300
+    leader_per_channel: bool = False
     waterline: TokenWaterlineConfig = field(default_factory=TokenWaterlineConfig)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -307,6 +310,9 @@ class ExecutionConfig:
             "worker_idle_timeout_sec": self.worker_idle_timeout_sec,
             "worker_max_wall_sec": self.worker_max_wall_sec,
             "multi_identity_enabled": self.multi_identity_enabled,
+            "max_active_leaders": self.max_active_leaders,
+            "leader_idle_sec": self.leader_idle_sec,
+            "leader_per_channel": self.leader_per_channel,
             "waterline": self.waterline.to_dict(),
         }
 
@@ -472,6 +478,10 @@ class FulcrumConfig:
     @property
     def handoff_dir(self) -> str:
         return os.path.join(self.data_dir, "handoff")
+
+    @property
+    def leaders_dir(self) -> str:
+        return os.path.join(self.data_dir, "leaders")
 
     @property
     def gateways(self) -> Dict[str, GatewayProfile]:
@@ -748,6 +758,11 @@ def _parse_execution(
     raw_wall_to = data.get("worker_max_wall_sec")
     worker_max_wall_sec = max(1, int(raw_wall_to)) if raw_wall_to is not None else 3600
     multi_identity_enabled = bool(data.get("multi_identity_enabled", False))
+    raw_max_leaders = data.get("max_active_leaders")
+    max_active_leaders = max(1, int(raw_max_leaders)) if raw_max_leaders is not None else 6
+    raw_leader_idle = data.get("leader_idle_sec")
+    leader_idle_sec = max(0, int(raw_leader_idle)) if raw_leader_idle is not None else 300
+    leader_per_channel = bool(data.get("leader_per_channel", False))
     waterline = TokenWaterlineConfig.from_dict(data.get("waterline"))
     return ExecutionConfig(
         max_concurrent_workers=max_workers,
@@ -758,6 +773,9 @@ def _parse_execution(
         worker_idle_timeout_sec=worker_idle_timeout_sec,
         worker_max_wall_sec=worker_max_wall_sec,
         multi_identity_enabled=multi_identity_enabled,
+        max_active_leaders=max_active_leaders,
+        leader_idle_sec=leader_idle_sec,
+        leader_per_channel=leader_per_channel,
         waterline=waterline,
     )
 
