@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import datetime
 import re
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from fulcrum.config import AgentSeatConfig
 from fulcrum.core.decision import parse_decision_options
@@ -19,6 +20,9 @@ _READONLY_ALLOWED_COMMANDS = frozenset({
 })
 _OWNER_ONLY_QUERY_COMMANDS = frozenset({
     "/status",
+    "/board",
+    "/team",
+    "/done",
     "/workers",
     "/fleet",
     "/eng",
@@ -153,8 +157,195 @@ def format_status_markdown(kernel: Any) -> str:
         "",
         format_fleet_markdown(kernel),
         "",
-        "可用指令　`/goals` · `/goal <brief>` · `/items` · `/topics` · `/todo` · `/approve <id>` · `/reject <id>` · `/inject <instance_id> <指令>` · `/status` · `/workers` · `/agents` · `/gateway` · `/stop` · `/new`",
+        "可用指令　`/board` · `/team` · `/done` · `/goals` · `/goal <brief>` · `/items` · `/topics` · `/todo` · `/approve <id>` · `/reject <id>` · `/inject <instance_id> <指令>` · `/status` · `/workers` · `/agents` · `/gateway` · `/stop` · `/new`",
     ]
+    return "\n".join(lines)
+
+
+def format_board_markdown(kernel: Any) -> str:
+    """Layer 1 0-token single-screen real-time workbench态势板 (/board)."""
+    snap = kernel.fleet_snapshot()
+    adapters = snap.get("adapters") or []
+    with kernel._dispatch_lock:
+        queued_chats = sum(len(q) for q in kernel._pending_by_queue.values())
+        active_chat_queues = len(kernel._active_by_queue)
+    leaders = kernel.leader_pool.list_leaders(include_stopped=False)
+    active_leaders = [l for l in leaders if l.active_turns > 0 or l.status == "running"]
+    max_leaders = kernel.leader_pool.max_active_leaders
+
+    active_total = snap.get("active_worker_count", 0)
+    max_total = snap.get("max_concurrent_workers", 1)
+    active_write = snap.get("active_write_worker_count", 0)
+    max_write = snap.get("max_write_workers", max_total)
+    active_read = snap.get("active_read_worker_count", 0)
+    queued_dispatches = snap.get("queued_dispatches_count", 0)
+
+    instances = snap.get("instances") or []
+    running_workers = [
+        inst for inst in instances
+        if inst.get("status") in ("starting", "running", "queued", "waiting_gate")
+    ]
+    pending_decisions = kernel.store.list_decisions(status="pending", limit=8)
+    pending_total = kernel.store.pending_decision_count()
+    topics = kernel.store.list_topics(limit=10)
+    active_topics = [t for t in topics if t.get("mode") != "settled"] or topics[:5]
+
+    lines = [
+        f"🧭 **Fulcrum 超级工作台态势板 (`/board`)** · `{snap['node_name']}`",
+        "",
+        "### Layer 1 · 通道与快速队列",
+        f"- **已挂载通道** ({len(adapters)})：`{', '.join(adapters) or 'none'}`",
+        f"- **会话排队**：活跃通道 `{active_chat_queues}` · 待处理入站 `{queued_chats}`",
+        "",
+        "### Layer 2 · Leader 编排池",
+        f"- **并发占用**：`{len(active_leaders)}/{max_leaders}` 运行中 · 池内总计 `{len(leaders)}` 个分片",
+    ]
+    if not leaders:
+        lines.append("- （当前无活跃或温待命 Leader 分片）")
+    else:
+        for ldr in leaders[:8]:
+            res_tag = " · `常驻`" if ldr.is_resident else ""
+            lines.append(
+                f"  - **`{ldr.leader_key}`** [`{ldr.scope}`] `{ldr.status}`"
+                f" · turns={ldr.active_turns} · ctx={ldr.ctx_tokens}{res_tag}"
+            )
+
+    lines.extend([
+        "",
+        "### Layer 3 · Worker 读写分级配额",
+        f"- **总并发**：`{active_total}/{max_total}` · **写配额**：`{active_write}/{max_write}` · "
+        f"**只读运行**：`{active_read}` · **排队中**：`{queued_dispatches}`",
+    ])
+    if not running_workers:
+        lines.append("- （当前无在途或排队 Worker）")
+    else:
+        for inst in running_workers[:10]:
+            mode_tag = "读" if inst.get("exec_mode") == "read" else "写"
+            owner_lk = inst.get("caller_leader_key") or inst.get("leader_key") or "owner:main"
+            lines.append(
+                f"  - **`{inst['instance_id']}`** [`{mode_tag}`/`{inst.get('agent_id', '')}`] "
+                f"`{inst.get('status', '')}` ← `{owner_lk}` · {inst.get('title') or inst.get('last_step', '')}"
+            )
+
+    lines.extend(["", f"### 待拍板 L2 队列 (`{pending_total}`)"])
+    if not pending_decisions:
+        lines.append("- Inbox Zero：当前无待拍板事项。")
+    else:
+        for item in pending_decisions:
+            tag = f"#{item.short_no}" if item.short_no > 0 else item.decision_id
+            lines.append(
+                f"- **`{tag}`** [`{item.scope}`] {item.title[:80]} (`{item.decision_id}`)"
+            )
+
+    lines.extend(["", f"### 活跃 Topic ({len(active_topics)})"])
+    if not active_topics:
+        lines.append("- （当前无活跃议题）")
+    else:
+        for t in active_topics[:8]:
+            holder = f" · holder=`{t['holder_instance_id']}`" if t.get("holder_instance_id") else ""
+            lines.append(f"- **`{t['topic_key']}`** [`{t['mode']}`]{holder}")
+
+    return "\n".join(lines)
+
+
+def format_team_markdown(kernel: Any) -> str:
+    """Layer 1 0-token unified Leader -> Worker ownership hierarchy tree (/team)."""
+    leaders = kernel.leader_pool.list_leaders(include_stopped=False)
+    leader_map: Dict[str, Any] = {l.leader_key: l for l in leaders}
+    instances = kernel.list_instances(include_released=False, limit=60)
+    visible_workers = [
+        inst for inst in instances
+        if inst.get("status") in ("starting", "running", "warm_standby", "idle", "queued", "waiting_gate")
+        or inst.get("keep_open")
+    ]
+
+    workers_by_leader: Dict[str, List[Dict[str, Any]]] = {lk: [] for lk in leader_map}
+    for inst in visible_workers:
+        lk = str(inst.get("caller_leader_key") or inst.get("leader_key") or "owner:main").strip() or "owner:main"
+        workers_by_leader.setdefault(lk, []).append(inst)
+
+    if not workers_by_leader:
+        workers_by_leader["owner:main"] = []
+
+    ordered_keys = sorted(
+        workers_by_leader.keys(),
+        key=lambda k: (k != "owner:main", k not in leader_map, k),
+    )
+
+    lines = [
+        f"🌳 **Leader → Worker 编排层级树 (`/team`)** · Leader `{len(leader_map)}/{kernel.leader_pool.max_active_leaders}` · Worker `{len(visible_workers)}`",
+    ]
+    for lk in ordered_keys:
+        ldr = leader_map.get(lk)
+        if ldr is not None:
+            res_tag = " · 常驻" if ldr.is_resident else ""
+            hdr = f"- **`{lk}`** ({ldr.label}) · `{ldr.status}` · `{ldr.scope}`{res_tag}"
+        else:
+            hdr = f"- **`{lk}`** · `standby`"
+        lines.append(hdr)
+        wlist = workers_by_leader.get(lk) or []
+        if not wlist:
+            lines.append("  └─ *(无在途 Worker)*")
+            continue
+        for idx, inst in enumerate(wlist):
+            branch = "└─" if idx == len(wlist) - 1 else "├─"
+            mode_tag = "读" if inst.get("exec_mode") == "read" else "写"
+            st = inst.get("status", "idle")
+            st_cn = _INSTANCE_STATUS_LABELS.get(st, st)
+            title = inst.get("title") or inst.get("last_step") or inst.get("task_id", "")
+            lines.append(
+                f"  {branch} **`{inst['instance_id']}`** [`{mode_tag}` · `{inst.get('agent_id', '')}`] "
+                f"`{st}` ({st_cn}) — {str(title)[:80]}"
+            )
+    return "\n".join(lines)
+
+
+def format_done_markdown(kernel: Any) -> str:
+    """Layer 1 0-token today's autonomous closure ledger (/done)."""
+    now_dt = datetime.datetime.now()
+    day_start = now_dt.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    summary = kernel.store.today_done_summary(day_start, limit=15)
+    date_str = now_dt.strftime("%Y-%m-%d")
+
+    lines = [
+        f"🏆 **今日自主闭环战果台账 (`/done`)** · `{date_str}`",
+        f"- **已完成委托 (Goal)**：`{summary['goals_total']}` · "
+        f"**已完成 Worker**：`{summary['sessions_total']}` · "
+        f"**L1 自治闭环**：`{summary['l1_total']}` · "
+        f"**L2 已决项**：`{summary['l2_total']}`",
+    ]
+
+    if summary["goals"]:
+        lines.append("\n**已完成委托**")
+        for g in summary["goals"][:8]:
+            lines.append(f"- `{g['id']}`：{str(g.get('brief') or '')[:90]}")
+
+    if summary["sessions"]:
+        lines.append("\n**已完成 Worker 任务**")
+        for s in summary["sessions"][:8]:
+            mode_tag = "读" if s.exec_mode == "read" else "写"
+            owner_lk = s.caller_leader_key or s.leader_key or "owner:main"
+            lines.append(f"- `{s.instance_id or s.task_id}` [`{mode_tag}` ← `{owner_lk}`]：{s.title[:80]}")
+
+    if summary["l1_audits"]:
+        lines.append("\n**L1 自治记录**")
+        for a in summary["l1_audits"][:8]:
+            lines.append(f"- `{a.audit_id}`：{a.title[:70]} — {a.action[:70]}")
+
+    if summary["l2_decisions"]:
+        lines.append("\n**L2 已决项**")
+        for d in summary["l2_decisions"][:8]:
+            tag = f"#{d.short_no}" if d.short_no > 0 else d.decision_id
+            lines.append(f"- `{tag}` [`{d.status}`] {d.title[:70]} → {d.resolution[:70]}")
+
+    if (
+        summary["goals_total"] == 0
+        and summary["sessions_total"] == 0
+        and summary["l1_total"] == 0
+        and summary["l2_total"] == 0
+    ):
+        lines.append("\n今日尚无已闭环战果记录。")
+
     return "\n".join(lines)
 
 
@@ -333,6 +524,12 @@ def try_handle_slash_command(
 
     if cmd == "/status":
         reply = format_status_markdown(kernel)
+    elif cmd == "/board":
+        reply = format_board_markdown(kernel)
+    elif cmd == "/team":
+        reply = format_team_markdown(kernel)
+    elif cmd == "/done":
+        reply = format_done_markdown(kernel)
     elif cmd in ("/workers", "/fleet", "/eng"):
         reply = format_fleet_markdown(kernel)
     elif cmd == "/agents":

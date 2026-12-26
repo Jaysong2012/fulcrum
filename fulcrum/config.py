@@ -288,6 +288,7 @@ class ExecutionConfig:
     """Dynamic worker pool & multi-leader execution budget, detached runner, watchdog, waterline & multi-identity config."""
 
     max_concurrent_workers: int = 3
+    max_write_workers: int = 3
     default_agent: str = "claude"
     idle_warm_sec: int = 300
     auto_release: bool = True
@@ -303,6 +304,7 @@ class ExecutionConfig:
     def to_dict(self) -> Dict[str, Any]:
         return {
             "max_concurrent_workers": self.max_concurrent_workers,
+            "max_write_workers": self.max_write_workers,
             "default_agent": self.default_agent,
             "idle_warm_sec": self.idle_warm_sec,
             "auto_release": self.auto_release,
@@ -738,6 +740,16 @@ def _parse_execution(
     else:
         max_workers = max(1, len(workers))
 
+    if "max_write_workers" in data and data["max_write_workers"] is not None:
+        max_write_workers = int(data["max_write_workers"])
+        if not (1 <= max_write_workers <= max_workers):
+            raise ValueError(
+                f"execution.max_write_workers must satisfy 1 <= max_write_workers <= max_concurrent_workers "
+                f"(got max_write_workers={max_write_workers}, max_concurrent_workers={max_workers})"
+            )
+    else:
+        max_write_workers = max(1, min(3, max_workers))
+
     raw_default_agent = data.get("default_agent")
     if isinstance(raw_default_agent, str) and raw_default_agent.strip():
         default_agent = normalize_agent_id(raw_default_agent)
@@ -766,6 +778,7 @@ def _parse_execution(
     waterline = TokenWaterlineConfig.from_dict(data.get("waterline"))
     return ExecutionConfig(
         max_concurrent_workers=max_workers,
+        max_write_workers=max_write_workers,
         default_agent=default_agent,
         idle_warm_sec=idle_warm_sec,
         auto_release=auto_release,

@@ -26,6 +26,7 @@
   },
   "execution": {
     "max_concurrent_workers": 3,
+    "max_write_workers": 3,
     "default_agent": "claude",
     "idle_warm_sec": 300,
     "auto_release": true,

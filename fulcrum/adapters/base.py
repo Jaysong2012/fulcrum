@@ -43,6 +43,26 @@ class ChannelAdapter(abc.ABC):
         """Optional hook: adds an emoji receipt on a message. Returns True if applied."""
         return False
 
+    def on_message_recalled(
+        self,
+        channel_id: str,
+        message_id: str,
+        *,
+        session_scope: str = "owner",
+        peer_id: str = "",
+    ) -> Dict[str, Any]:
+        """Optional hook: routes a recalled inbound message to the kernel for 0-token emergency stop."""
+        handler = getattr(self.kernel, "handle_recall", None)
+        if callable(handler):
+            return handler(
+                self.name,
+                channel_id,
+                message_id,
+                session_scope=session_scope,
+                peer_id=peer_id,
+            )
+        return {"ok": False, "error": "recall_not_supported"}
+
     def on_stream_event(self, event: StreamEvent) -> None:
         """Optional hook: receives live tool-use / thinking telemetry for real-time UI indicators."""
 
