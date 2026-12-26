@@ -61,6 +61,12 @@ class DispatchSpec:
     topic_mode: str = "read"  # read | write
     exclusive_write: bool = False
     caller_key: str = ""
+    exec_mode: str = ""  # read | write | "" (derived from permission_mode / session_scope)
+    required_checks: List[str] = field(default_factory=list)
+    check_timeout_sec: float = 120.0
+    caller_leader_key: str = ""
+    peer_id: str = ""
+    trigger_message_id: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -179,6 +185,10 @@ class SessionRecord:
     ctx_tokens: int = 0
     compact_count: int = 0
     session_scope: str = "owner"  # owner | external_readonly
+    leader_key: str = "owner:main"
+    caller_leader_key: str = ""
+    exec_mode: str = ""  # read | write | ""
+    trigger_message_id: str = ""
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
 

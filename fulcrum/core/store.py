@@ -196,6 +196,22 @@ CREATE TABLE IF NOT EXISTS topic_subscribers (
     PRIMARY KEY (topic_key, subscriber_key)
 );
 CREATE INDEX IF NOT EXISTS idx_topic_subscribers_topic ON topic_subscribers(topic_key, subscribed_at ASC);
+
+CREATE TABLE IF NOT EXISTS leaders (
+    leader_key TEXT PRIMARY KEY,
+    scope TEXT NOT NULL DEFAULT 'owner',
+    label TEXT NOT NULL DEFAULT '',
+    adapter TEXT NOT NULL DEFAULT '',
+    channel_id TEXT NOT NULL DEFAULT '',
+    workspace_dir TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'idle',
+    session_id TEXT NOT NULL DEFAULT '',
+    ctx_tokens INTEGER NOT NULL DEFAULT 0,
+    is_resident INTEGER NOT NULL DEFAULT 0,
+    last_active_at REAL NOT NULL,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_leaders_status_active ON leaders(status, last_active_at DESC);
 """
 
 
@@ -230,12 +246,22 @@ class StateStore:
             ("ctx_tokens", "INTEGER NOT NULL DEFAULT 0"),
             ("compact_count", "INTEGER NOT NULL DEFAULT 0"),
             ("session_scope", "TEXT NOT NULL DEFAULT 'owner'"),
+            ("leader_key", "TEXT NOT NULL DEFAULT 'owner:main'"),
+            ("caller_leader_key", "TEXT NOT NULL DEFAULT ''"),
+            ("exec_mode", "TEXT NOT NULL DEFAULT ''"),
+            ("trigger_message_id", "TEXT NOT NULL DEFAULT ''"),
         )
         for col, ddl in session_additions:
             if col not in session_cols:
                 self._conn.execute(f"ALTER TABLE sessions ADD COLUMN {col} {ddl}")
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_sessions_instance_id ON sessions(instance_id, updated_at DESC)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sessions_leader_key ON sessions(leader_key, updated_at DESC)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sessions_trigger_message_id ON sessions(trigger_message_id)"
         )
 
         decision_cols = {row[1] for row in self._conn.execute("PRAGMA table_info(decisions)").fetchall()}
@@ -356,9 +382,10 @@ class StateStore:
                     status, conversational, callback_chief, initialized, sticky_closed,
                     turn_count, worktrees_json, last_step, last_result_preview, gateway_slot,
                     instance_id, agent_id, model, effort, keep_open, profile_id,
-                    ctx_tokens, compact_count, session_scope,
+                    ctx_tokens, compact_count, session_scope, leader_key, caller_leader_key,
+                    exec_mode, trigger_message_id,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(task_id) DO UPDATE SET
                     seat_id=excluded.seat_id,
                     seat_name=excluded.seat_name,
@@ -385,6 +412,10 @@ class StateStore:
                     ctx_tokens=excluded.ctx_tokens,
                     compact_count=excluded.compact_count,
                     session_scope=excluded.session_scope,
+                    leader_key=excluded.leader_key,
+                    caller_leader_key=excluded.caller_leader_key,
+                    exec_mode=excluded.exec_mode,
+                    trigger_message_id=excluded.trigger_message_id,
                     updated_at=excluded.updated_at
                 """,
                 (
@@ -414,6 +445,10 @@ class StateStore:
                     int(rec.ctx_tokens or 0),
                     int(rec.compact_count or 0),
                     rec.session_scope or "owner",
+                    rec.leader_key or "owner:main",
+                    rec.caller_leader_key or "",
+                    rec.exec_mode or "",
+                    rec.trigger_message_id or "",
                     rec.created_at,
                     rec.updated_at,
                 ),
@@ -448,6 +483,10 @@ class StateStore:
             ctx_tokens=int(row["ctx_tokens"]) if "ctx_tokens" in keys else 0,
             compact_count=int(row["compact_count"]) if "compact_count" in keys else 0,
             session_scope=(row["session_scope"] or "owner") if "session_scope" in keys else "owner",
+            leader_key=(row["leader_key"] or "owner:main") if "leader_key" in keys else "owner:main",
+            caller_leader_key=(row["caller_leader_key"] or "") if "caller_leader_key" in keys else "",
+            exec_mode=(row["exec_mode"] or "") if "exec_mode" in keys else "",
+            trigger_message_id=(row["trigger_message_id"] or "") if "trigger_message_id" in keys else "",
             created_at=float(row["created_at"]),
             updated_at=float(row["updated_at"]),
         )
@@ -481,22 +520,34 @@ class StateStore:
         conversational: bool,
         *,
         session_scope: Optional[str] = None,
+        leader_key: Optional[str] = None,
     ) -> Optional[SessionRecord]:
+        clauses = ["seat_id=?", "source_adapter=?", "channel_id=?", "conversational=?"]
+        params: List[Any] = [seat_id, source, channel_id, conversational]
+        if session_scope:
+            clauses.append("session_scope=?")
+            params.append(session_scope)
+        if leader_key:
+            clauses.append("leader_key=?")
+            params.append(leader_key)
+        where = " AND ".join(clauses)
         with self._lock:
-            if session_scope:
-                row = self._conn.execute(
-                    "SELECT * FROM sessions WHERE seat_id=? AND source_adapter=? AND channel_id=? "
-                    "AND conversational=? AND session_scope=? "
-                    "ORDER BY updated_at DESC, rowid DESC LIMIT 1",
-                    (seat_id, source, channel_id, conversational, session_scope),
-                ).fetchone()
-            else:
-                row = self._conn.execute(
-                    "SELECT * FROM sessions WHERE seat_id=? AND source_adapter=? AND channel_id=? AND conversational=? "
-                    "ORDER BY updated_at DESC, rowid DESC LIMIT 1",
-                    (seat_id, source, channel_id, conversational),
-                ).fetchone()
+            row = self._conn.execute(
+                f"SELECT * FROM sessions WHERE {where} ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+                params,
+            ).fetchone()
             return self._row_to_session(row) if row else None
+
+    def list_sessions_by_trigger_message(self, trigger_message_id: str, limit: int = 50) -> List[SessionRecord]:
+        mid = str(trigger_message_id or "").strip()
+        if not mid:
+            return []
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM sessions WHERE trigger_message_id = ? ORDER BY updated_at DESC LIMIT ?",
+                (mid, max(1, int(limit))),
+            ).fetchall()
+            return [self._row_to_session(r) for r in rows]
 
     def list_sessions(self, seat_id: Optional[str] = None, limit: int = 50, *, include_planners: bool = True) -> List[SessionRecord]:
         filters, args = [], []
@@ -1482,3 +1533,185 @@ class StateStore:
             if subs:
                 self._conn.execute("DELETE FROM topic_subscribers WHERE topic_key = ?", (topic_key,))
             return subs
+
+    # ── Leaders (Layer 2 Multi-Instance LeaderPool) ───────────────────────────
+
+    @staticmethod
+    def _row_to_leader(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            "leader_key": row["leader_key"],
+            "scope": row["scope"],
+            "label": row["label"],
+            "adapter": row["adapter"],
+            "channel_id": row["channel_id"],
+            "workspace_dir": row["workspace_dir"],
+            "status": row["status"],
+            "session_id": row["session_id"],
+            "ctx_tokens": int(row["ctx_tokens"] or 0),
+            "is_resident": bool(row["is_resident"]),
+            "last_active_at": float(row["last_active_at"]),
+            "created_at": float(row["created_at"]),
+        }
+
+    def upsert_leader(self, leader: Dict[str, Any]) -> Dict[str, Any]:
+        now = float(leader.get("last_active_at") or time.time())
+        created = float(leader.get("created_at") or now)
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO leaders (
+                    leader_key, scope, label, adapter, channel_id, workspace_dir,
+                    status, session_id, ctx_tokens, is_resident, last_active_at, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(leader_key) DO UPDATE SET
+                    scope=excluded.scope,
+                    label=excluded.label,
+                    adapter=excluded.adapter,
+                    channel_id=excluded.channel_id,
+                    workspace_dir=excluded.workspace_dir,
+                    status=excluded.status,
+                    session_id=excluded.session_id,
+                    ctx_tokens=excluded.ctx_tokens,
+                    is_resident=excluded.is_resident,
+                    last_active_at=excluded.last_active_at
+                """,
+                (
+                    str(leader["leader_key"]),
+                    str(leader.get("scope") or "owner"),
+                    str(leader.get("label") or ""),
+                    str(leader.get("adapter") or ""),
+                    str(leader.get("channel_id") or ""),
+                    str(leader.get("workspace_dir") or ""),
+                    str(leader.get("status") or "idle"),
+                    str(leader.get("session_id") or ""),
+                    int(leader.get("ctx_tokens") or 0),
+                    int(bool(leader.get("is_resident", False))),
+                    now,
+                    created,
+                ),
+            )
+            row = self._conn.execute(
+                "SELECT * FROM leaders WHERE leader_key = ?", (str(leader["leader_key"]),)
+            ).fetchone()
+            return self._row_to_leader(row)
+
+    def get_leader(self, leader_key: str) -> Optional[Dict[str, Any]]:
+        if not leader_key:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM leaders WHERE leader_key = ?", (str(leader_key),)
+            ).fetchone()
+            return self._row_to_leader(row) if row else None
+
+    def list_leaders(
+        self,
+        *,
+        status: Optional[str] = None,
+        scope: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        clauses: List[str] = []
+        params: List[Any] = []
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        if scope:
+            clauses.append("scope = ?")
+            params.append(scope)
+        where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+        params.append(max(1, int(limit)))
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM leaders {where}ORDER BY is_resident DESC, last_active_at DESC, leader_key ASC LIMIT ?",
+                params,
+            ).fetchall()
+            return [self._row_to_leader(r) for r in rows]
+
+    def delete_leader(self, leader_key: str) -> bool:
+        if not leader_key:
+            return False
+        with self._lock, self._conn:
+            cur = self._conn.execute("DELETE FROM leaders WHERE leader_key = ?", (str(leader_key),))
+            return bool(cur.rowcount)
+
+    def list_sessions_by_leader(self, leader_key: str, limit: int = 50) -> List[SessionRecord]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM sessions WHERE leader_key = ? ORDER BY updated_at DESC LIMIT ?",
+                (str(leader_key), max(1, int(limit))),
+            ).fetchall()
+            return [self._row_to_session(r) for r in rows]
+
+    def today_done_summary(self, since_ts: float, *, limit: int = 20) -> Dict[str, Any]:
+        """Aggregates completed Goals, finished Worker Sessions, L1 audits & resolved L2 decisions since `since_ts`."""
+        ts = float(since_ts)
+        lim = max(1, int(limit))
+        with self._lock:
+            goal_rows = self._conn.execute(
+                "SELECT document FROM goals WHERE status = 'completed' AND updated_at >= ? "
+                "ORDER BY updated_at DESC LIMIT ?",
+                (ts, lim),
+            ).fetchall()
+            goal_total = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM goals WHERE status = 'completed' AND updated_at >= ?",
+                    (ts,),
+                ).fetchone()[0]
+            )
+            sess_rows = self._conn.execute(
+                "SELECT * FROM sessions WHERE conversational = 0 AND status = 'done' AND updated_at >= ? "
+                "ORDER BY updated_at DESC LIMIT ?",
+                (ts, lim),
+            ).fetchall()
+            sess_total = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM sessions WHERE conversational = 0 AND status = 'done' AND updated_at >= ?",
+                    (ts,),
+                ).fetchone()[0]
+            )
+            audit_rows = self._conn.execute(
+                "SELECT * FROM audit_logs WHERE level = 'L1' AND created_at >= ? "
+                "ORDER BY created_at DESC LIMIT ?",
+                (ts, lim),
+            ).fetchall()
+            audit_total = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM audit_logs WHERE level = 'L1' AND created_at >= ?",
+                    (ts,),
+                ).fetchone()[0]
+            )
+            dec_rows = self._conn.execute(
+                "SELECT * FROM decisions WHERE status IN ('resolved', 'rejected') AND updated_at >= ? "
+                "ORDER BY updated_at DESC LIMIT ?",
+                (ts, lim),
+            ).fetchall()
+            dec_total = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM decisions WHERE status IN ('resolved', 'rejected') AND updated_at >= ?",
+                    (ts,),
+                ).fetchone()[0]
+            )
+        return {
+            "goals_total": goal_total,
+            "goals": [json.loads(r["document"]) for r in goal_rows],
+            "sessions_total": sess_total,
+            "sessions": [self._row_to_session(r) for r in sess_rows],
+            "l1_total": audit_total,
+            "l1_audits": [
+                AuditLogEntry(
+                    audit_id=r["audit_id"],
+                    level=r["level"],
+                    title=r["title"],
+                    action=r["action"],
+                    reason=r["reason"],
+                    seat_id=r["seat_id"],
+                    decision_id=r["decision_id"],
+                    links=json.loads(r["links_json"] or "[]"),
+                    created_at=float(r["created_at"]),
+                )
+                for r in audit_rows
+            ],
+            "l2_total": dec_total,
+            "l2_decisions": [self._row_to_decision(r) for r in dec_rows],
+        }

@@ -495,6 +495,7 @@ def build_zero_token_handoff_memo(
     scope_key: str = "",
     session_scope: str = "owner",
     max_chars: int = 1500,
+    persist: bool = True,
 ) -> tuple[str, str]:
     """
     0-Token local HANDOFF_MEMO builder: strictly reads SQLite without waking any LLM.
@@ -598,6 +599,11 @@ def build_zero_token_handoff_memo(
         lines.append(" ".join(prev_session.last_result_preview.split())[:400])
 
     raw_memo = "\n".join(lines)
+    if not persist:
+        safe_content = redact_secrets(raw_memo.strip(), secrets)
+        if max_chars > 0 and len(safe_content) > max_chars:
+            safe_content = safe_content[: max(0, max_chars - 16)].rstrip() + "\n...(truncated)"
+        return "", safe_content
     path = write_handoff_memo(
         config.data_dir,
         key,

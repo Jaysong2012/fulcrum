@@ -14,24 +14,55 @@ Fulcrum 是在用户工作站上运行的个人助理内核。用户把目标、
 
 ---
 
-## 新版核心架构：Coordinator + 动态 `WorkerPool` + 可选 `profiles`
+## 三层分立超级工作台架构全景
 
-Fulcrum 采用三层清晰分工，彻底取代旧版固定席位绑定：
+Fulcrum 采用清晰解耦的三层分立架构，彻底突破单助理串行瓶颈与读写混排互踩：
 
-1. **Coordinator（个人助理 `fleet.chief`）**：作为唯一长期对话入口与委托规划器。负责理解自然语言目标、维护委托上下文、按任务性质选择合适的 CLI 适配器/模型/推理强度（`effort`）或预设角色，并对工作结果做验收与汇总交付。
-2. **动态 `WorkerPool`（`WorkerInstance` 实例池）**：由 `execution.max_concurrent_workers`（默认 `3`）统一约束并发预算。每次分派都会按需生成独立的 `WorkerInstance`（以 `instance_id` 如 `wrk_...` 标识），记录实际 `agent_id`、`model`、`effort`、`profile_id`、`workspace` 与 `keep_open` 状态：
-   - **预算满额自动回收与排队**：当活跃实例数达到 `max_concurrent_workers` 时，内核先在锁外尝试回收最老的非 `keep_open` 且无未决工具权限的空闲/待命实例；若全部正在忙碌或受保护，新工单自动进入排队队列（`status="queued"`），一旦任意实例释放槽位即自动唤醒拉起。
-   - **`keep_open` 与空闲回收保护**：持久流式实例由各自单实例 watchdog 按 `execution.idle_warm_sec`（默认 300 秒）自动关闭空闲进程（保护 `keep_open=true` 与未决工具授权，进程退出后置 `done`）；同时 `WorkerPool` 暴露 `reap_idle()` 供显式空闲回收（`auto_release=true` 时置 `released`），并在并发满额派发前经 `reclaim_one_idle()` 主动回收最老的空闲槽位。对标记 `keep_open=true` 或存在未决工具授权的实例，内核严格保护其不被 watchdog、空闲回收或预算抢占，直至显式关闭 `keep_open` 或调用 `release`。
-3. **可选 `profiles`（可复用角色预设）**：在配置中按需声明命名预设（如 `profiles.reviewer`），封装常用组合（`agent`、`model`、`effort`、`permission_mode`、`role`、`workspace`、`system_prompt`、`system_prompt_file`、`gateway_id`）。派发任务时既可直接指定 `agent`/`model`/`effort`，也可引用 `profile` 并在单次派发中按需覆盖任意字段。
+```text
+Layer 1 · 通道与 0-Token 快速面（adapters/、commands.py、handle_recall）
+  ├─ Web 5 视图回环驾驶舱 / 微信 / 飞书 / 自定义 ChannelAdapter
+  ├─ 0-Token 态势面板：/board · /team · /done · /status · /workers · /todo · /topics
+  └─ 0-Token 交互控制：#N 秒批 L2 · /inject 热注入 · handle_recall 撤回急停
+                        │
+                        ▼
+Layer 2 · 多实例 LeaderPool 与同群公开滑窗（leader_pool.py、leader_routing.py）
+  ├─ 常驻 owner:main + 并行 owner:topic:<slug> / owner:ch:* + ext:* 只读分片
+  ├─ 受 execution.max_active_leaders（默认 6）并发上限与 leader_idle_sec（300s）温缓存回收约束
+  ├─ 物理隔离目录 <data_dir>/leaders/<slug>/handoff/HANDOFF_MEMO.md（0700/0600）
+  └─ 同群公开消息滑窗（GroupContextWindow，自动脱敏）+ Worker 精确回传 caller_leader_key
+                        │
+                        ▼
+Layer 3 · 读写分级动态 WorkerPool + 防打架 + 机器验收 + 硬护栏
+  ├─ 读写分级闸门：总并发 max_concurrent_workers + 写配额 max_write_workers（只读任务绕过写配额）
+  ├─ AgentCliRegistry SPI（claude / codex / gemini / 自定义插件）+ 可选 profiles 预设
+  ├─ Detached Runner（重启自动重连）+ 双阈值看门狗 + 隔离 Git Worktree
+  ├─ TopicCoordinator（同作用域读在途复用 + 可选独占写锁 + 僵尸锁自愈 + 脱敏黑板）
+  ├─ required_checks 机器验收：写任务 2 轮自动修复（MAX_CHECK_REPAIR_ROUNDS=2）失败即熔断转任务级 L2 Gate
+  └─ L1/L2 三级 Scope 治理 + L3 原生 Hook / 流式强杀硬护栏
+```
+
+### 核心分层职责
+
+1. **Layer 1 通道与 0-Token 快速面**：按 `(source_adapter, channel_id, leader_key)` 独立排队，所有实时态势面板（`/board` 超级态势板、`/team` `Leader → Worker` 归属层级树、`/done` 今日自主闭环战果台账）、`#N` 秒批、活进度卡热注入与消息撤回急停（`handle_recall`）均由内核 0-Token 瞬时响应。
+2. **Layer 2 多实例 `LeaderPool`（`leader_pool.py` / `leader_routing.py`）**：
+   - 主人对话默认进入常驻 `owner:main` 分片；带 `topic_slug` 自动路由至并行 `owner:topic:<slug>`，开启 `execution.leader_per_channel=true` 时按渠道分片 `owner:ch:<adapter>:<channel>`；开启 `multi_identity_enabled=true` 后外部协作方严格落入 `ext:<adapter>:<channel>:<peer>` 只读分片。
+   - 受 `execution.max_active_leaders`（默认 `6`）并发信号量约束；非 resident 分片空闲满 `execution.leader_idle_sec`（默认 `300s`）自动回收释放内存槽位，同时在 SQLite `leaders` 表保留 `session_id` 支持 90 分钟 `--resume` 续接；常驻 `owner:main` 永久免疫回收，依托 `ctx_tokens` 三态水位保持健康。
+   - 同群公开消息（`is_public=True`）写入脱敏滑窗 `GroupContextWindow`，避免私人指令与密钥泄露；Worker 完成、失败或触发验收熔断时，严格按 `caller_leader_key` 精确回传发起该工单的 Leader 分片。
+3. **Layer 3 读写分级动态 `WorkerPool` 与可选 `profiles`**：
+   - **总并发与写配额双闸门**：`execution.max_concurrent_workers`（默认 `3`）约束总活跃 Worker 数，`execution.max_write_workers`（约束在 `1..max_concurrent_workers`）专管写任务（`exec_mode="write"`）。只读任务（`exec_mode="read"`，显式指定或由 `read_only` / `external_readonly` 推断）**不占写配额**，写配额占满时仍可在总并发余量内并行直通。
+   - **预算满额自动回收与排队**：达到总并发或写配额上限时，内核先在锁外按需调用 `reclaim_one_idle()` / `reclaim_one_idle(exec_mode="write")` 回收最老的非 `keep_open` 且无未决工具权限的空闲实例；仍满额则入 `_pending_dispatches` 排队（`status="queued"`），槽位释放时即时唤醒。
+   - **`required_checks` 2 轮自动修复与熔断（`fulcrum/core/verification.py`）**：写任务配置 `required_checks` 后，内核在剥离模型凭据的洁净环境中自动逐条执行验收命令；失败时把精简诊断回喂同一 Worker 自动修复，最多 `2` 轮（`MAX_CHECK_REPAIR_ROUNDS = 2`）；仍失败即触发熔断，将实例切至 `waiting_gate` 并创建非阻塞任务级 L2 Gate（`scope="task"`），杜绝无限烧 Token 空转。
+   - **`keep_open` 与空闲回收保护**：对标记 `keep_open=true` 或存在未决工具授权的实例，内核严格保护其不被 watchdog、空闲回收或预算抢占，直至显式关闭 `keep_open` 或调用 `release`。
+   - **可选 `profiles`（可复用角色预设）**：封装常用 `agent`/`model`/`effort`/`permission_mode`/`role`/`workspace`/`system_prompt` 组合，单次派发可按需覆盖任意字段。
 
 ### 旧版 `fleet.workers` 无损自动迁移规则
 
 升级已有安装时，无需手工重写配置文件或清空数据库：
-- **并发预算迁移**：若未显式配置 `execution.max_concurrent_workers`，内核自动取旧 `fleet.workers` 数量（至少为 `1`）。
+- **并发预算迁移**：若未显式配置 `execution.max_concurrent_workers`，内核自动取旧 `fleet.workers` 数量（至少为 `1`）；未配置 `max_write_workers` 时默认为 `max(1, min(3, max_concurrent_workers))`（当 `max_concurrent_workers > 3` 时默认上限为 `3`）。
 - **默认引擎迁移**：若未显式配置 `execution.default_agent`，自动从 `runtime.provider` 归一映射（`claude-code` → `claude`、`openai-codex` → `codex`）。
 - **角色预设派生**：若配置中未显式提供 `profiles`，内核自动将每个旧 `fleet.workers` 条目无损映射为同名 `profiles.<id>`，保留原有提示词、工作目录、权限模式与首选网关；旧式 `worker` 参数在 `/api/dispatch`、CLI 与委托协议中仍可按预设名匹配。
 - **二进制路径合并**：`agents.claude.bin` / `agents.codex.bin` 自动兼容读取旧 `runtime.claude_bin` / `runtime.codex_bin`。
-- **SQLite 增量迁移**：启动时自动执行幂等 `ALTER TABLE ... ADD COLUMN` 与 `CREATE TABLE IF NOT EXISTS`，为 `sessions` 补齐 `instance_id`、`agent_id`、`model`、`effort`、`keep_open`、`profile_id`、`ctx_tokens`、`compact_count`、`session_scope`，为 `decisions` 补齐 `scope`、`dispatch_id`、`short_no`、`initiator`、`source_channel`、`origin_quote`、`impact_summary`，并自动建立 `automations`、`automation_runs`、`items`、`topics`、`topic_subscribers` 表，历史数据零丢失。
+- **SQLite 增量迁移**：启动时自动执行幂等 `ALTER TABLE ... ADD COLUMN` 与 `CREATE TABLE IF NOT EXISTS`，为 `sessions` 补齐 `instance_id`、`agent_id`、`model`、`effort`、`keep_open`、`profile_id`、`ctx_tokens`、`compact_count`、`session_scope`、`leader_key`、`caller_leader_key`、`exec_mode`、`trigger_message_id`，为 `decisions` 补齐 `scope`、`dispatch_id`、`short_no`、`initiator`、`source_channel`、`origin_quote`、`impact_summary`，并自动建立 `automations`、`automation_runs`、`items`、`topics`、`topic_subscribers`、`leaders` 表，历史数据零丢失。
 
 ### Detached Worker 重启重连、双阈值看门狗与真实 `ctx_tokens` 水位
 
@@ -45,7 +76,7 @@ Fulcrum 采用三层清晰分工，彻底取代旧版固定席位绑定：
 
 1. **事件自动化（`fulcrum/core/automations.py`）**：内置标准库 5 字段 `cron`、`interval` 与签名入站 `webhook`（`POST /api/webhooks/<id>`，校验 `X-Fulcrum-Token` 或 HMAC-SHA256 `X-Fulcrum-Signature`，密钥仅存环境变量名不落库）。支持 `--precheck` 最小化环境前置脚本，非零退出以 **0 Token** 跳过模型拉起（`skipped_precheck`）。
 2. **四态事项分流（`fulcrum/core/items.py`）**：将工作严格分流为 `in_progress`、`waiting`（带 `waiting_note` 与可选 `automation_id`）、`needs_you`（强校验必须绑定有效未决 L2 `decision_id`，常规进度绝不污染负责人注意力）与 `done`（`canceled`），支持 CAS 乐观锁（版本冲突返回 HTTP `409`）及与 `DecisionCenter` 的自动联动。
-3. **0-Token 交互体验**：支持活进度卡原地编辑（`ChannelAdapter.edit_message`）、5 段自包含 L2 卡片与稳定短编号 `#N` 0-Token 秒批（`#1 1` / `#1 拒绝 原因`，支持 `react_message` 表情回执），以及直接回复进度卡或 `/inject <instance_id> <指令>` 0-Token 热注入在途 Worker。
+3. **0-Token 交互体验、三层工作台面板与撤回急停**：支持 `/board`（三层实时态势板）、`/team`（`Leader → Worker` 归属树）与 `/done`（今日自主闭环台账）0-Token 直出（对 `external_readonly` 拒绝）；支持活进度卡原地编辑（`ChannelAdapter.edit_message`）、5 段自包含 L2 卡片与稳定短编号 `#N` 0-Token 秒批（`#1 1` / `#1 拒绝 原因`，支持 `react_message` 表情回执）、直接回复进度卡或 `/inject <instance_id> <指令>` 热注入，以及消息撤回急停 `handle_recall`（精准终止 `trigger_message_id` 关联在途/排队 Leader 与 Worker 并级联作废未决工具权限与任务级 L2 Gate，`external_readonly` 越权撤回返 `403`）。
 
 ### 可选多身份 `SessionScope` 与 `TopicCoordinator` 防打架插件
 
@@ -146,7 +177,7 @@ Fulcrum 将 L2 待决项按 `scope` 精细分层，避免单个子任务的阻�
 
 ### 1. 持久化与隔离保障
 
-- **SQLite WAL 单源存储**：`fulcrum.db`（`0600`）统一保存 `sessions`、`goals`、`messages`、`execution_checks`、`pending_chats`、`delivery_outbox`、`decisions`、`decision_continuations`、`audit_logs`、`stream_events`、`automations`、`automation_runs`、`items`、`topics` 与 `topic_subscribers`。
+- **SQLite WAL 单源存储**：`fulcrum.db`（`0600`）统一保存 `sessions`、`goals`、`messages`、`execution_checks`、`pending_chats`、`delivery_outbox`、`decisions`、`decision_continuations`、`audit_logs`、`stream_events`、`automations`、`automation_runs`、`items`、`topics`、`topic_subscribers` 与 `leaders`。
 - **单机互斥与本机防护**：`kernel.lock`（`fcntl.flock`）保证单数据目录仅运行一个内核进程；Web 服务仅绑定回环地址，并对所有 `GET`/`POST`/`DELETE` 校验 `Host`、`Origin` 及代理头，防止 DNS Rebinding 与 CSRF。
 - **实时委托感知**：助理在日常对话中自动注入当前委托、动态实例与待决事项摘要，随时询问进展即可获得基于最新数据库状态的回答。
 
@@ -181,23 +212,25 @@ Fulcrum 将 L2 待决项按 `scope` 精细分层，避免单个子任务的阻�
 
 | 控制面 | 核心能力 |
 | --- | --- |
-| **CLI (`python3 -m fulcrum ...`)** | 环境管理：`init`、`setup`、`doctor`、`serve`、`status`、`gateway`、`todo`<br>Agent 探活：`agents list`、`agents probe [--agent <id>]`<br>动态实例控制：`worker spawn`（支持 `--agent`/`--model`/`--effort`/`--profile`/`--worktree`/`--keep-open`）、`worker list`、`worker read`、`worker stop`、`worker release`、`worker keep-open [--off]`<br>委托与工作树：`goal create\|list\|show\|note\|pause\|resume`、`dispatch`、`worktree`、`worktree-clean`、`decision log-l1\|ask-l2\|resolve-l2`<br>事件自动化：`automation list\|add\|run\|runs\|rm`（支持 `--trigger cron\|interval\|webhook`、`--precheck`、`--secret-env`） |
-| **IM 聊天命令（0-token 内核直出）** | `/status`、`/workers`、`/agents [probe]`、`/goal <brief> \| <scope>`、`/goals`、`/items [status]`、`/topics`、`/todo`、`/approve <id> [说明]`、`/reject <id> [原因]`、`/inject <instance_id> <指令>`、`/gateway [auto\|<id>]`、`/stop`、`/new`；外加 `#N 1` / `#N 拒绝 原因` 0-Token 秒批、回复进度卡热注入与自然语言修改配置（`external_readonly` 仅开放只读查询命令） |
-| **Web 本机驾驶舱（5 个视图 + REST/SSE）** | 5 个视图：**助理对话**、**执行记录**、**动态实例**（探活全部 CLI、手动动态派发、`stop`/`release`/`keep-open`、实时流式日志）、**决策与授权**、**设置**<br>核心 REST API：`GET /api/agents`、`GET /api/instances`、`GET /api/instances/<id>`、`POST /api/instances/<id>/{stop,release,keep-open}`、`POST /api/dispatch`、`GET\|POST /api/automations`、`POST /api/automations/<id>/run`、`GET /api/automations/<id>/runs`、`DELETE /api/automations/<id>`、`POST /api/webhooks/<id>`、`GET\|POST /api/items`、`POST /api/items/<id>`、`GET /api/topics` |
+| **CLI (`python3 -m fulcrum ...`)** | 环境与状态：`init`、`setup`、`doctor`、`serve`、`status`、`board [--json]`、`team [--json]`、`done [--json]`、`gateway`、`todo`<br>Layer 2 Leader 控制：`leaders list [--all] [--json]`、`leaders stop <leader_key> [--json]`<br>Agent 探活：`agents list`、`agents probe [--agent <id>]`<br>动态实例控制：`worker spawn`（支持 `--agent`/`--model`/`--effort`/`--profile`/`--mode read\|write`/`--require-check <cmd>`/`--topic <key>`/`--leader <key>`/`--worktree`/`--keep-open`）、`worker list`、`worker read`、`worker stop`、`worker release`、`worker keep-open [--off]`<br>委托与工作树：`goal create\|list\|show\|note\|pause\|resume`、`dispatch`、`worktree`、`worktree-clean`、`decision log-l1\|ask-l2\|resolve-l2`<br>事件自动化：`automation list\|add\|run\|runs\|rm`（支持 `--trigger cron\|interval\|webhook`、`--precheck`、`--secret-env`） |
+| **IM 聊天命令（0-token 内核直出）** | `/board`、`/team`、`/done`、`/status`、`/workers`、`/agents [probe]`、`/goal <brief> \| <scope>`、`/goals`、`/items [status]`、`/topics`、`/todo`、`/approve <id> [说明]`、`/reject <id> [原因]`、`/inject <instance_id> <指令>`、`/gateway [auto\|<id>]`、`/stop`、`/new`；外加 `#N 1` / `#N 拒绝 原因` 0-Token 秒批、回复进度卡热注入、消息撤回急停（`handle_recall`）与自然语言修改配置（`external_readonly` 仅开放 `/agents` 与公开 `/topics`，禁读 `/board`/`/team`/`/done` 及主人私密命令） |
+| **Web 本机驾驶舱（5 个视图 + REST/SSE）** | 5 个视图：**助理对话**、**执行记录**、**动态实例**（三层概览条、Leader 分片与 `Leader → Worker` 归属树 + Stop 控制、探活全部 CLI、含 `exec_mode`/`topic_key`/`required_checks` 的手动动态派发、`stop`/`release`/`keep-open`、实时流式日志）、**决策与授权**、**设置**<br>核心 REST API：`GET /api/leaders`、`POST /api/leaders/<leader_key>/stop`（及 `POST /api/leaders/stop`）、`GET /api/workbench/{board,team,done}`、`POST /api/recall`、`GET /api/agents`、`GET /api/instances`、`GET /api/instances/<id>`、`POST /api/instances/<id>/{stop,release,keep-open}`、`POST /api/dispatch`（透传 `exec_mode`/`required_checks`/`topic_key`/`caller_leader_key`，对 `external_readonly` 锁死 `read` 并拒绝写模式与伪造 `caller_leader_key`）、`GET\|POST /api/automations`、`POST /api/automations/<id>/run`、`GET /api/automations/<id>/runs`、`DELETE /api/automations/<id>`、`POST /api/webhooks/<id>`、`GET\|POST /api/items`、`POST /api/items/<id>`、`GET /api/topics` |
 
 ---
 
 ## 可重复验收
 
 ```sh
-python3 -m unittest discover -s tests -p 'test_cli_adapters.py' -v     # 验证 AgentCliAdapter SPI 与注册表
-python3 -m unittest discover -s tests -p 'test_worker_pool.py' -v      # 验证 WorkerPool 并发预算、回收与 keep_open
-python3 -m unittest discover -s tests -p 'test_detached_runner.py' -v  # 验证 Detached Worker 重连与双阈值看门狗
-python3 -m unittest discover -s tests -p 'test_waterline.py' -v        # 验证 ctx_tokens 三态水位与 0-Token 冷轮转
-python3 -m unittest discover -s tests -p 'test_automations.py' -v      # 验证 Cron/Webhook/--precheck 与四态 Items
-python3 -m unittest discover -s tests -p 'test_interactive_ux.py' -v   # 验证活进度卡、5段 L2 卡、#N 秒批与热注入
-python3 -m unittest discover -s tests -p 'test_topic_coordinator.py' -v # 验证 SessionScope 隔离与 TopicCoordinator
-python3 -m unittest discover -s tests -p 'test_dynamic_dispatch.py' -v # 验证动态派发、工作树策略与任务级 Gate
-python3 -m unittest discover -s tests -p 'test_goal_workflow.py' -v    # 验证委托全链路、跨批次工作树延续与重启恢复
-python3 -m unittest discover -s tests -v                               # 运行全部 21 个单元与端到端测试模块
+python3 -m unittest discover -s tests -p 'test_leader_pool.py' -v           # 验证多实例 LeaderPool、分片路由与公开滑窗
+python3 -m unittest discover -s tests -p 'test_three_layer_workbench.py' -v # 验证三层协同、撤回急停、读写闸门与 required_checks 熔断
+python3 -m unittest discover -s tests -p 'test_cli_adapters.py' -v          # 验证 AgentCliAdapter SPI 与注册表
+python3 -m unittest discover -s tests -p 'test_worker_pool.py' -v           # 验证 WorkerPool 并发预算、回收与 keep_open
+python3 -m unittest discover -s tests -p 'test_detached_runner.py' -v       # 验证 Detached Worker 重连与双阈值看门狗
+python3 -m unittest discover -s tests -p 'test_waterline.py' -v             # 验证 ctx_tokens 三态水位与 0-Token 冷轮转
+python3 -m unittest discover -s tests -p 'test_automations.py' -v           # 验证 Cron/Webhook/--precheck 与四态 Items
+python3 -m unittest discover -s tests -p 'test_interactive_ux.py' -v        # 验证活进度卡、5段 L2 卡、#N 秒批与热注入
+python3 -m unittest discover -s tests -p 'test_topic_coordinator.py' -v     # 验证 SessionScope 隔离与 TopicCoordinator
+python3 -m unittest discover -s tests -p 'test_dynamic_dispatch.py' -v      # 验证动态派发、工作树策略与任务级 Gate
+python3 -m unittest discover -s tests -p 'test_goal_workflow.py' -v         # 验证委托全链路、跨批次工作树延续与重启恢复
+python3 -m unittest discover -s tests -v                                    # 运行全部 25 个单元与端到端测试模块
 ```

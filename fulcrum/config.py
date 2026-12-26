@@ -285,9 +285,10 @@ class AgentCliConfig:
 
 @dataclass
 class ExecutionConfig:
-    """Dynamic worker pool execution budget, detached runner, watchdog, waterline & multi-identity configuration."""
+    """Dynamic worker pool & multi-leader execution budget, detached runner, watchdog, waterline & multi-identity config."""
 
     max_concurrent_workers: int = 3
+    max_write_workers: int = 3
     default_agent: str = "claude"
     idle_warm_sec: int = 300
     auto_release: bool = True
@@ -295,11 +296,15 @@ class ExecutionConfig:
     worker_idle_timeout_sec: int = 900
     worker_max_wall_sec: int = 3600
     multi_identity_enabled: bool = False
+    max_active_leaders: int = 6
+    leader_idle_sec: int = 300
+    leader_per_channel: bool = False
     waterline: TokenWaterlineConfig = field(default_factory=TokenWaterlineConfig)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "max_concurrent_workers": self.max_concurrent_workers,
+            "max_write_workers": self.max_write_workers,
             "default_agent": self.default_agent,
             "idle_warm_sec": self.idle_warm_sec,
             "auto_release": self.auto_release,
@@ -307,6 +312,9 @@ class ExecutionConfig:
             "worker_idle_timeout_sec": self.worker_idle_timeout_sec,
             "worker_max_wall_sec": self.worker_max_wall_sec,
             "multi_identity_enabled": self.multi_identity_enabled,
+            "max_active_leaders": self.max_active_leaders,
+            "leader_idle_sec": self.leader_idle_sec,
+            "leader_per_channel": self.leader_per_channel,
             "waterline": self.waterline.to_dict(),
         }
 
@@ -472,6 +480,10 @@ class FulcrumConfig:
     @property
     def handoff_dir(self) -> str:
         return os.path.join(self.data_dir, "handoff")
+
+    @property
+    def leaders_dir(self) -> str:
+        return os.path.join(self.data_dir, "leaders")
 
     @property
     def gateways(self) -> Dict[str, GatewayProfile]:
@@ -728,6 +740,16 @@ def _parse_execution(
     else:
         max_workers = max(1, len(workers))
 
+    if "max_write_workers" in data and data["max_write_workers"] is not None:
+        max_write_workers = int(data["max_write_workers"])
+        if not (1 <= max_write_workers <= max_workers):
+            raise ValueError(
+                f"execution.max_write_workers must satisfy 1 <= max_write_workers <= max_concurrent_workers "
+                f"(got max_write_workers={max_write_workers}, max_concurrent_workers={max_workers})"
+            )
+    else:
+        max_write_workers = max(1, min(3, max_workers))
+
     raw_default_agent = data.get("default_agent")
     if isinstance(raw_default_agent, str) and raw_default_agent.strip():
         default_agent = normalize_agent_id(raw_default_agent)
@@ -748,9 +770,15 @@ def _parse_execution(
     raw_wall_to = data.get("worker_max_wall_sec")
     worker_max_wall_sec = max(1, int(raw_wall_to)) if raw_wall_to is not None else 3600
     multi_identity_enabled = bool(data.get("multi_identity_enabled", False))
+    raw_max_leaders = data.get("max_active_leaders")
+    max_active_leaders = max(1, int(raw_max_leaders)) if raw_max_leaders is not None else 6
+    raw_leader_idle = data.get("leader_idle_sec")
+    leader_idle_sec = max(0, int(raw_leader_idle)) if raw_leader_idle is not None else 300
+    leader_per_channel = bool(data.get("leader_per_channel", False))
     waterline = TokenWaterlineConfig.from_dict(data.get("waterline"))
     return ExecutionConfig(
         max_concurrent_workers=max_workers,
+        max_write_workers=max_write_workers,
         default_agent=default_agent,
         idle_warm_sec=idle_warm_sec,
         auto_release=auto_release,
@@ -758,6 +786,9 @@ def _parse_execution(
         worker_idle_timeout_sec=worker_idle_timeout_sec,
         worker_max_wall_sec=worker_max_wall_sec,
         multi_identity_enabled=multi_identity_enabled,
+        max_active_leaders=max_active_leaders,
+        leader_idle_sec=leader_idle_sec,
+        leader_per_channel=leader_per_channel,
         waterline=waterline,
     )
 

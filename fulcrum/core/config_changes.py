@@ -164,6 +164,11 @@ def prepare_changes(cfg, changes, private=None):
             doc["profiles"].pop(rid, None)
         if "execution.max_concurrent_workers" not in changes:
             doc["execution"]["max_concurrent_workers"] = max(1, n)
+        if "execution.max_write_workers" not in changes:
+            doc["execution"]["max_write_workers"] = min(
+                int(doc["execution"].get("max_write_workers", 3)),
+                int(doc["execution"]["max_concurrent_workers"]),
+            )
 
     removed_gateways = {g.id for g in cfg.gateway_pool if changes.get(f"gateways.pool.{g.id}", False) is None}
     if removed_gateways:
@@ -345,14 +350,26 @@ def prepare_changes(cfg, changes, private=None):
     if len(doc["fleet"]["workers"]) > 8 or not doc["gateways"]["pool"]:
         raise ValueError("最多支持 8 个工作席位，网关池至少保留一个条目。")
     exec_doc = doc.get("execution") or {}
-    if not (1 <= int(exec_doc.get("max_concurrent_workers", 1)) <= 32):
+    max_cw = int(exec_doc.get("max_concurrent_workers", 1))
+    if not (1 <= max_cw <= 32):
         raise ValueError("execution.max_concurrent_workers 必须是 1 至 32 的整数。")
+    if "execution.max_concurrent_workers" in changes and "execution.max_write_workers" not in changes:
+        cur_mw = int(exec_doc.get("max_write_workers", min(3, max_cw)))
+        if cur_mw > max_cw:
+            exec_doc["max_write_workers"] = max_cw
+    max_ww = int(exec_doc.get("max_write_workers", min(3, max_cw)))
+    if not (1 <= max_ww <= max_cw):
+        raise ValueError("execution.max_write_workers 必须是 1 至 execution.max_concurrent_workers 的整数。")
     if int(exec_doc.get("idle_warm_sec", 0)) < 0:
         raise ValueError("execution.idle_warm_sec 不能为负数。")
     if int(exec_doc.get("worker_idle_timeout_sec", 900)) < 1:
         raise ValueError("execution.worker_idle_timeout_sec 必须大于等于 1。")
     if int(exec_doc.get("worker_max_wall_sec", 3600)) < 1:
         raise ValueError("execution.worker_max_wall_sec 必须大于等于 1。")
+    if not (1 <= int(exec_doc.get("max_active_leaders", 6)) <= 32):
+        raise ValueError("execution.max_active_leaders 必须是 1 至 32 的整数。")
+    if int(exec_doc.get("leader_idle_sec", 300)) < 0:
+        raise ValueError("execution.leader_idle_sec 不能为负数。")
     after = config_from_dict(cfg.config_path, doc)
     if "native_cli" in after.runtime and not after.can_detect_native:
         doc["runtime"]["native_cli"] = []

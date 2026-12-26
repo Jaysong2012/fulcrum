@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from fulcrum.core.config_changes import PROTOCOL, config_document, public_value
 from fulcrum.core.types import OutboundMessage, new_id
+from fulcrum.core.verification import DEFAULT_CHECK_TIMEOUT_SEC, normalize_required_checks
 
 
 _GOAL_RULES = """You are the user's personal assistant, responsible for the goal through verified delivery.
@@ -527,11 +528,13 @@ class GoalEngine:
         alternatives: str = "",
         kind: str = "decision",
         title: str = "",
+        context: str = "",
     ):
         """Creates a non-blocking task-scoped L2 Gate: pauses only `job_id` while sibling workers keep running."""
         q_text = required_text({"question": question}, "question")
         rec_text = required_text({"recommend": recommend}, "recommend")
         gate_kind = "authorization" if kind == "authorization" else "decision"
+        extra_ctx = str(context or "").strip()
         with self.lock:
             goal = self.store.get_goal(gid)
             job = next((j for j in goal["tasks"] if j["id"] == job_id), None)
@@ -559,8 +562,15 @@ class GoalEngine:
             if active_session is not None:
                 self.kernel._goal_callbacks.pop(active_session.task_id, None)
         if active_session is not None:
-            self.kernel.stop_reserved_session(active_session)
+            self.kernel.stop_reserved_session(
+                active_session,
+                final_status="waiting_gate",
+                last_step=f"Waiting task gate ({did})",
+                last_result_preview=extra_ctx[:800] if extra_ctx else None,
+            )
         message = self._waiting_message(goal, gate_rec)
+        base_ctx = f"{goal['brief']} (task: {job['title']})"
+        full_ctx = f"{base_ctx}\n\n{extra_ctx}" if extra_ctx else base_ctx
         return self.kernel.decisions.ask_l2(
             message=message,
             decision_id=did,
@@ -568,7 +578,7 @@ class GoalEngine:
             question=q_text,
             recommend=rec_text,
             alternatives=gate_rec["alternatives"],
-            context=f"{goal['brief']} (task: {job['title']})",
+            context=full_ctx,
             source_seat=str(job.get("seat") or self.kernel.config.chief.id),
             links=[{"goal_id": gid, "job_id": job["id"], "dispatch_id": dispatch_id, "kind": gate_kind, "scope": "task"}],
             scope="task",
@@ -795,11 +805,14 @@ class GoalEngine:
                         profile=str(job.get("profile") or ""),
                         worker=str(job.get("worker") or ""),
                         workspace=str(job.get("workspace") or ""),
+                        exec_mode=str(job.get("exec_mode") or ""),
                     )
                 except ValueError as exc:
                     job.update(status="failed", result=str(exc))
                     self._save(goal)
                     return None
+                if spec.get("exec_mode") != "read" and self.kernel.active_write_worker_count() >= self.kernel.max_write_workers():
+                    continue
                 explicit_seat = spec.get("explicit_seat_id") or ""
                 if explicit_seat and f"seat:{explicit_seat}" in self.kernel._active_by_queue:
                     continue
@@ -919,6 +932,8 @@ class GoalEngine:
             profile_id=(spec or {}).get("profile_id", ""),
             keep_open=bool((job or {}).get("keep_open", False)),
             explicit_seat_id=(spec or {}).get("explicit_seat_id", ""),
+            exec_mode=(spec or {}).get("exec_mode", ""),
+            caller_leader_key=str(goal.get("leader_key") or "owner:main"),
         )
         if job is not None:
             job["instance_id"] = session.instance_id
@@ -1158,7 +1173,20 @@ class GoalEngine:
                         self.store.upsert_session(session)
                         self._save(goal)
                         prompt = json.dumps(self._build_chief_context(goal), ensure_ascii=False)
-            self.kernel.start_reserved_goal_turn(seat, session, prompt, work_dir, charter)
+            task_checks = normalize_required_checks((job_snap or {}).get("required_checks")) if job_snap is not None else []
+            if task_checks:
+                task_check_timeout = float((job_snap or {}).get("check_timeout_sec") or DEFAULT_CHECK_TIMEOUT_SEC)
+                self.kernel.start_reserved_goal_turn(
+                    seat,
+                    session,
+                    prompt,
+                    work_dir,
+                    charter,
+                    required_checks=task_checks,
+                    check_timeout_sec=task_check_timeout,
+                )
+            else:
+                self.kernel.start_reserved_goal_turn(seat, session, prompt, work_dir, charter)
         except Exception as exc:
             self.kernel.abort_reserved_goal_turn(seat.id, session, str(exc))
 
@@ -1274,6 +1302,9 @@ class GoalEngine:
                 prompt_text = required_text(task, "prompt")
                 raw_title = str(task.get("title") or "").strip() or " ".join(prompt_text.split())[:60]
                 branch = str(task.get("branch") or "").strip()
+                task_checks = normalize_required_checks(task.get("required_checks"))
+                task_exec_mode = str(task.get("exec_mode") or "").strip().lower()
+                task_check_timeout = float(task.get("check_timeout_sec") or DEFAULT_CHECK_TIMEOUT_SEC)
                 job_entry: Dict[str, Any] = dict(
                     id=new_id("job"),
                     worker=raw_worker or "auto",
@@ -1285,6 +1316,9 @@ class GoalEngine:
                     worktree_path=str(task.get("worktree_path") or "").strip(),
                     workspace=str(task.get("workspace") or "").strip(),
                     keep_open=bool(task.get("keep_open", False)),
+                    exec_mode=task_exec_mode,
+                    required_checks=task_checks,
+                    check_timeout_sec=task_check_timeout,
                     title=raw_title,
                     prompt=prompt_text,
                     repo=repo,

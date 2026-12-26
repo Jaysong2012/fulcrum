@@ -9,9 +9,13 @@
     settingsDirty: false,
     activeSeatId: "chief",
     preflight: { ready: true, missing: [], checks: [], settings: {} },
-    fleet: { node_name: "", seats: [], agents: [], instances: [], profiles: {}, execution: {}, gateway: { pool: [] }, pending_decisions_count: 0 },
+    fleet: { node_name: "", seats: [], agents: [], instances: [], leaders: [], profiles: {}, execution: {}, gateway: { pool: [] }, pending_decisions_count: 0 },
     agents: [],
     instances: [],
+    leaders: [],
+    maxActiveLeaders: 6,
+    activeLeadersCount: 0,
+    teamTree: [],
     instanceFilter: "all",
     messagesBySeat: {},
     decisions: [],
@@ -164,7 +168,11 @@
       $("view-title").textContent = "动态实例";
       const act = state.fleet.active_worker_count || 0;
       const cap = state.fleet.max_concurrent_workers || 1;
-      $("view-subtitle").textContent = `并发占用 ${act}/${cap}`;
+      const wAct = state.fleet.active_write_worker_count || 0;
+      const wCap = state.fleet.max_write_workers || cap;
+      const lAct = state.activeLeadersCount || 0;
+      const lCap = state.maxActiveLeaders || state.fleet.max_active_leaders || 6;
+      $("view-subtitle").textContent = `Leader ${lAct}/${lCap} · 并发 ${act}/${cap} · 写配额 ${wAct}/${wCap}`;
     } else if (state.view === "decisions") {
       $("view-title").textContent = "决策与授权";
       $("view-subtitle").textContent = "";
@@ -592,9 +600,141 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
 
   const instanceStates = {
     starting: "启动中", running: "执行中", warm_standby: "会话待命", idle: "待命",
-    queued: "排队中", done: "已完成", failed: "失败", stopped: "已停止",
-    interrupted: "已中断", released: "已释放",
+    queued: "排队中", waiting_gate: "等待 Gate", done: "已完成", failed: "失败",
+    stopped: "已停止", interrupted: "已中断", released: "已释放",
   };
+
+  function renderWorkbenchOverview() {
+    const leaders = state.leaders.length ? state.leaders : (state.fleet.leaders || []);
+    const lMax = Number(state.maxActiveLeaders || state.fleet.max_active_leaders || 6);
+    const lAct = leaders.filter((l) => Number(l.active_turns || 0) > 0 || l.status === "running").length;
+    state.activeLeadersCount = lAct;
+    const wTotalAct = Number(state.fleet.active_worker_count || 0);
+    const wTotalMax = Number(state.fleet.max_concurrent_workers || 1);
+    const wWriteAct = Number(state.fleet.active_write_worker_count || 0);
+    const wWriteMax = Number(state.fleet.max_write_workers || wTotalMax);
+    const wReadAct = Number(state.fleet.active_read_worker_count || 0);
+    const wQueued = Number(state.fleet.queued_dispatches_count || 0);
+    const pendingDec = Number(state.fleet.pending_decisions_count || 0);
+
+    if ($("kpi-leaders-val")) {
+      $("kpi-leaders-val").textContent = `${lAct} / ${lMax}`;
+      const residentCount = leaders.filter((l) => l.is_resident).length;
+      $("kpi-leaders-sub").textContent = `池内分片 ${leaders.length} 个（常驻 ${residentCount}）`;
+    }
+    if ($("kpi-workers-val")) {
+      $("kpi-workers-val").textContent = `${wTotalAct} / ${wTotalMax} · 写 ${wWriteAct} / ${wWriteMax}`;
+      $("kpi-workers-sub").textContent = `只读运行 ${wReadAct} · 排队中 ${wQueued}`;
+    }
+    if ($("kpi-decisions-val")) {
+      $("kpi-decisions-val").textContent = String(pendingDec);
+      const pendingShortNos = (state.decisions || [])
+        .filter((d) => d.status === "pending")
+        .slice(0, 4)
+        .map((d) => (Number(d.short_no || 0) > 0 ? `#${d.short_no}` : d.decision_id));
+      $("kpi-decisions-sub").textContent = pendingDec === 0
+        ? "Inbox Zero"
+        : `待拍板：${pendingShortNos.join(" · ") || `${pendingDec} 项`}`;
+    }
+    if ($("leaders-capacity-pill")) {
+      $("leaders-capacity-pill").textContent = `${lAct} / ${lMax} 活跃 · ${leaders.length} 分片`;
+    }
+  }
+
+  function renderLeaderTree() {
+    const el = $("leaders-tree-list");
+    if (!el) return;
+    let tree = Array.isArray(state.teamTree) && state.teamTree.length ? state.teamTree : null;
+    if (!tree) {
+      const leaders = state.leaders.length ? state.leaders : (state.fleet.leaders || []);
+      const allWorkers = (state.instances.length ? state.instances : (state.fleet.instances || [])).filter(
+        (inst) => ["starting", "running", "warm_standby", "idle", "queued", "waiting_gate"].includes(inst.status) || inst.keep_open
+      );
+      const byLeader = new Map();
+      leaders.forEach((l) => byLeader.set(l.leader_key, Object.assign({}, l, { workers: [] })));
+      allWorkers.forEach((w) => {
+        const lk = w.caller_leader_key || w.leader_key || "owner:main";
+        if (!byLeader.has(lk)) {
+          byLeader.set(lk, {
+            leader_key: lk,
+            label: lk,
+            scope: lk.startsWith("ext:") ? "external_readonly" : "owner",
+            status: "standby",
+            ctx_tokens: 0,
+            active_turns: 0,
+            is_resident: lk === "owner:main",
+            last_active_at: 0,
+            workers: [],
+          });
+        }
+        byLeader.get(lk).workers.push(w);
+      });
+      if (!byLeader.size) {
+        byLeader.set("owner:main", {
+          leader_key: "owner:main",
+          label: "Owner Main",
+          scope: "owner",
+          status: "idle",
+          ctx_tokens: 0,
+          active_turns: 0,
+          is_resident: true,
+          last_active_at: 0,
+          workers: [],
+        });
+      }
+      tree = [...byLeader.values()];
+    }
+
+    el.innerHTML = tree.map((node) => {
+      const lk = String(node.leader_key || "owner:main");
+      const isReadonly = node.scope === "external_readonly";
+      const isRunning = Number(node.active_turns || 0) > 0 || node.status === "running";
+      const cardCls = isReadonly ? "leader-readonly" : (isRunning ? "leader-running" : "");
+      const canStop = !node.is_resident ? node.status !== "stopped" && node.status !== "standby" : isRunning;
+      const stopLabel = node.is_resident ? "⏹️ 中止回合" : "⏹️ 停止分片";
+      const workers = Array.isArray(node.workers) ? node.workers : [];
+      const workersHtml = workers.length
+        ? `<ul class="leader-workers-list">${workers.map((w) => {
+            const isRead = w.exec_mode === "read";
+            const modeBadge = `<span class="pill ${isRead ? "mode-badge-read" : "mode-badge-write"}">${isRead ? "读" : "写"}</span>`;
+            const st = String(w.status || "idle");
+            return `
+              <li class="leader-worker-row">
+                <span>
+                  ${modeBadge}
+                  <code>${escapeHtml(w.instance_id)}</code>
+                  <span class="pill">${escapeHtml(w.agent_id || "")}</span>
+                  <strong>${escapeHtml(w.title || w.last_step || w.task_id || "")}</strong>
+                </span>
+                <span class="pill">${escapeHtml(instanceStates[st] || st)} (${escapeHtml(st)})</span>
+              </li>`;
+          }).join("")}</ul>`
+        : '<div class="muted" style="margin-top:6px;">└─ 当前无在途 Worker</div>';
+
+      return `
+        <article class="leader-tree-card ${cardCls}" data-leader-key="${escapeHtml(lk)}">
+          <div class="card-title" style="margin-bottom:4px;">
+            <span>
+              <code>${escapeHtml(lk)}</code>
+              · <strong>${escapeHtml(node.label || lk)}</strong>
+              ${node.is_resident ? '<span class="pill" style="color:#fde68a;">常驻</span>' : ""}
+              <span class="pill">${escapeHtml(node.scope || "owner")}</span>
+            </span>
+            <span class="btn-row" style="align-items:center;">
+              <span class="pill">${escapeHtml(node.status || "idle")}</span>
+              ${canStop ? `<button type="button" class="btn-sm btn-danger" data-leader-stop="${escapeHtml(lk)}">${stopLabel}</button>` : ""}
+            </span>
+          </div>
+          <div class="muted">
+            ctx_tokens=<code>${escapeHtml(String(node.ctx_tokens || 0))}</code>
+            · active_turns=<code>${escapeHtml(String(node.active_turns || 0))}</code>
+            · 名下 Worker <code>${escapeHtml(String(workers.length))}</code>
+            ${node.last_active_at ? ` · 最近活跃 ${escapeHtml(fmtTime(node.last_active_at))}` : ""}
+          </div>
+          ${workersHtml}
+        </article>`;
+    }).join("");
+  }
 
   function renderAgents() {
     const agents = state.agents.length ? state.agents : (state.fleet.agents || []);
@@ -650,18 +790,22 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
   }
 
   function renderInstances() {
+    renderWorkbenchOverview();
+    renderLeaderTree();
     const summaryEl = $("instances-budget-summary");
     if (summaryEl) {
       const act = state.fleet.active_worker_count || 0;
       const cap = state.fleet.max_concurrent_workers || 1;
+      const wAct = state.fleet.active_write_worker_count || 0;
+      const wCap = state.fleet.max_write_workers || cap;
       const q = state.fleet.queued_dispatches_count || 0;
-      summaryEl.textContent = `并发预算占用：${act} / ${cap}` + (q ? ` · 排队中 ${q}` : "") + ` · 默认 Agent：${state.fleet.execution?.default_agent || "claude"}`;
+      summaryEl.textContent = `总并发 ${act} / ${cap} · 写配额 ${wAct} / ${wCap}` + (q ? ` · 排队中 ${q}` : "") + ` · 默认 Agent：${state.fleet.execution?.default_agent || "claude"}`;
     }
     const list = $("instances-list");
     if (!list) return;
     const all = state.instances.length ? state.instances : (state.fleet.instances || []);
     const filter = state.instanceFilter || "all";
-    const activeSet = new Set(["starting", "running", "warm_standby", "idle", "queued"]);
+    const activeSet = new Set(["starting", "running", "warm_standby", "idle", "queued", "waiting_gate"]);
     const filtered = all.filter((inst) => {
       if (filter === "active") return activeSet.has(inst.status) || Boolean(inst.keep_open);
       if (filter === "done") return ["done", "failed", "stopped", "interrupted"].includes(inst.status);
@@ -674,11 +818,15 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
     }
     list.innerHTML = filtered.map((inst) => {
       const st = inst.status || "idle";
-      const cls = st === "running" || st === "starting" ? "pending" : st === "failed" ? "check-err" : st === "released" ? "resolved" : "check-ok";
+      const cls = st === "running" || st === "starting" || st === "waiting_gate" ? "pending" : st === "failed" ? "check-err" : st === "released" ? "resolved" : "check-ok";
       const isReleased = st === "released";
       const canStop = activeSet.has(st);
+      const isRead = inst.exec_mode === "read";
+      const modePill = `<span class="pill ${isRead ? "mode-badge-read" : "mode-badge-write"}">${isRead ? "读" : "写"}</span>`;
+      const ownerLk = inst.caller_leader_key || inst.leader_key || "";
       const metaParts = [
         `agent=${inst.agent_id || "?"}`,
+        ownerLk ? `leader=${ownerLk}` : "",
         inst.model ? `model=${inst.model}` : "",
         inst.effort ? `effort=${inst.effort}` : "",
         inst.profile_id ? `profile=${inst.profile_id}` : "",
@@ -687,13 +835,13 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
       return `
         <article class="card ${cls}" data-instance="${escapeHtml(inst.instance_id)}">
           <div class="card-title">
-            <span><code>${escapeHtml(inst.instance_id)}</code> · <strong>${escapeHtml(inst.title || inst.seat_name || inst.agent_id)}</strong></span>
+            <span>${modePill} <code>${escapeHtml(inst.instance_id)}</code> · <strong>${escapeHtml(inst.title || inst.seat_name || inst.agent_id)}</strong></span>
             <span>
               ${inst.keep_open ? '<span class="pill" style="color:#fde68a;">keep_open</span> ' : ""}
               <span class="pill">${escapeHtml(instanceStates[st] || st)} (${escapeHtml(st)})</span>
             </span>
           </div>
-          <div class="muted" style="margin-bottom:6px;">${escapeHtml(metaParts.join(" · "))} · ${fmtTime(inst.updated_at)}</div>
+          <div class="muted" style="margin-bottom:6px;">${escapeHtml(metaParts.join(" · "))} · ${escapeHtml(fmtTime(inst.updated_at))}</div>
           ${inst.last_step ? `<div class="goal-text" style="margin-block:4px;">${escapeHtml(inst.last_step)}</div>` : ""}
           ${inst.last_result ? `<div class="goal-text muted" style="margin-block:4px;">${escapeHtml(String(inst.last_result).slice(0, 260))}</div>` : ""}
           <div class="card-actions" style="margin-top:8px;">
@@ -713,12 +861,35 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
     renderAgents();
   }
 
+  async function refreshWorkbench() {
+    try {
+      const [leadersRes, teamRes] = await Promise.all([
+        api("/api/leaders"),
+        api("/api/workbench/team"),
+      ]);
+      state.leaders = leadersRes.leaders || [];
+      state.maxActiveLeaders = Number(leadersRes.max_active_leaders || state.fleet.max_active_leaders || 6);
+      state.activeLeadersCount = Number(leadersRes.active_count || 0);
+      state.fleet.leaders = state.leaders;
+      state.fleet.max_active_leaders = state.maxActiveLeaders;
+      state.teamTree = Array.isArray(teamRes.tree) ? teamRes.tree : [];
+    } catch {
+      state.teamTree = [];
+    }
+    renderWorkbenchOverview();
+    renderLeaderTree();
+    renderTopbar();
+  }
+
   async function refreshInstances() {
     const data = await api("/api/instances?include_released=1&limit=80");
     state.instances = data.instances || [];
     state.fleet.instances = state.instances;
     state.fleet.active_worker_count = data.active_worker_count;
     state.fleet.max_concurrent_workers = data.max_concurrent_workers;
+    if (data.active_write_worker_count != null) state.fleet.active_write_worker_count = data.active_write_worker_count;
+    if (data.max_write_workers != null) state.fleet.max_write_workers = data.max_write_workers;
+    if (data.active_read_worker_count != null) state.fleet.active_read_worker_count = data.active_read_worker_count;
     state.fleet.queued_dispatches_count = data.queued_dispatches_count;
     renderSidebar();
     renderTopbar();
@@ -1015,7 +1186,7 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
     if (viewName === "chat") await refreshChat();
     if (viewName === "goals") await refreshGoals();
     if (viewName === "instances") {
-      await Promise.all([refreshAgents(false), refreshInstances()]);
+      await Promise.all([refreshAgents(false), refreshInstances(), refreshWorkbench()]);
     }
     if (viewName === "decisions") renderDecisions();
     if (viewName === "audits") renderAudits();
@@ -1042,6 +1213,11 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
     state.fleet = data.fleet;
     if (Array.isArray(data.fleet?.agents)) state.agents = data.fleet.agents;
     if (Array.isArray(data.fleet?.instances)) state.instances = data.fleet.instances;
+    if (Array.isArray(data.fleet?.leaders)) {
+      state.leaders = data.fleet.leaders;
+      state.activeLeadersCount = state.leaders.filter((l) => Number(l.active_turns || 0) > 0 || l.status === "running").length;
+    }
+    if (data.fleet?.max_active_leaders != null) state.maxActiveLeaders = Number(data.fleet.max_active_leaders);
     state.activeSeatId = state.preflight.settings.chief.id;
     $("chat-input").disabled = !state.preflight.ready;
     $("chat-send").disabled = !state.preflight.ready || sending;
@@ -1080,7 +1256,7 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
     if (state.view === "goals") await refreshGoals();
   });
   const scheduleInstancesRefresh = batchRefresh(async () => {
-    if (state.view === "instances") await refreshInstances();
+    if (state.view === "instances") await Promise.all([refreshInstances(), refreshWorkbench()]);
   });
   const scheduleOverview = batchRefresh(loadOverview);
 
@@ -1153,6 +1329,9 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
           }
         });
         if (hit && state.view === "chat") renderMessages();
+      } else if (topic === "leader.updated" && data) {
+        if (state.view === "instances") scheduleInstancesRefresh();
+        scheduleOverview();
       } else if (topic === "instance.updated" && data) {
         const idx = state.instances.findIndex((x) => x.instance_id === data.instance_id);
         if (idx >= 0) state.instances[idx] = data;
@@ -1393,7 +1572,39 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
       btn.textContent = orig;
     }
   };
-  $("btn-instances-refresh").onclick = () => Promise.all([refreshAgents(false), refreshInstances()]).catch(console.error);
+  $("btn-instances-refresh").onclick = () => Promise.all([refreshAgents(false), refreshInstances(), refreshWorkbench()]).catch(console.error);
+  if ($("btn-kpi-decisions")) {
+    $("btn-kpi-decisions").onclick = () => selectView("decisions");
+  }
+  if ($("leaders-tree-list")) {
+    $("leaders-tree-list").onclick = async (e) => {
+      const btn = e.target.closest("[data-leader-stop]");
+      if (!btn || btn.disabled) return;
+      const lk = btn.dataset.leaderStop;
+      const fb = $("leaders-feedback");
+      if (fb) {
+        fb.textContent = "";
+        fb.className = "form-status";
+      }
+      btn.disabled = true;
+      try {
+        const res = await api(`/api/leaders/${encodeURIComponent(lk)}/stop`, { method: "POST", body: "{}" });
+        if (fb) {
+          fb.textContent = res.is_resident
+            ? `⏹️ 已中止常驻分片 ${lk} 的活跃回合`
+            : `⏹️ 已停止 Leader 分片 ${lk}`;
+          fb.className = "form-status ok";
+        }
+        await Promise.all([refreshWorkbench(), refreshInstances()]);
+      } catch (err) {
+        if (fb) {
+          fb.textContent = `❌ ${err.message}`;
+          fb.className = "form-status err";
+        }
+        btn.disabled = false;
+      }
+    };
+  }
   $("instances-filter").onchange = (e) => {
     state.instanceFilter = e.target.value;
     renderInstances();
@@ -1406,9 +1617,17 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
     st.textContent = "派发中…";
     st.className = "form-status";
     try {
+      const rawChecks = $("disp-required-checks") ? $("disp-required-checks").value : "";
+      const requiredChecks = rawChecks
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
       const payload = {
         agent: $("disp-agent").value,
         profile: $("disp-profile").value,
+        exec_mode: $("disp-exec-mode") ? $("disp-exec-mode").value : "",
+        topic_key: $("disp-topic-key") ? $("disp-topic-key").value.trim() : "",
+        required_checks: requiredChecks,
         model: $("disp-model").value.trim(),
         effort: $("disp-effort").value,
         worktree: $("disp-worktree").value,
@@ -1419,11 +1638,13 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
       };
       const res = await api("/api/dispatch", { method: "POST", body: JSON.stringify(payload) });
       if (!res.ok) throw new Error(res.error || "派发失败");
-      st.textContent = `✅ 已派发实例 ${res.instance_id} (${res.agent_id} · ${res.mode})`;
+      st.textContent = `✅ 已派发实例 ${res.instance_id || res.holder_instance_id || ""} (${res.agent_id || ""} · ${res.exec_mode || ""} · ${res.mode})`;
       st.className = "form-status ok";
       $("disp-title").value = "";
       $("disp-prompt").value = "";
-      await refreshInstances();
+      if ($("disp-topic-key")) $("disp-topic-key").value = "";
+      if ($("disp-required-checks")) $("disp-required-checks").value = "";
+      await Promise.all([refreshInstances(), refreshWorkbench()]);
     } catch (err) {
       st.textContent = `❌ ${err.message}`;
       st.className = "form-status err";

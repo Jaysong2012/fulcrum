@@ -168,6 +168,24 @@ def effective_permission_mode(config: FulcrumConfig, seat: AgentSeatConfig) -> s
     return normalize_permission_mode(seat.permission_mode or str(config.runtime.get("permission_mode") or DEFAULT_PERMISSION_MODE))
 
 
+def resolve_exec_mode(
+    exec_mode: str = "",
+    permission_mode: str = "",
+    session_scope: str = "owner",
+) -> str:
+    """Classifies a worker task into `read` vs `write` for Layer 3 tiered concurrency gating."""
+    if normalize_session_scope(session_scope) == "external_readonly":
+        return "read"
+    raw = str(exec_mode or "").strip().lower()
+    if raw in ("read", "readonly", "read_only"):
+        return "read"
+    if raw == "write":
+        return "write"
+    if permission_mode and normalize_permission_mode(permission_mode) == "read_only":
+        return "read"
+    return "write"
+
+
 def effective_runtime_provider(config: FulcrumConfig, seat: AgentSeatConfig) -> str:
     p = (seat.runtime_provider or str(config.runtime.get("provider") or "claude-code")).strip().lower()
     if p in ("claude", "claude-code", ""):
@@ -1394,6 +1412,7 @@ class WorkerInstance:
     task_id: str = ""
     permission_mode: str = ""
     session_scope: str = "owner"  # owner | external_readonly
+    exec_mode: str = "write"  # read | write
     system_prompt: str = ""
     gateway_slot: str = ""
     turn_count: int = 0
@@ -1508,6 +1527,7 @@ class WorkerPool:
         *,
         tool_permissions: Any = None,
         max_concurrent_workers: Optional[int] = None,
+        max_write_workers: Optional[int] = None,
         idle_warm_sec: Optional[int] = None,
         auto_release: Optional[bool] = None,
         detached_workers: Optional[bool] = None,
@@ -1524,6 +1544,9 @@ class WorkerPool:
         exec_cfg = getattr(config, "execution", None)
         self._max_concurrent_override = (
             max(1, int(max_concurrent_workers)) if max_concurrent_workers is not None else None
+        )
+        self._max_write_override = (
+            max(1, int(max_write_workers)) if max_write_workers is not None else None
         )
         self.idle_warm_sec = max(
             0,
@@ -1582,6 +1605,13 @@ class WorkerPool:
     def _active_count_unlocked(self) -> int:
         return sum(1 for h in self._handles.values() if self._is_handle_active_unlocked(h))
 
+    def _active_write_count_unlocked(self) -> int:
+        return sum(
+            1
+            for h in self._handles.values()
+            if self._is_handle_active_unlocked(h) and h.instance.exec_mode != "read"
+        )
+
     @property
     def max_concurrent_workers(self) -> int:
         if self._max_concurrent_override is not None:
@@ -1594,6 +1624,22 @@ class WorkerPool:
     @max_concurrent_workers.setter
     def max_concurrent_workers(self, value: int) -> None:
         self._max_concurrent_override = max(1, int(value))
+
+    @property
+    def max_write_workers(self) -> int:
+        total = self.max_concurrent_workers
+        if self._max_write_override is not None:
+            return min(self._max_write_override, total)
+        if self._max_concurrent_override is not None:
+            return total
+        exec_cfg = getattr(self.config, "execution", None)
+        if exec_cfg is not None:
+            return min(max(1, int(getattr(exec_cfg, "max_write_workers", total))), total)
+        return total
+
+    @max_write_workers.setter
+    def max_write_workers(self, value: int) -> None:
+        self._max_write_override = max(1, int(value))
 
     def _scrub(self, text: str) -> str:
         if not self.config.runtime.get("l3_guardrails", True):
@@ -1614,6 +1660,18 @@ class WorkerPool:
     def active_count(self) -> int:
         with self._lock:
             return sum(1 for h in self._handles.values() if self._is_handle_active_unlocked(h))
+
+    def active_write_count(self) -> int:
+        with self._lock:
+            return self._active_write_count_unlocked()
+
+    def active_read_count(self) -> int:
+        with self._lock:
+            return sum(
+                1
+                for h in self._handles.values()
+                if self._is_handle_active_unlocked(h) and h.instance.exec_mode == "read"
+            )
 
     def get_instance(self, instance_id: str) -> Optional[WorkerInstance]:
         with self._lock:
@@ -1775,12 +1833,14 @@ class WorkerPool:
                         pass
         h.cleanup_settings_dir()
 
-    def _collect_eviction_candidates_locked(self, *, exclude_id: str = "") -> List[_PoolHandle]:
+    def _collect_eviction_candidates_locked(self, *, exclude_id: str = "", exec_mode: str = "") -> List[_PoolHandle]:
         candidates: List[Tuple[float, _PoolHandle]] = []
         for h in self._handles.values():
             if exclude_id and h.instance.instance_id == exclude_id:
                 continue
             with h.lock:
+                if exec_mode and h.instance.exec_mode != exec_mode:
+                    continue
                 if (
                     h.instance.status in ("warm_standby", "idle")
                     and h.inflight_turns == 0
@@ -1791,10 +1851,10 @@ class WorkerPool:
         candidates.sort(key=lambda item: item[0])
         return [h for _, h in candidates]
 
-    def reclaim_one_idle(self, *, exclude_id: str = "") -> bool:
+    def reclaim_one_idle(self, *, exclude_id: str = "", exec_mode: str = "") -> bool:
         """Reclaims the oldest non-keep_open, permission-free idle/warm_standby slot outside `self._lock`."""
         with self._lock:
-            candidates = self._collect_eviction_candidates_locked(exclude_id=exclude_id)
+            candidates = self._collect_eviction_candidates_locked(exclude_id=exclude_id, exec_mode=exec_mode)
         final_status = "released" if self.auto_release else "done"
         for victim in candidates:
             claimed, proc = self._try_claim_reclaimable_handle(
@@ -1819,6 +1879,7 @@ class WorkerPool:
         system_prompt: str = "",
         permission_mode: str = "",
         session_scope: str = "owner",
+        exec_mode: str = "",
         keep_open: bool = False,
         gateway_slot: str = "",
         task_id: str = "",
@@ -1871,6 +1932,7 @@ class WorkerPool:
         os.makedirs(run_dir, mode=0o700, exist_ok=True)
         os.makedirs(eff_workspace, mode=0o700, exist_ok=True)
 
+        eff_exec_mode = resolve_exec_mode(exec_mode, eff_perm, norm_scope)
         now = time.time()
         instance = WorkerInstance(
             instance_id=iid,
@@ -1885,6 +1947,7 @@ class WorkerPool:
             task_id=tid,
             permission_mode=eff_perm,
             session_scope=norm_scope,
+            exec_mode=eff_exec_mode,
             system_prompt=eff_sys_prompt,
             gateway_slot=eff_gateway,
             created_at=now,
@@ -1906,10 +1969,13 @@ class WorkerPool:
             with self._lock:
                 if iid in self._handles and self._is_handle_active_unlocked(self._handles[iid]):
                     raise ValueError(f"Worker instance already active: {iid}")
-                if self._active_count_unlocked() < self.max_concurrent_workers:
+                total_ok = self._active_count_unlocked() < self.max_concurrent_workers
+                write_ok = (eff_exec_mode == "read") or (self._active_write_count_unlocked() < self.max_write_workers)
+                if total_ok and write_ok:
                     self._handles[iid] = handle
                     break
-                candidates = self._collect_eviction_candidates_locked(exclude_id=iid)
+                evict_mode = "write" if not write_ok else ""
+                candidates = self._collect_eviction_candidates_locked(exclude_id=iid, exec_mode=evict_mode)
 
             if not candidates:
                 raise WorkerCapacityError(
@@ -4057,6 +4123,7 @@ class CompositeRuntime(BaseAgentRuntime):
             system_prompt=system_prompt,
             permission_mode=effective_permission_mode(self.config, seat),
             session_scope=normalize_session_scope(getattr(session, "session_scope", "owner")),
+            exec_mode=getattr(session, "exec_mode", ""),
             keep_open=session.keep_open,
             gateway_slot=seat.gateway_id,
             task_id=session.task_id,
