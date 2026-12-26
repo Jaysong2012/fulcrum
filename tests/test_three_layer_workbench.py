@@ -865,5 +865,136 @@ class TestZeroTokenWorkbenchPanels(unittest.TestCase):
                 kernel.stop()
 
 
+class TestWorkbenchCLI(unittest.TestCase):
+    def test_cli_parsers_and_online_offline_execution(self) -> None:
+        import io
+        import json as _json
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+
+        from fulcrum.adapters.web import WebCockpitAdapter
+        from fulcrum.cli import build_parser, cmd_board, cmd_done, cmd_leaders, cmd_team, cmd_worker
+
+        parser = build_parser()
+
+        # 1. Verify parser arguments for leaders, board, team, done, and extended worker spawn
+        a_llist = parser.parse_args(["leaders", "list", "--json"])
+        self.assertEqual(a_llist.leaders_cmd, "list")
+        self.assertTrue(a_llist.json)
+
+        a_lstop = parser.parse_args(["leaders", "stop", "owner:topic:alpha", "--json"])
+        self.assertEqual(a_lstop.leaders_cmd, "stop")
+        self.assertEqual(a_lstop.leader_key, "owner:topic:alpha")
+
+        a_board = parser.parse_args(["board", "--json"])
+        self.assertTrue(a_board.json)
+        a_team = parser.parse_args(["team", "--json"])
+        self.assertTrue(a_team.json)
+        a_done = parser.parse_args(["done", "--json"])
+        self.assertTrue(a_done.json)
+
+        a_spawn = parser.parse_args([
+            "worker", "spawn",
+            "--agent", "codex",
+            "--mode", "write",
+            "--require-check", "python3 -m unittest",
+            "--require-check", "echo ok",
+            "--topic", "repo:core/refactor",
+            "--leader", "owner:topic:alpha",
+            "--title", "Refactor core",
+            "--prompt", "Apply refactor safely",
+            "--json",
+        ])
+        self.assertEqual(a_spawn.mode, "write")
+        self.assertEqual(a_spawn.require_check, ["python3 -m unittest", "echo ok"])
+        self.assertEqual(a_spawn.topic, "repo:core/refactor")
+        self.assertEqual(a_spawn.leader, "owner:topic:alpha")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = _ControllableRuntime()
+            kernel = _make_kernel(tmp, rt, max_concurrent_workers=4, max_write_workers=2)
+            web = WebCockpitAdapter(kernel, {"enabled": True, "host": "127.0.0.1", "port": 0, "auth_token": "cli-tok"})
+            kernel.register_adapter(web)
+            kernel.start()
+            try:
+                cfg = kernel.config
+                cfg.web_adapter["port"] = web.bound_port
+                cfg.web_adapter["auth_token"] = "cli-tok"
+
+                # Seed a topic leader shard
+                route_alpha = kernel._resolve_leader_route("web", "web:chief", topic_slug="alpha")
+                kernel.leader_pool.acquire_leader(route_alpha, session_id="sid-cli-alpha")
+                kernel.leader_pool.release_turn(route_alpha.leader_key, ctx_tokens=3000, session_id="sid-cli-alpha")
+
+                # 2. Online `fulcrum worker spawn --mode --require-check --topic --leader`
+                captured_payload = {}
+                orig_api_req = __import__("fulcrum.cli", fromlist=["_api_request"])._api_request
+
+                def _spy_api_req(c, method, path, body=None, **kw):
+                    if path == "/api/dispatch":
+                        captured_payload.update(body or {})
+                    return orig_api_req(c, method, path, body, **kw)
+
+                a_spawn_live = parser.parse_args([
+                    "worker", "spawn",
+                    "--mode", "read",
+                    "--require-check", "true",
+                    "--topic", "repo:docs/audit",
+                    "--leader", "owner:topic:alpha",
+                    "--title", "CLI Spawn Read",
+                    "--prompt", "Read docs",
+                    "--no-callback",
+                    "--json",
+                ])
+                buf = io.StringIO()
+                with patch("fulcrum.cli.load_config", return_value=cfg), patch("fulcrum.cli._api_request", side_effect=_spy_api_req), redirect_stdout(buf):
+                    rc = cmd_worker(a_spawn_live)
+                self.assertEqual(rc, 0)
+                self.assertEqual(captured_payload["exec_mode"], "read")
+                self.assertEqual(captured_payload["required_checks"], ["true"])
+                self.assertEqual(captured_payload["topic_key"], "repo:docs/audit")
+                self.assertEqual(captured_payload["caller_leader_key"], "owner:topic:alpha")
+                spawn_out = _json.loads(buf.getvalue())
+                self.assertTrue(spawn_out["ok"])
+                self.assertEqual(spawn_out["exec_mode"], "read")
+                self.assertEqual(spawn_out["caller_leader_key"], "owner:topic:alpha")
+
+                # 3. Online `fulcrum leaders list`, `board`, `team`, `done`, and `leaders stop`
+                for fn, parsed_args, expected_key in (
+                    (cmd_leaders, a_llist, "leaders"),
+                    (cmd_board, a_board, "layer2"),
+                    (cmd_team, a_team, "tree"),
+                    (cmd_done, a_done, "totals"),
+                ):
+                    out_buf = io.StringIO()
+                    with patch("fulcrum.cli.load_config", return_value=cfg), redirect_stdout(out_buf):
+                        self.assertEqual(fn(parsed_args), 0)
+                    parsed_json = _json.loads(out_buf.getvalue())
+                    self.assertIn(expected_key, parsed_json)
+
+                stop_buf = io.StringIO()
+                with patch("fulcrum.cli.load_config", return_value=cfg), redirect_stdout(stop_buf):
+                    self.assertEqual(cmd_leaders(a_lstop), 0)
+                stop_json = _json.loads(stop_buf.getvalue())
+                self.assertTrue(stop_json["ok"])
+                self.assertEqual(stop_json["leader"]["status"], "stopped")
+            finally:
+                kernel.stop()
+
+            # 4. Offline SQLite fallback for `leaders list`, `board`, `team`, `done`
+            cfg.web_adapter["enabled"] = False
+            for fn, parsed_args, expected_key in (
+                (cmd_leaders, a_llist, "leaders"),
+                (cmd_board, a_board, "layer3"),
+                (cmd_team, a_team, "tree"),
+                (cmd_done, a_done, "totals"),
+            ):
+                out_buf = io.StringIO()
+                with patch("fulcrum.cli.load_config", return_value=cfg), redirect_stdout(out_buf):
+                    self.assertEqual(fn(parsed_args), 0)
+                parsed_json = _json.loads(out_buf.getvalue())
+                self.assertIn(expected_key, parsed_json)
+
+
 if __name__ == "__main__":
     unittest.main()

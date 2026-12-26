@@ -1248,21 +1248,44 @@ class FulcrumKernel:
             return {"ok": False, "error": "multi_identity_disabled", "session_scope": eff_scope}
         clean_topic_key = str(topic_key or "").strip()
         clean_topic_mode = str(topic_mode or "read").strip().lower()
-        if eff_scope == "external_readonly" and (clean_topic_mode == "write" or exclusive_write):
+        clean_exec_mode = str(exec_mode or "").strip().lower()
+        if clean_exec_mode and clean_exec_mode not in ("read", "write"):
+            raise ValueError(f"Invalid exec_mode: {exec_mode!r} (expected 'read' or 'write')")
+        if eff_scope == "external_readonly" and (
+            clean_topic_mode == "write" or exclusive_write or clean_exec_mode == "write"
+        ):
             return {"ok": False, "error": "readonly_scope_cannot_write", "session_scope": eff_scope}
-        clean_checks = normalize_required_checks(required_checks)
+        clean_checks = [] if eff_scope == "external_readonly" else normalize_required_checks(required_checks)
         eff_check_timeout = max(0.05, float(check_timeout_sec or DEFAULT_CHECK_TIMEOUT_SEC))
-        eff_caller_lk = str(caller_leader_key or "").strip()
-        if not eff_caller_lk:
-            raw_ck = str(caller_key or "").strip()
-            if raw_ck.startswith(("owner:", "ext:")):
-                eff_caller_lk = raw_ck
+        raw_caller_lk = str(caller_leader_key or "").strip()
+        if eff_scope == "external_readonly":
+            derived_lk = self._resolve_leader_route(
+                source_adapter,
+                channel_id,
+                session_scope="external_readonly",
+            ).leader_key
+            derived_prefix = derived_lk.rsplit(":", 1)[0] + ":"
+            if raw_caller_lk:
+                suffix = raw_caller_lk[len(derived_prefix):] if raw_caller_lk.startswith(derived_prefix) else ""
+                if not suffix or ":" in suffix:
+                    return {"ok": False, "error": "forged_caller_leader_key", "session_scope": eff_scope}
+                eff_caller_lk = raw_caller_lk
             else:
-                eff_caller_lk = self._resolve_leader_route(
-                    source_adapter,
-                    channel_id,
-                    session_scope=eff_scope,
-                ).leader_key
+                eff_caller_lk = derived_lk
+            clean_exec_mode = "read"
+        else:
+            eff_caller_lk = raw_caller_lk
+            if not eff_caller_lk:
+                raw_ck = str(caller_key or "").strip()
+                if raw_ck.startswith(("owner:", "ext:")):
+                    eff_caller_lk = raw_ck
+                else:
+                    eff_caller_lk = self._resolve_leader_route(
+                        source_adapter,
+                        channel_id,
+                        session_scope=eff_scope,
+                    ).leader_key
+        exec_mode = clean_exec_mode
         eff_trigger_mid = str(trigger_message_id or "").strip()
 
         wt_strategy = normalize_worktree_strategy(worktree, has_repo=bool(repo))
@@ -3692,6 +3715,269 @@ class FulcrumKernel:
         self.event_bus.publish("instance.updated", item)
         self.event_bus.publish("fleet.updated", self.fleet_snapshot())
         return item
+
+    def list_leaders(self, *, include_stopped: bool = False) -> Dict[str, Any]:
+        """Returns Layer 2 LeaderPool shards and capacity telemetry."""
+        leaders = self.leader_pool.list_leaders(include_stopped=include_stopped)
+        active_count = sum(1 for ldr in leaders if ldr.active_turns > 0 or ldr.status == "running")
+        items = [
+            {
+                "leader_key": ldr.leader_key,
+                "scope": ldr.scope,
+                "label": ldr.label,
+                "status": ldr.status,
+                "ctx_tokens": int(ldr.ctx_tokens or 0),
+                "active_turns": int(ldr.active_turns or 0),
+                "is_resident": bool(ldr.is_resident),
+                "last_active_at": float(ldr.last_active_at),
+                "created_at": float(ldr.created_at),
+                "adapter": ldr.adapter,
+                "channel_id": ldr.channel_id,
+                "turn_count": int(ldr.turn_count or 0),
+            }
+            for ldr in leaders
+        ]
+        return {
+            "leaders": items,
+            "active_count": active_count,
+            "total_count": len(items),
+            "max_active_leaders": int(self.leader_pool.max_active_leaders),
+        }
+
+    def stop_leader(self, leader_key: str) -> Dict[str, Any]:
+        """
+        Safely stops a non-resident Layer 2 Leader shard, or aborts active/queued turns on
+        a resident shard (e.g. `owner:main`) without evicting it from the pool.
+        """
+        lk = str(leader_key or "").strip()
+        if not lk:
+            raise ValueError("leader_key is required")
+
+        existing = self.leader_pool.get_leader(lk)
+        matching_active: List[SessionRecord] = []
+        cancelled_queued = 0
+
+        with self._dispatch_lock:
+            for rec in self._active_sessions.values():
+                if rec.seat_id == self.config.chief.id and rec.conversational and rec.leader_key == lk:
+                    matching_active.append(rec)
+
+            discard_ids: List[str] = []
+            for qkey, q in list(self._pending_by_queue.items()):
+                if not q:
+                    continue
+                if qkey == f"leader:{lk}":
+                    for entry in q:
+                        cancelled_queued += 1
+                        if entry.get("pending_id"):
+                            discard_ids.append(entry["pending_id"])
+                    q.clear()
+                elif lk == "owner:main" and qkey.startswith(f"chat:{self.config.chief.id}:") and not qkey.endswith(":ext_ro"):
+                    kept_q: Deque[Dict[str, Any]] = collections.deque()
+                    for entry in q:
+                        entry_lk = str(entry.get("leader_key") or "owner:main").strip() or "owner:main"
+                        if entry_lk == "owner:main":
+                            cancelled_queued += 1
+                            if entry.get("pending_id"):
+                                discard_ids.append(entry["pending_id"])
+                        else:
+                            kept_q.append(entry)
+                    self._pending_by_queue[qkey] = kept_q
+            if discard_ids:
+                self.store.discard_chats(discard_ids)
+
+        if existing is None and not matching_active and cancelled_queued == 0:
+            raise KeyError(f"Unknown leader shard: {lk}")
+
+        aborted_turns = 0
+        for rec in matching_active:
+            self.tool_permissions.expire_for_task(rec.task_id)
+            if rec.instance_id:
+                self.tool_permissions.expire_for_dispatch(rec.instance_id)
+            with self._launch_locks[rec.execution_slot]:
+                with self._dispatch_lock:
+                    if self.is_session_active(rec):
+                        self._release_session_tracking_locked(rec)
+                        aborted_turns += 1
+                    rec.status = "stopped"
+                    rec.last_step = "Stopped by owner"
+                    rec.updated_at = time.time()
+                    self.store.upsert_session(rec)
+                self.runtime.stop_seat(rec.execution_slot)
+            self._release_active_leader(rec.task_id, rec)
+
+        is_resident = bool(existing.is_resident) if existing is not None else (lk == "owner:main")
+        if is_resident:
+            # Keep resident shard alive in pool; only release any remaining active turn count back to idle.
+            snap = self.leader_pool.get_leader(lk)
+            while snap is not None and snap.active_turns > 0:
+                snap = self.leader_pool.release_turn(lk)
+                aborted_turns += 1
+            after = self.leader_pool.get_leader(lk)
+        else:
+            after = self.leader_pool.stop_leader(lk) or self.leader_pool.get_leader(lk)
+
+        leader_payload = after.to_dict() if after is not None else {
+            "leader_key": lk,
+            "scope": "external_readonly" if lk.startswith("ext:") else "owner",
+            "label": lk,
+            "status": "idle" if is_resident else "stopped",
+            "ctx_tokens": 0,
+            "active_turns": 0,
+            "is_resident": is_resident,
+            "last_active_at": time.time(),
+        }
+        self.event_bus.publish("leader.updated", leader_payload)
+        self.event_bus.publish("fleet.updated", self.fleet_snapshot())
+        return {
+            "ok": True,
+            "leader_key": lk,
+            "is_resident": is_resident,
+            "aborted_turns": aborted_turns,
+            "cancelled_queued": cancelled_queued,
+            "leader": leader_payload,
+        }
+
+    def workbench_board(self) -> Dict[str, Any]:
+        """Structured JSON + Markdown summary for the 3-layer real-time workbench board (/board)."""
+        snap = self.fleet_snapshot()
+        with self._dispatch_lock:
+            queued_chats = sum(len(q) for q in self._pending_by_queue.values())
+            active_chat_queues = len(self._active_by_queue)
+        leaders_info = self.list_leaders(include_stopped=False)
+        instances = snap.get("instances") or []
+        running_workers = [
+            inst for inst in instances
+            if inst.get("status") in ("starting", "running", "queued", "waiting_gate")
+        ]
+        pending_decisions = [d.to_dict() for d in self.store.list_decisions(status="pending", limit=20)]
+        pending_total = self.store.pending_decision_count()
+        topics = self.store.list_topics(limit=20)
+        active_topics = [t for t in topics if t.get("mode") != "settled"] or topics[:5]
+        return {
+            "node_name": snap["node_name"],
+            "layer1": {
+                "adapters": list(snap.get("adapters") or []),
+                "active_chat_queues": active_chat_queues,
+                "queued_chats": queued_chats,
+            },
+            "layer2": leaders_info,
+            "layer3": {
+                "active_worker_count": snap.get("active_worker_count", 0),
+                "max_concurrent_workers": snap.get("max_concurrent_workers", 1),
+                "active_write_worker_count": snap.get("active_write_worker_count", 0),
+                "max_write_workers": snap.get("max_write_workers", snap.get("max_concurrent_workers", 1)),
+                "active_read_worker_count": snap.get("active_read_worker_count", 0),
+                "queued_dispatches_count": snap.get("queued_dispatches_count", 0),
+                "running_workers": running_workers,
+            },
+            "pending_decisions_count": pending_total,
+            "pending_decisions": pending_decisions,
+            "active_topics": active_topics,
+            "summary": self.format_board_markdown(),
+        }
+
+    def workbench_team(self) -> Dict[str, Any]:
+        """Structured JSON + Markdown summary for the Leader -> Worker ownership hierarchy tree (/team)."""
+        leaders = self.leader_pool.list_leaders(include_stopped=False)
+        leader_map = {ldr.leader_key: ldr for ldr in leaders}
+        instances = self.list_instances(include_released=False, limit=80)
+        visible_workers = [
+            inst for inst in instances
+            if inst.get("status") in ("starting", "running", "warm_standby", "idle", "queued", "waiting_gate")
+            or inst.get("keep_open")
+        ]
+        workers_by_leader: Dict[str, List[Dict[str, Any]]] = {lk: [] for lk in leader_map}
+        for inst in visible_workers:
+            lk = str(inst.get("caller_leader_key") or inst.get("leader_key") or "owner:main").strip() or "owner:main"
+            workers_by_leader.setdefault(lk, []).append(inst)
+        if not workers_by_leader:
+            workers_by_leader["owner:main"] = []
+
+        ordered_keys = sorted(
+            workers_by_leader.keys(),
+            key=lambda k: (k != "owner:main", k not in leader_map, k),
+        )
+        tree: List[Dict[str, Any]] = []
+        for lk in ordered_keys:
+            ldr = leader_map.get(lk)
+            if ldr is not None:
+                node = {
+                    "leader_key": ldr.leader_key,
+                    "label": ldr.label,
+                    "scope": ldr.scope,
+                    "status": ldr.status,
+                    "ctx_tokens": int(ldr.ctx_tokens or 0),
+                    "active_turns": int(ldr.active_turns or 0),
+                    "is_resident": bool(ldr.is_resident),
+                    "last_active_at": float(ldr.last_active_at),
+                    "workers": workers_by_leader.get(lk) or [],
+                }
+            else:
+                node = {
+                    "leader_key": lk,
+                    "label": lk,
+                    "scope": "external_readonly" if lk.startswith("ext:") else "owner",
+                    "status": "standby",
+                    "ctx_tokens": 0,
+                    "active_turns": 0,
+                    "is_resident": lk == "owner:main",
+                    "last_active_at": 0.0,
+                    "workers": workers_by_leader.get(lk) or [],
+                }
+            tree.append(node)
+
+        active_leaders = sum(1 for ldr in leaders if ldr.active_turns > 0 or ldr.status == "running")
+        return {
+            "active_leaders_count": active_leaders,
+            "leaders_count": len(leader_map),
+            "max_active_leaders": int(self.leader_pool.max_active_leaders),
+            "workers_count": len(visible_workers),
+            "tree": tree,
+            "summary": self.format_team_markdown(),
+        }
+
+    def workbench_done(self) -> Dict[str, Any]:
+        """Structured JSON + Markdown summary for today's autonomous closure ledger (/done)."""
+        import datetime as _dt
+
+        now_dt = _dt.datetime.now()
+        day_start = now_dt.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+        summary = self.store.today_done_summary(day_start, limit=20)
+        return {
+            "date": now_dt.strftime("%Y-%m-%d"),
+            "totals": {
+                "goals": int(summary["goals_total"]),
+                "sessions": int(summary["sessions_total"]),
+                "l1_audits": int(summary["l1_total"]),
+                "l2_decisions": int(summary["l2_total"]),
+            },
+            "goals": [
+                {
+                    "id": g.get("id", ""),
+                    "status": g.get("status", ""),
+                    "brief": g.get("brief", ""),
+                    "updated_at": g.get("updated_at", 0.0),
+                }
+                for g in summary["goals"]
+            ],
+            "sessions": [
+                {
+                    "instance_id": s.instance_id or s.task_id,
+                    "task_id": s.task_id,
+                    "title": s.title,
+                    "agent_id": s.agent_id,
+                    "exec_mode": s.exec_mode or "write",
+                    "caller_leader_key": s.caller_leader_key or s.leader_key or "owner:main",
+                    "status": s.status,
+                    "updated_at": s.updated_at,
+                }
+                for s in summary["sessions"]
+            ],
+            "l1_audits": [a.to_dict() for a in summary["l1_audits"]],
+            "l2_decisions": [d.to_dict() for d in summary["l2_decisions"]],
+            "summary": self.format_done_markdown(),
+        }
 
     def fleet_snapshot(self, preflight: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         pf = preflight if preflight is not None else self.preflight()

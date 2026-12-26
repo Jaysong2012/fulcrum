@@ -4,7 +4,7 @@ English · [简体中文](README.zh-CN.md)
 
 > “Give me a fulcrum, and I shall move the world.”
 
-Fulcrum lets you delegate work on your computer to a personal assistant (`fleet.chief`) backed by a **dynamic multi-Agent CLI worker pool**. You provide a goal, the material it can use and the decisions you want to keep. The assistant dynamically spawns and orchestrates local CLI instances (**Claude Code**, **OpenAI Codex**, **Google Gemini CLI**, or custom `AgentCliAdapter` plugins) within your concurrency budget, follows up across turns and returns the result to the original conversation. A deliverable can be a written answer, a file or an action completed on your behalf.
+Fulcrum is a **3-layer single-workstation Agent Kernel** that lets you delegate work to a personal assistant backed by a **multi-instance `LeaderPool`** and a **tiered read/write dynamic multi-Agent CLI `WorkerPool`**. You provide a goal, the material it can use and the decisions you want to keep. Layer 1 handles channels and 0-token workbench commands (`/board`, `/team`, `/done`, `#N` sign-off, message-recall emergency stop); Layer 2 coordinates concurrent, scope-isolated Leader shards (`owner:main`, `owner:topic:*`, `owner:ch:*`, `ext:*`); Layer 3 dynamically spawns and verifies native coding CLIs (**Claude Code**, **OpenAI Codex**, **Google Gemini CLI**, or custom `AgentCliAdapter` plugins) within separate total and write quotas, with automatic `required_checks` 2-round repair and L2 circuit breaking.
 
 For example, “Compare these three supplier quotes. I need delivery by Monday. Give me a recommendation and ask me before placing an order.” If only one supplier meets the deadline, the assistant recommends it directly. If meeting the deadline would exceed your budget, it explains the price and delivery trade-off and asks you to choose. The assistant must stop any action you have forbidden.
 
@@ -52,6 +52,7 @@ The CLI resolves configuration in order: `--config`, `FULCRUM_CONFIG`, an existi
   },
   "execution": {
     "max_concurrent_workers": 3,
+    "max_write_workers": 3,
     "default_agent": "claude",
     "idle_warm_sec": 300,
     "auto_release": true,
@@ -59,6 +60,9 @@ The CLI resolves configuration in order: `--config`, `FULCRUM_CONFIG`, an existi
     "worker_idle_timeout_sec": 900,
     "worker_max_wall_sec": 3600,
     "multi_identity_enabled": false,
+    "max_active_leaders": 6,
+    "leader_idle_sec": 300,
+    "leader_per_channel": false,
     "waterline": {
       "hot_compact_tokens": 160000,
       "hot_rollover_tokens": 260000,
@@ -92,7 +96,7 @@ The CLI resolves configuration in order: `--config`, `FULCRUM_CONFIG`, an existi
 ```
 
 - **`agents.<id>`**: Enable/disable built-in (`claude`, `codex`, `gemini`) or custom registered CLI adapters, set binary paths, default models, managed gateway protocols, and `extra_args`.
-- **`execution`**: Controls the dynamic `WorkerPool` budget (`max_concurrent_workers`), fallback engine (`default_agent`), warm standby idle window (`idle_warm_sec`), idle auto-release (`auto_release`), detached runner mode (`detached_workers`), dual-threshold watchdog (`worker_idle_timeout_sec`, `worker_max_wall_sec`), optional multi-identity isolation (`multi_identity_enabled`, default `false`), and `waterline` token thresholds.
+- **`execution`**: Controls Layer 3 `WorkerPool` quotas (`max_concurrent_workers`, `max_write_workers`), fallback engine (`default_agent`), warm standby idle window (`idle_warm_sec`), idle auto-release (`auto_release`), detached runner mode (`detached_workers`), dual-threshold watchdog (`worker_idle_timeout_sec`, `worker_max_wall_sec`), optional multi-identity isolation (`multi_identity_enabled`, default `false`), Layer 2 `LeaderPool` concurrency & hygiene (`max_active_leaders`, `leader_idle_sec`, `leader_per_channel`), and `waterline` token thresholds.
 - **`profiles.<id>`**: Optional reusable presets (`agent`, `model`, `effort`, `permission_mode`, `role`, `workspace`, `system_prompt`, `system_prompt_file`, `gateway_id`). Empty inline `system_prompt` falls back to `system_prompt_file`, and leaving both empty uses built-in kernel rules alone. Both accept `{seat_name}` and `{task_id}`.
 - **`gateways.pool`**: Ordered N-gateway failover pool for CLIs that declare `gateway_protocols` (`messages` / `responses`).
 - **Automatic legacy migration**: Existing configurations using `fleet.workers` or `runtime.claude_bin`/`codex_bin` load losslessly—`max_concurrent_workers` inherits the legacy worker count, `default_agent` normalizes `runtime.provider`, legacy workers are projected into `profiles.<id>` when `profiles` is omitted, and SQLite tables upgrade automatically in place without data loss.
@@ -121,9 +125,11 @@ With Python 3.9+ from the repository root (or after `python3 -m pip install -e .
 | `python3 -m fulcrum doctor` | Run environment and configuration readiness self-checks. |
 | `python3 -m fulcrum serve [--host 127.0.0.1] [--port 7788]` | Start Fulcrum Kernel, Web Cockpit, and enabled ChannelAdapters. |
 | `python3 -m fulcrum status [--json]` | Show live pool budget, registered Agent CLIs, active dynamic instances, goals, gateways and pending L2 items. |
+| `python3 -m fulcrum board [--json]` / `team [--json]` / `done [--json]` | Show the 3-layer real-time workbench board (`/board`), `Leader → Worker` ownership tree (`/team`), or today's autonomous closure ledger (`/done`). |
+| `python3 -m fulcrum leaders list [--all] [--json]` / `leaders stop <leader_key> [--json]` | Inspect Layer 2 Leader shards & capacity, stop a non-resident shard, or abort active turns on `owner:main`. |
 | `python3 -m fulcrum agents list [--json]` | List all registered `AgentCliAdapter` engines, binaries, protocols and capabilities. |
 | `python3 -m fulcrum agents probe [--agent <id>] [--timeout 15] [--json]` | Run live health/login probes concurrently across registered Agent CLIs. |
-| `python3 -m fulcrum worker spawn [--agent <id>] [--model <m>] [--effort <e>] [--profile <p>] [--worktree <strategy>] [--repo <r>] [--branch <b>] [--keep-open] [--title <t>] (--prompt <p> \| --prompt-file <path>)` | Spawn a dynamic worker CLI instance (queues automatically when concurrency budget is full). |
+| `python3 -m fulcrum worker spawn [--agent <id>] [--model <m>] [--effort <e>] [--profile <p>] [--mode read\|write] [--require-check <cmd>] [--topic <key>] [--leader <leader_key>] [--worktree <strategy>] [--repo <r>] [--branch <b>] [--keep-open] [--title <t>] (--prompt <p> \| --prompt-file <path>)` | Spawn a dynamic worker CLI instance with optional read/write mode, `required_checks`, `topic_key` and owning `caller_leader_key`. |
 | `python3 -m fulcrum worker list [--all] [--agent <id>] [--status <s>] [--json]` | List dynamic worker instances (`instance_id`, `agent_id`, `model`, `status`, `keep_open`). |
 | `python3 -m fulcrum worker read <instance_id> [--since N] [--json]` | Read live status, last output and incremental stream events of an instance. |
 | `python3 -m fulcrum worker stop <instance_id> [--json]` | Stop a running worker instance cleanly and free its slot. |
@@ -171,6 +177,9 @@ Messages from the verified owner across Web, WeChat and Feishu support these ins
 
 | Command | Effect |
 | --- | --- |
+| `/board` | 0-token 3-layer real-time workbench status board (Layer 1 queues, Layer 2 LeaderPool occupancy, Layer 3 total & write quotas, pending L2 items, active topics; owner-only). |
+| `/team` | 0-token `Leader → Worker` ownership hierarchy tree (owner-only). |
+| `/done` | 0-token today's autonomous closure ledger (completed goals, worker tasks, L1 audits, resolved L2 decisions; owner-only). |
 | `/status` | Show concurrency budget, registered Agent CLIs, active dynamic instances, goal counts, adapters, active gateways and pending L2 count. |
 | `/workers` | Show dynamic pool occupancy (`active/max`, queued count), registered CLIs and active `WorkerInstance` rows (`instance_id`, `agent_id`, `model`, `status`, `keep_open`). |
 | `/agents` / `/agents probe` | List registered Agent CLI adapters or trigger live probes. |
@@ -195,21 +204,25 @@ The loopback Web Cockpit (`http://127.0.0.1:7788`) includes **5 navigation views
 
 1. **助理对话 (`chat`)** — Direct conversation with the personal assistant, paginated message history, inline L2 decision cards and natural-language configuration.
 2. **执行记录 (`goals`)** — Multi-step delegated goals, per-task worktree & integration status, archived `report.md` viewer, live stream telemetry and L1 audit history.
-3. **动态实例 (`instances`)** — Dynamic Multi-Agent CLI Cockpit: concurrency budget bar, registered Agent CLI grid with one-click live probe (**探活全部 CLI**), manual dynamic dispatch form (`agent` / `profile` / `model` / `effort` / `worktree` / `repo` / `keep_open`), and live instance cards (`read` / `stop` / `release` / `keep-open`).
+3. **动态实例 (`instances`)** — 3-Layer Super Workbench Cockpit: top KPI bar (Layer 2 Leader occupancy, Layer 3 total/write worker quotas, pending L2 `#N` counter), `Leader → Worker` ownership tree with shard Stop controls, registered Agent CLI grid with one-click live probe (**探活全部 CLI**), manual dynamic dispatch form (`agent` / `profile` / `exec_mode` / `topic_key` / `required_checks` / `model` / `effort` / `worktree` / `repo` / `keep_open`), and live instance cards (`read` / `stop` / `release` / `keep-open`).
 4. **决策与授权 (`decisions`)** — Inbox Zero queue for pending `goal`, non-blocking `task`, and `tool` L2 cards.
 5. **设置 (`setup`)** — Native CLI detection, ordered N-gateway pool CRUD, `agents` / `execution` / `profiles` editor, and WeChat / Feishu phone pairing.
 
-### Key Dynamic Pool & Dispatch APIs
+### Key Workbench, LeaderPool & Dynamic Dispatch APIs
 
 | Endpoint | Purpose |
 | --- | --- |
+| `GET /api/leaders[?include_stopped=1]` | List Layer 2 Leader shards (`leader_key`, `scope`, `label`, `status`, `ctx_tokens`, `active_turns`, `is_resident`, `last_active_at`) and capacity (`active_count` / `max_active_leaders`); returns `403` for `external_readonly`. |
+| `POST /api/leaders/<leader_key>/stop` · `POST /api/leaders/stop` | Stop a non-resident Leader shard or abort active turns on a resident shard (`{"leader_key": "..."}` supported); returns `403` for `external_readonly`. |
+| `GET /api/workbench/board` · `/team` · `/done` | Return structured JSON + Markdown summary for the 3-layer status board, `Leader → Worker` hierarchy tree, and today's closure ledger; returns `403` for `external_readonly`. |
+| `POST /api/recall` | Trigger 0-token message-recall emergency stop (`{"adapter", "channel_id", "message_id"}`), enforcing strict `session_scope` isolation (`403` on cross-scope recall). |
 | `GET /api/agents[?probe=1&agent=<id>&timeout=15]` | List or live-probe registered Agent CLI adapters and capabilities. |
-| `GET /api/instances[?include_released=1&agent=<id>&status=<s>&limit=50]` | List dynamic worker instances along with `active_worker_count`, `max_concurrent_workers`, and `queued_dispatches_count`. |
+| `GET /api/instances[?include_released=1&agent=<id>&status=<s>&limit=50]` | List dynamic worker instances along with total/write/read worker counts and `queued_dispatches_count`. |
 | `GET /api/instances/<id>[?since=0]` | Read instance status, last output and incremental stream events. |
 | `POST /api/instances/<id>/stop` | Stop a running instance cleanly. |
 | `POST /api/instances/<id>/release` | Clear `keep_open`, terminate and release an instance slot. |
 | `POST /api/instances/<id>/keep-open` | Toggle idle-reclamation protection (`{"enabled": true\|false}`). |
-| `POST /api/dispatch` | Dynamically dispatch a worker task with `title`, `prompt`, and optional `agent`, `model`, `effort`, `profile`, `worktree` (`none`\|`inherit_goal`\|`new_child`\|`existing_path`), `repo`, `branch`, `workspace`, `permission_mode`, `keep_open`, `callback_chief`, `session_scope`, `topic_key`, `topic_mode`, `exclusive_write`. |
+| `POST /api/dispatch` | Dynamically dispatch a worker task with `title`, `prompt`, and optional `agent`, `model`, `effort`, `profile`, `exec_mode` (`read`\|`write`), `required_checks`, `topic_key`, `topic_mode`, `exclusive_write`, `caller_leader_key`, `worktree` (`none`\|`inherit_goal`\|`new_child`\|`existing_path`), `repo`, `branch`, `workspace`, `permission_mode`, `keep_open`, `callback_chief`, `session_scope` (`external_readonly` hard-locks `exec_mode="read"` and rejects write mode or forged `caller_leader_key` with `403`). |
 | `GET\|POST /api/automations`, `POST /api/automations/<id>/run`, `GET /api/automations/<id>/runs`, `DELETE /api/automations/<id>` | Create, inspect, run, and delete Cron/Interval/Webhook automations and run logs. |
 | `POST /api/webhooks/<id>` | Signed inbound Webhook trigger (`X-Fulcrum-Token` or HMAC-SHA256 `X-Fulcrum-Signature`). |
 | `GET\|POST /api/items`, `POST /api/items/<id>` | Query, create, and CAS-update 4-state triage items (`in_progress` / `waiting` / `needs_you` / `done`). |
@@ -262,7 +275,9 @@ To connect another messaging service, implement `ChannelAdapter` (`fulcrum/adapt
 
 | Component | Current behavior |
 | --- | --- |
-| Dynamic `WorkerPool` & `profiles` | Workers spawn on demand as `WorkerInstance`s up to `execution.max_concurrent_workers`, with overflow queueing and automatic slot reclamation. Optional `profiles` encapsulate reusable agent/model/effort/prompt/workspace presets. |
+| Layer 1 · Channels & 0-Token Fast Plane | Loopback Web, WeChat, Feishu and plugins share 0-token workbench commands (`/board`, `/team`, `/done`, `/status`, `/workers`, `/todo`, `/topics`), `#N` L2 sign-off, `/inject` hot injection, and message-recall emergency stop (`handle_recall`) with strict `session_scope` isolation. |
+| Layer 2 · Multi-Instance `LeaderPool` & Group Window | Concurrent Leader shards (`owner:main` resident, `owner:topic:*`, `owner:ch:*`, `ext:*`) capped by `execution.max_active_leaders` (6), with `leader_idle_sec` (300s) warm reaping + SQLite `--resume`, isolated `<data_dir>/leaders/<slug>/handoff/HANDOFF_MEMO.md`, redacted public `GroupContextWindow`, and exact `caller_leader_key` worker callbacks. |
+| Layer 3 · Tiered `WorkerPool` & `required_checks` Breaker | Workers spawn on demand up to `execution.max_concurrent_workers` with a dedicated `execution.max_write_workers` write quota (`exec_mode="read"` bypasses write slots), overflow queueing, and automatic reclamation. Write workers with `required_checks` run sanitized verification commands with up to 2 auto-repair rounds before tripping a task-scoped L2 Gate circuit breaker. |
 | Pluggable `AgentCliAdapter` SPI | Built-in adapters cover **Claude Code** (`claude`, persistent `stream-json` warm standby + `--resume` + `PreToolUse` hook + stdio tool permissions), **OpenAI Codex** (`codex exec --json` + thread resume + OS sandbox), and **Google Gemini CLI** (`gemini --output-format stream-json` + `--resume` + sandbox). Custom adapters register via `AgentCliRegistry.register()`. |
 | Per-channel isolation | Coordinator chats queue independently per `(source_adapter, channel_id)` in SQLite `pending_chats`, while external replies retry reliably through `delivery_outbox`. |
 | Ordered N-Gateway pool | Gateways declare supported `protocols` (`messages` for Claude Code, `responses` for Codex). Automatic mode detects 401/429/5xx, transport errors and disguised HTTP 200 quota banners, cools down hourly quota walls to `:00:15`, probes recovered primary endpoints, and safely retries once on failover. |
@@ -305,7 +320,7 @@ The service account uses `/var/lib/fulcrum/.fulcrum/config.json` and `/var/lib/f
 python3 -m unittest discover -s tests -v
 ```
 
-The 21-module test suite covers the `AgentCliAdapter` SPI and registry (`test_cli_adapters.py`), `WorkerPool` budgeting/reclamation/`keep_open` (`test_worker_pool.py`), detached runner reattach & dual-threshold watchdogs (`test_detached_runner.py`), 3-state `ctx_tokens` waterline & 0-token cold rollover (`test_waterline.py`), Cron/Webhook/`--precheck` & 4-state `Items` (`test_automations.py`), live progress cards/5-section L2 cards/`#N` sign-off/hot injection (`test_interactive_ux.py`), `SessionScope` isolation & `TopicCoordinator` (`test_topic_coordinator.py`), dynamic dispatch/worktree strategies/non-blocking task gates (`test_dynamic_dispatch.py`), goal workflows (`test_goal_workflow.py`), gateway failover (`test_gateway.py`), Web APIs (`test_web_api.py`), concurrency/lock regressions (`test_review_regressions.py`), and end-to-end subprocess scenarios simulating Claude, Codex, Gemini, and custom third-party CLIs (`test_end_to_end_scenarios.py`). When Claude Code is installed locally, `test_claude_permissions.py` also exercises its native permission engine against a loopback endpoint without paid model calls.
+The 24-module test suite covers multi-instance `LeaderPool`, shard routing & public group window (`test_leader_pool.py`), 3-layer workbench orchestration, recall emergency stop, `/board`/`/team`/`/done`, tiered read/write quotas & `required_checks` 2-round circuit breaking (`test_three_layer_workbench.py`), the `AgentCliAdapter` SPI and registry (`test_cli_adapters.py`), `WorkerPool` budgeting/reclamation/`keep_open` (`test_worker_pool.py`), detached runner reattach & dual-threshold watchdogs (`test_detached_runner.py`), 3-state `ctx_tokens` waterline & 0-token cold rollover (`test_waterline.py`), Cron/Webhook/`--precheck` & 4-state `Items` (`test_automations.py`), live progress cards/5-section L2 cards/`#N` sign-off/hot injection (`test_interactive_ux.py`), `SessionScope` isolation & `TopicCoordinator` (`test_topic_coordinator.py`), dynamic dispatch/worktree strategies/non-blocking task gates (`test_dynamic_dispatch.py`), goal workflows (`test_goal_workflow.py`), gateway failover (`test_gateway.py`), Web APIs (`test_web_api.py`), concurrency/lock regressions (`test_review_regressions.py`, `test_v2_review_regressions.py`), and end-to-end subprocess scenarios simulating Claude, Codex, Gemini, and custom third-party CLIs (`test_end_to_end_scenarios.py`). When Claude Code is installed locally, `test_claude_permissions.py` also exercises its native permission engine against a loopback endpoint without paid model calls.
 
 The current kernel runs on a single workstation with built-in Cron, Interval and signed Webhook automations. Multi-workstation federation is planned next. See [Architecture Design](docs/ARCHITECTURE.md) and [Assistant Kernel Design (Chinese)](docs/ASSISTANT_KERNEL.zh-CN.md).
 

@@ -527,6 +527,200 @@ class TestWebCockpitAPI(unittest.TestCase):
             self._req("POST", "/api/instances/wrk_nonexistent/stop", {})
         self.assertEqual(err_404.exception.code, 404)
 
+    def test_phase3_workbench_leaders_recall_dispatch_and_readonly_403_guards(self):
+        # 1. Static HTML exposes 3-layer workbench KPI bar, leader tree, and extended dispatch fields
+        with self.opener.open(f"{self.base}/", timeout=5) as resp:
+            html = resp.read().decode("utf-8")
+            self.assertIn('id="workbench-kpi-bar"', html)
+            self.assertIn('id="leaders-tree-list"', html)
+            self.assertIn('id="disp-exec-mode"', html)
+            self.assertIn('id="disp-topic-key"', html)
+            self.assertIn('id="disp-required-checks"', html)
+
+        # Enable multi_identity_enabled so we can thoroughly test external_readonly 403 guards
+        self.kernel.config.execution.multi_identity_enabled = True
+
+        # Seed a resident owner:main shard and a non-resident owner:topic:alpha shard
+        route_main = self.kernel._resolve_leader_route("web", "web:chief", session_scope="owner")
+        self.kernel.leader_pool.acquire_leader(route_main, session_id="sid-main")
+        self.kernel.leader_pool.release_turn(route_main.leader_key, ctx_tokens=2048, session_id="sid-main")
+
+        route_alpha = self.kernel._resolve_leader_route("web", "web:chief", session_scope="owner", topic_slug="alpha")
+        self.kernel.leader_pool.acquire_leader(route_alpha, session_id="sid-alpha")
+        self.kernel.leader_pool.release_turn(route_alpha.leader_key, ctx_tokens=4096, session_id="sid-alpha")
+
+        # 2. GET /api/leaders returns shards + pool capacity
+        st, ldrs = self._req("GET", "/api/leaders")
+        self.assertEqual(st, 200)
+        self.assertEqual(ldrs["max_active_leaders"], self.kernel.leader_pool.max_active_leaders)
+        by_lk = {item["leader_key"]: item for item in ldrs["leaders"]}
+        self.assertIn("owner:main", by_lk)
+        self.assertIn("owner:topic:alpha", by_lk)
+        self.assertTrue(by_lk["owner:main"]["is_resident"])
+        self.assertEqual(by_lk["owner:topic:alpha"]["ctx_tokens"], 4096)
+
+        # 3. POST /api/dispatch forwards exec_mode, required_checks, topic_key, caller_leader_key
+        st, d_write = self._req(
+            "POST",
+            "/api/dispatch",
+            {
+                "title": "Verified Write Job",
+                "prompt": "do write work",
+                "exec_mode": "write",
+                "required_checks": ["true"],
+                "topic_key": "repo:api/feature-1",
+                "caller_leader_key": "owner:topic:alpha",
+                "trigger_message_id": "msg-owner-recall-1",
+                "callback_chief": False,
+            },
+        )
+        self.assertEqual(st, 200)
+        self.assertTrue(d_write["ok"])
+        self.assertEqual(d_write["exec_mode"], "write")
+        self.assertEqual(d_write["caller_leader_key"], "owner:topic:alpha")
+
+        st, d_read = self._req(
+            "POST",
+            "/api/dispatch",
+            {
+                "title": "Readonly Scan",
+                "prompt": "scan docs",
+                "exec_mode": "read",
+                "caller_leader_key": "owner:main",
+                "callback_chief": False,
+            },
+        )
+        self.assertEqual(st, 200)
+        self.assertTrue(d_read["ok"])
+        self.assertEqual(d_read["exec_mode"], "read")
+
+        # 4. GET /api/workbench/{board,team,done} return structured JSON + summary
+        st, board = self._req("GET", "/api/workbench/board")
+        self.assertEqual(st, 200)
+        self.assertIn("layer1", board)
+        self.assertIn("layer2", board)
+        self.assertIn("layer3", board)
+        self.assertIn("summary", board)
+        self.assertIn("owner:topic:alpha", board["summary"])
+
+        st, team = self._req("GET", "/api/workbench/team")
+        self.assertEqual(st, 200)
+        self.assertIn("tree", team)
+        self.assertIn("summary", team)
+        self.assertTrue(any(n["leader_key"] == "owner:topic:alpha" for n in team["tree"]))
+
+        st, done = self._req("GET", "/api/workbench/done")
+        self.assertEqual(st, 200)
+        self.assertIn("totals", done)
+        self.assertIn("summary", done)
+
+        # 5. POST /api/leaders/<url_encoded_key>/stop stops non-resident shard; /api/leaders/stop aborts resident safely
+        st, stop_alpha = self._req("POST", "/api/leaders/owner%3Atopic%3Aalpha/stop", {})
+        self.assertEqual(st, 200)
+        self.assertTrue(stop_alpha["ok"])
+        self.assertFalse(stop_alpha["is_resident"])
+        self.assertEqual(stop_alpha["leader"]["status"], "stopped")
+
+        st, stop_main = self._req("POST", "/api/leaders/stop", {"leader_key": "owner:main"})
+        self.assertEqual(st, 200)
+        self.assertTrue(stop_main["ok"])
+        self.assertTrue(stop_main["is_resident"])
+        # Resident shard remains present in active leader pool
+        _, ldrs_after = self._req("GET", "/api/leaders")
+        self.assertIn("owner:main", {item["leader_key"] for item in ldrs_after["leaders"]})
+
+        with self.assertRaises(urllib.error.HTTPError) as missing_ldr:
+            self._req("POST", "/api/leaders/owner%3Atopic%3Anonexistent/stop", {})
+        self.assertEqual(missing_ldr.exception.code, 404)
+
+        # 6. POST /api/recall enforces scope isolation and stops matched tasks
+        st, recall_ok = self._req(
+            "POST",
+            "/api/recall",
+            {"adapter": "web", "channel_id": "web:chief", "message_id": "msg-owner-recall-1"},
+        )
+        self.assertEqual(st, 200)
+        self.assertTrue(recall_ok["ok"])
+
+        with self.assertRaises(urllib.error.HTTPError) as recall_403:
+            self._req(
+                "POST",
+                "/api/recall",
+                {
+                    "adapter": "web",
+                    "channel_id": "web:chief",
+                    "message_id": "msg-owner-recall-1",
+                    "session_scope": "external_readonly",
+                    "peer_id": "guest-1",
+                },
+            )
+        self.assertEqual(recall_403.exception.code, 403)
+
+        # 7. external_readonly is strictly denied (403) across leaders, workbench, write dispatch & forged caller_leader_key
+        for path in (
+            "/api/leaders?session_scope=external_readonly",
+            "/api/workbench/board?session_scope=external_readonly",
+            "/api/workbench/team?session_scope=external_readonly",
+            "/api/workbench/done?session_scope=external_readonly",
+        ):
+            with self.subTest(get_path=path), self.assertRaises(urllib.error.HTTPError) as denied:
+                self._req("GET", path)
+            self.assertEqual(denied.exception.code, 403)
+
+        for stop_path, body in (
+            ("/api/leaders/stop", {"leader_key": "owner:main", "session_scope": "external_readonly"}),
+            ("/api/leaders/owner%3Amain/stop", {"session_scope": "external_readonly"}),
+        ):
+            with self.subTest(stop_path=stop_path), self.assertRaises(urllib.error.HTTPError) as denied:
+                self._req("POST", stop_path, body)
+            self.assertEqual(denied.exception.code, 403)
+
+        # external_readonly write mode rejected with 403
+        with self.assertRaises(urllib.error.HTTPError) as denied_write:
+            self._req(
+                "POST",
+                "/api/dispatch",
+                {
+                    "title": "Blocked Write",
+                    "prompt": "try write",
+                    "session_scope": "external_readonly",
+                    "exec_mode": "write",
+                },
+            )
+        self.assertEqual(denied_write.exception.code, 403)
+
+        # external_readonly forged caller_leader_key rejected with 403
+        for forged_lk in ("owner:main", "owner:topic:alpha", "ext:web:other:peer"):
+            with self.subTest(forged_lk=forged_lk), self.assertRaises(urllib.error.HTTPError) as denied_lk:
+                self._req(
+                    "POST",
+                    "/api/dispatch",
+                    {
+                        "title": "Forged Leader",
+                        "prompt": "try forge",
+                        "session_scope": "external_readonly",
+                        "exec_mode": "read",
+                        "caller_leader_key": forged_lk,
+                    },
+                )
+            self.assertEqual(denied_lk.exception.code, 403)
+
+        # external_readonly valid read dispatch succeeds and hard-locks exec_mode="read" + derived ext:* leader_key
+        st, ext_read = self._req(
+            "POST",
+            "/api/dispatch",
+            {
+                "title": "Allowed External Read",
+                "prompt": "inspect public doc",
+                "session_scope": "external_readonly",
+                "callback_chief": False,
+            },
+        )
+        self.assertEqual(st, 200)
+        self.assertTrue(ext_read["ok"])
+        self.assertEqual(ext_read["exec_mode"], "read")
+        self.assertTrue(ext_read["caller_leader_key"].startswith("ext:"))
+
 
 if __name__ == "__main__":
     unittest.main()

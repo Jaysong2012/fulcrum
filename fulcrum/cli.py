@@ -337,6 +337,10 @@ def cmd_worker(args: argparse.Namespace) -> int:
             "task_id": args.task_id,
             "permission_mode": args.permission_mode,
             "callback_chief": not args.no_callback,
+            "exec_mode": args.mode or "",
+            "required_checks": list(args.require_check or []),
+            "topic_key": args.topic or "",
+            "caller_leader_key": args.leader or "",
         }
         res = _api_request(cfg, "POST", "/api/dispatch", payload)
         if res is None:
@@ -486,6 +490,280 @@ def cmd_worker(args: argparse.Namespace) -> int:
         return 0 if res.get("ok") else 1
 
     return 1
+
+
+def cmd_leaders(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    if args.leaders_cmd == "list":
+        inc = "1" if getattr(args, "all", False) else "0"
+        live = _api_request(cfg, "GET", f"/api/leaders?include_stopped={inc}")
+        if live is not None:
+            data = live
+        else:
+            store = StateStore(cfg.db_path)
+            try:
+                rows = store.list_leaders(limit=100)
+            finally:
+                store.close()
+            if not getattr(args, "all", False):
+                rows = [r for r in rows if r.get("status") != "stopped"]
+            for r in rows:
+                r.setdefault("active_turns", 0)
+            active_n = sum(1 for r in rows if r.get("status") == "running" or int(r.get("active_turns") or 0) > 0)
+            data = {
+                "leaders": rows,
+                "active_count": active_n,
+                "total_count": len(rows),
+                "max_active_leaders": cfg.execution.max_active_leaders,
+            }
+        if args.json:
+            print(json.dumps(data, ensure_ascii=False, indent=2))
+            return 0
+        leaders = data.get("leaders") or []
+        print(
+            f"Layer 2 Leaders ({data.get('active_count', 0)}/{data.get('max_active_leaders', cfg.execution.max_active_leaders)} active, "
+            f"{len(leaders)} shard(s))"
+        )
+        if not leaders:
+            print("  (none)")
+            return 0
+        for ldr in leaders:
+            res_tag = " [resident]" if ldr.get("is_resident") else ""
+            print(
+                f"  [{ldr['leader_key']}] scope={ldr.get('scope', 'owner')} status={ldr.get('status', 'idle')} "
+                f"turns={ldr.get('active_turns', 0)} ctx={ldr.get('ctx_tokens', 0)}{res_tag}"
+            )
+        return 0
+
+    if args.leaders_cmd == "stop":
+        res = _api_request(cfg, "POST", "/api/leaders/stop", {"leader_key": args.leader_key})
+        if res is None:
+            print("Fulcrum server is not running. Start it with `python3 -m fulcrum serve`.", file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            if res.get("is_resident"):
+                print(
+                    f"Aborted active turns on resident leader `{res.get('leader_key')}` "
+                    f"(aborted_turns={res.get('aborted_turns', 0)}, cancelled_queued={res.get('cancelled_queued', 0)})"
+                )
+            else:
+                print(
+                    f"Stopped leader shard `{res.get('leader_key')}` "
+                    f"(status={(res.get('leader') or {}).get('status', 'stopped')})"
+                )
+        return 0 if res.get("ok") else 1
+
+    return 1
+
+
+def _offline_workbench_board(cfg: FulcrumConfig) -> Dict[str, Any]:
+    store = StateStore(cfg.db_path)
+    try:
+        leaders = [r for r in store.list_leaders(limit=50) if r.get("status") != "stopped"]
+        recs = [
+            r for r in store.list_sessions(limit=80, include_planners=False)
+            if not (r.conversational and r.seat_id == cfg.chief.id)
+        ]
+        pending_decisions = [d.to_dict() for d in store.list_decisions(status="pending", limit=20)]
+        pending_total = store.pending_decision_count()
+        topics = store.list_topics(limit=20)
+    finally:
+        store.close()
+    active_statuses = ("starting", "running", "warm_standby", "idle", "queued", "waiting_gate")
+    running_workers = [
+        {
+            "instance_id": r.instance_id or r.task_id,
+            "task_id": r.task_id,
+            "agent_id": r.agent_id,
+            "status": r.status,
+            "exec_mode": r.exec_mode or "write",
+            "caller_leader_key": r.caller_leader_key or r.leader_key or "owner:main",
+            "title": r.title,
+            "last_step": r.last_step,
+        }
+        for r in recs
+        if r.status in active_statuses
+    ]
+    active_total = len(running_workers)
+    active_write = sum(1 for w in running_workers if w["exec_mode"] != "read")
+    active_read = sum(1 for w in running_workers if w["exec_mode"] == "read")
+    active_leaders = sum(1 for l in leaders if l.get("status") == "running")
+    lines = [
+        f"🧭 Fulcrum 超级工作台态势板 (`/board`) · `{cfg.node_name}` (daemon offline)",
+        f"- Layer 2 Leader: `{active_leaders}/{cfg.execution.max_active_leaders}` active · `{len(leaders)}` shard(s)",
+        f"- Layer 3 Worker: `{active_total}/{cfg.execution.max_concurrent_workers}` total · write `{active_write}/{cfg.execution.max_write_workers}` · read `{active_read}`",
+        f"- Pending L2 Decisions: `{pending_total}` · Active Topics: `{len(topics)}`",
+    ]
+    return {
+        "node_name": cfg.node_name,
+        "offline": True,
+        "layer1": {"adapters": [], "active_chat_queues": 0, "queued_chats": 0},
+        "layer2": {
+            "leaders": leaders,
+            "active_count": active_leaders,
+            "total_count": len(leaders),
+            "max_active_leaders": cfg.execution.max_active_leaders,
+        },
+        "layer3": {
+            "active_worker_count": active_total,
+            "max_concurrent_workers": cfg.execution.max_concurrent_workers,
+            "active_write_worker_count": active_write,
+            "max_write_workers": cfg.execution.max_write_workers,
+            "active_read_worker_count": active_read,
+            "queued_dispatches_count": sum(1 for w in running_workers if w["status"] == "queued"),
+            "running_workers": running_workers,
+        },
+        "pending_decisions_count": pending_total,
+        "pending_decisions": pending_decisions,
+        "active_topics": topics,
+        "summary": "\n".join(lines),
+    }
+
+
+def _offline_workbench_team(cfg: FulcrumConfig) -> Dict[str, Any]:
+    store = StateStore(cfg.db_path)
+    try:
+        leaders = [r for r in store.list_leaders(limit=50) if r.get("status") != "stopped"]
+        recs = [
+            r for r in store.list_sessions(limit=80, include_planners=False)
+            if not (r.conversational and r.seat_id == cfg.chief.id)
+            and (r.status in ("starting", "running", "warm_standby", "idle", "queued", "waiting_gate") or r.keep_open)
+        ]
+    finally:
+        store.close()
+    leader_map = {r["leader_key"]: r for r in leaders}
+    workers_by_leader: Dict[str, List[Dict[str, Any]]] = {lk: [] for lk in leader_map}
+    for r in recs:
+        lk = r.caller_leader_key or r.leader_key or "owner:main"
+        workers_by_leader.setdefault(lk, []).append(
+            {
+                "instance_id": r.instance_id or r.task_id,
+                "task_id": r.task_id,
+                "agent_id": r.agent_id,
+                "status": r.status,
+                "exec_mode": r.exec_mode or "write",
+                "caller_leader_key": lk,
+                "title": r.title,
+            }
+        )
+    if not workers_by_leader:
+        workers_by_leader["owner:main"] = []
+    tree = []
+    lines = [
+        f"🌳 Leader → Worker 编排层级树 (`/team`) · Leader `{len(leader_map)}/{cfg.execution.max_active_leaders}` · Worker `{len(recs)}` (daemon offline)"
+    ]
+    for lk in sorted(workers_by_leader.keys(), key=lambda k: (k != "owner:main", k not in leader_map, k)):
+        row = leader_map.get(lk)
+        wlist = workers_by_leader[lk]
+        tree.append(
+            {
+                "leader_key": lk,
+                "label": row.get("label", lk) if row else lk,
+                "scope": row.get("scope", "owner") if row else ("external_readonly" if lk.startswith("ext:") else "owner"),
+                "status": row.get("status", "standby") if row else "standby",
+                "ctx_tokens": int(row.get("ctx_tokens", 0)) if row else 0,
+                "active_turns": 0,
+                "is_resident": bool(row.get("is_resident", False)) if row else (lk == "owner:main"),
+                "last_active_at": float(row.get("last_active_at", 0.0)) if row else 0.0,
+                "workers": wlist,
+            }
+        )
+        lines.append(f"- `{lk}` ({tree[-1]['status']})")
+        if not wlist:
+            lines.append("  └─ *(无在途 Worker)*")
+        else:
+            for idx, w in enumerate(wlist):
+                br = "└─" if idx == len(wlist) - 1 else "├─"
+                lines.append(f"  {br} `{w['instance_id']}` [`{w['exec_mode']}` · `{w['agent_id']}`] `{w['status']}` — {w['title'][:80]}")
+    return {
+        "offline": True,
+        "active_leaders_count": sum(1 for r in leaders if r.get("status") == "running"),
+        "leaders_count": len(leader_map),
+        "max_active_leaders": cfg.execution.max_active_leaders,
+        "workers_count": len(recs),
+        "tree": tree,
+        "summary": "\n".join(lines),
+    }
+
+
+def _offline_workbench_done(cfg: FulcrumConfig) -> Dict[str, Any]:
+    import datetime as _dt
+
+    now_dt = _dt.datetime.now()
+    day_start = now_dt.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    store = StateStore(cfg.db_path)
+    try:
+        summary = store.today_done_summary(day_start, limit=20)
+    finally:
+        store.close()
+    date_str = now_dt.strftime("%Y-%m-%d")
+    lines = [
+        f"🏆 今日自主闭环战果台账 (`/done`) · `{date_str}` (daemon offline)",
+        f"- 已完成委托 (Goal): `{summary['goals_total']}` · 已完成 Worker: `{summary['sessions_total']}` · "
+        f"L1 自治闭环: `{summary['l1_total']}` · L2 已决项: `{summary['l2_total']}`",
+    ]
+    return {
+        "offline": True,
+        "date": date_str,
+        "totals": {
+            "goals": int(summary["goals_total"]),
+            "sessions": int(summary["sessions_total"]),
+            "l1_audits": int(summary["l1_total"]),
+            "l2_decisions": int(summary["l2_total"]),
+        },
+        "goals": [
+            {"id": g.get("id", ""), "status": g.get("status", ""), "brief": g.get("brief", ""), "updated_at": g.get("updated_at", 0.0)}
+            for g in summary["goals"]
+        ],
+        "sessions": [
+            {
+                "instance_id": s.instance_id or s.task_id,
+                "task_id": s.task_id,
+                "title": s.title,
+                "agent_id": s.agent_id,
+                "exec_mode": s.exec_mode or "write",
+                "caller_leader_key": s.caller_leader_key or s.leader_key or "owner:main",
+                "status": s.status,
+                "updated_at": s.updated_at,
+            }
+            for s in summary["sessions"]
+        ],
+        "l1_audits": [a.to_dict() for a in summary["l1_audits"]],
+        "l2_decisions": [d.to_dict() for d in summary["l2_decisions"]],
+        "summary": "\n".join(lines),
+    }
+
+
+def cmd_board(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    data = _api_request(cfg, "GET", "/api/workbench/board") or _offline_workbench_board(cfg)
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+    else:
+        print(data.get("summary") or json.dumps(data, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_team(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    data = _api_request(cfg, "GET", "/api/workbench/team") or _offline_workbench_team(cfg)
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+    else:
+        print(data.get("summary") or json.dumps(data, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_done(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    data = _api_request(cfg, "GET", "/api/workbench/done") or _offline_workbench_done(cfg)
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+    else:
+        print(data.get("summary") or json.dumps(data, ensure_ascii=False, indent=2))
+    return 0
 
 
 def cmd_dispatch(args: argparse.Namespace) -> int:
@@ -930,6 +1208,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_st.add_argument("--json", action="store_true")
     p_st.set_defaults(func=cmd_status)
 
+    p_board = sub.add_parser("board", help="Show 3-layer real-time workbench board (/board)")
+    p_board.add_argument("--json", action="store_true")
+    p_board.set_defaults(func=cmd_board)
+
+    p_team = sub.add_parser("team", help="Show Leader -> Worker ownership hierarchy tree (/team)")
+    p_team.add_argument("--json", action="store_true")
+    p_team.set_defaults(func=cmd_team)
+
+    p_done = sub.add_parser("done", help="Show today's autonomous closure ledger (/done)")
+    p_done.add_argument("--json", action="store_true")
+    p_done.set_defaults(func=cmd_done)
+
+    p_leaders = sub.add_parser("leaders", help="Inspect and control Layer 2 multi-instance Leader shards")
+    lsub = p_leaders.add_subparsers(dest="leaders_cmd", required=True)
+
+    p_llist = lsub.add_parser("list", help="List Layer 2 Leader shards and pool capacity")
+    p_llist.add_argument("--all", action="store_true", help="Include stopped shards persisted in SQLite")
+    p_llist.add_argument("--json", action="store_true")
+    p_llist.set_defaults(func=cmd_leaders)
+
+    p_lstop = lsub.add_parser("stop", help="Stop a non-resident Leader shard or abort active turns on resident shard")
+    p_lstop.add_argument("leader_key", help="Target leader key (e.g. owner:topic:alpha or owner:main)")
+    p_lstop.add_argument("--json", action="store_true")
+    p_lstop.set_defaults(func=cmd_leaders)
+
     p_td = sub.add_parser("todo", help="List all pending L2 decisions (Inbox Zero)")
     p_td.set_defaults(func=cmd_todo)
 
@@ -986,6 +1289,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_wspawn.add_argument("--model", default="", help="Model override")
     p_wspawn.add_argument("--effort", default="", help="Reasoning effort override (e.g. low, medium, high)")
     p_wspawn.add_argument("--profile", default="", help="Reusable worker profile preset ID")
+    p_wspawn.add_argument("--mode", choices=["read", "write"], default="", help="Execution mode: read (bypasses write quota) or write")
+    p_wspawn.add_argument("--require-check", action="append", default=[], help="Required verification command for write tasks (repeatable)")
+    p_wspawn.add_argument("--topic", default="", help="TopicCoordinator key for read dedup or write lock")
+    p_wspawn.add_argument("--leader", default="", help="Owning Layer 2 Leader key (e.g. owner:main or owner:topic:alpha)")
     p_wspawn.add_argument("--keep-open", action="store_true", help="Protect instance from idle reclamation")
     p_wspawn.add_argument("--worktree", default="", help="Worktree strategy: none | inherit_goal | new_child | existing_path")
     p_wspawn.add_argument("--repo", default="", help="Git repository name or absolute path")

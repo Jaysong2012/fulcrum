@@ -85,13 +85,43 @@
         <div class="panel-pad goal-panel">
           <div class="panel-header">
             <div>
-              <h2>动态多 Agent CLI 实例驾驶舱</h2>
+              <h2>超级工作台三层态势驾驶舱</h2>
               <p class="muted" id="instances-budget-summary">并发预算加载中…</p>
             </div>
             <div class="btn-row">
               <button type="button" class="btn-sm" id="btn-agents-probe-all">🔍 探活全部 CLI</button>
               <button type="button" class="btn-sm" id="btn-instances-refresh">🔄 刷新</button>
             </div>
+          </div>
+
+          <div id="workbench-kpi-bar" class="workbench-kpi-bar">
+            <article class="kpi-card">
+              <div class="kpi-label">Layer 2 · 多 Leader 占用</div>
+              <div class="kpi-value" id="kpi-leaders-val">0 / 6</div>
+              <div class="muted" id="kpi-leaders-sub">池内分片加载中…</div>
+            </article>
+            <article class="kpi-card">
+              <div class="kpi-label">Layer 3 · 总并发 / 写配额</div>
+              <div class="kpi-value" id="kpi-workers-val">0 / 3 · 写 0 / 3</div>
+              <div class="muted" id="kpi-workers-sub">只读运行 0 · 排队 0</div>
+            </article>
+            <article class="kpi-card">
+              <div class="kpi-label">治理面 · 待拍板 L2 #N</div>
+              <div class="kpi-value-row">
+                <span class="kpi-value" id="kpi-decisions-val">0</span>
+                <button type="button" class="btn-sm" id="btn-kpi-decisions">前往签批 →</button>
+              </div>
+              <div class="muted" id="kpi-decisions-sub">Inbox Zero</div>
+            </article>
+          </div>
+
+          <div class="card" id="leaders-tree-card" style="margin-bottom: 14px;">
+            <div class="card-title">
+              <span>🧭 Leader 分片与 Leader → Worker 归属树</span>
+              <span class="pill" id="leaders-capacity-pill">0 / 6</span>
+            </div>
+            <span id="leaders-feedback" class="form-status" role="status"></span>
+            <div id="leaders-tree-list" class="card-stack" style="margin-top: 8px;"></div>
           </div>
 
           <div class="card" style="margin-bottom: 14px;">
@@ -112,6 +142,18 @@
               <label>
                 <span>角色预设（可选）</span>
                 <select id="disp-profile"><option value="">不使用预设</option></select>
+              </label>
+              <label>
+                <span>读写模式 exec_mode</span>
+                <select id="disp-exec-mode">
+                  <option value="">自动（按权限推断）</option>
+                  <option value="read">read（只读，不占写配额）</option>
+                  <option value="write">write（写任务，占写配额）</option>
+                </select>
+              </label>
+              <label>
+                <span>议题键 topic_key（可选，防打架）</span>
+                <input id="disp-topic-key" type="text" placeholder="例如：repo:api/fix-auth" />
               </label>
               <label>
                 <span>模型覆盖（可选）</span>
@@ -147,6 +189,10 @@
               <label class="span-2">
                 <span>任务指令 Prompt *</span>
                 <textarea id="disp-prompt" rows="3" required placeholder="输入要派发给动态 CLI 实例的具体任务说明…"></textarea>
+              </label>
+              <label class="span-2">
+                <span>机器验收命令 required_checks（可选，每行一条，仅写模式触发 2 轮自修与熔断）</span>
+                <textarea id="disp-required-checks" rows="2" placeholder="例如：python3 -m unittest discover -s tests"></textarea>
               </label>
               <label class="checkbox-row span-2">
                 <input id="disp-keep-open" type="checkbox" />

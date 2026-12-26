@@ -1,55 +1,53 @@
 # Fulcrum Architecture Design
 
-## 1. Design Philosophy: Personal Assistant + Dynamic Multi-Agent CLI Pool
+## 1. Design Philosophy: 3-Layer Super Agent Workbench
 
-Fulcrum is a single-workstation Agent Kernel that lets an owner delegate durable goals to a personal assistant (`fleet.chief`) backed by a **dynamic multi-Agent CLI worker pool**. Instead of pinning work to static seats or re-implementing agent tool loops, Fulcrum orchestrates native coding CLIs on the workstation through a pluggable adapter SPI.
+Fulcrum is a single-workstation Agent Kernel organized into **three cleanly decoupled layers**:
 
-1. **Exception-Driven Delegation.** The owner gives the assistant an objective, authority boundaries, and optional acceptance commands (`required_checks`). The assistant decomposes the goal, spawns dynamic workers within the concurrency budget, handles recoverable failures, and returns verified deliverables to the originating conversation. Only material trade-offs, unresolved uncertainty, unaccepted risks, or reserved authorizations escalate to the owner as L2 items.
-2. **Pluggable BYO-CLI (`AgentCliAdapter`) + Ordered BYO-Gateway.** Fulcrum dispatches native local CLIs—Claude Code, OpenAI Codex, Google Gemini CLI, or third-party custom adapters—directly, inheriting their native toolchains, prompt caches, and OS sandboxes. For CLIs that declare managed gateway protocols (`messages` / `responses`), Fulcrum layers an ordered N-gateway failover pool that absorbs rate limits, hourly quota walls, and disguised HTTP 200 quota banners.
-3. **One Durable Kernel, Pluggable Channels.** SQLite in WAL mode is the single source of truth for goals, dynamic worker sessions, messages, outbox deliveries, decisions, audits, and telemetry. Complete worker reports are archived under `~/.fulcrum/reports/<job_id>/report.md` (`0600`). Web is the loopback-only cockpit; any `ChannelAdapter` (including bundled WeChat and Feishu private text channels) shares the exact same delegation, L2 approval, and delivery lifecycle. See also: [Assistant kernel design and capability inventory (Chinese)](ASSISTANT_KERNEL.zh-CN.md).
+1. **Layer 1 — Channels & 0-Token Fast Plane (`adapters/`, `commands.py`, `handle_recall`).** Loopback Web Cockpit, WeChat, Feishu, and custom `ChannelAdapter` plugins share one durable kernel. Instant slash commands (`/board`, `/team`, `/done`, `/status`, `/workers`, `/agents`, `/todo`, `/items`, `/topics`, `/inject`), `#N` L2 shorthand sign-offs, live progress card edits, and message-recall emergency stop (`handle_recall`) all execute at **0 LLM tokens**.
+2. **Layer 2 — Multi-Instance `LeaderPool` & Public Group Context Window (`leader_pool.py`, `leader_routing.py`).** Replaces a single coordinator bottleneck with concurrent, scope-isolated Leader shards (`owner:main` resident coordinator, `owner:topic:<slug>` / `owner:ch:<adapter>:<channel>` shards, and `ext:<adapter>:<channel>:<peer>` read-only shards) bounded by `execution.max_active_leaders` (default `6`). Non-resident shards warm-cache and reap after `execution.leader_idle_sec` while preserving `session_id` in SQLite for `--resume`; public group messages populate a secret-redacted sliding window (`GroupContextWindow`) without leaking private owner state.
+3. **Layer 3 — Tiered Read/Write Dynamic `WorkerPool`, `TopicCoordinator` & Verification Gate (`runtime.py`, `detached_runner.py`, `topic_coordinator.py`, `verification.py`, `guardrails.py`).** Dynamically spawns native coding CLIs (**Claude Code**, **OpenAI Codex**, **Google Gemini CLI**, or custom `AgentCliAdapter` plugins) within total concurrency (`execution.max_concurrent_workers`) and write quota (`execution.max_write_workers`). Read-only tasks (`exec_mode="read"`) bypass the write quota; write tasks support `TopicCoordinator` locking, isolated Git worktrees, and `required_checks` automatic verification with a **2-round auto-repair + task-scoped L2 circuit breaker** (`MAX_CHECK_REPAIR_ROUNDS = 2`).
+
+One SQLite WAL database (`fulcrum.db`) is the single source of truth across all layers. Complete worker reports archive under `~/.fulcrum/reports/<job_id>/report.md` (`0600`). See also: [Assistant kernel design and capability inventory (Chinese)](ASSISTANT_KERNEL.zh-CN.md).
 
 ---
 
-## 2. High-Level Architecture & Component Responsibilities
+## 2. Three-Layer Architecture Panorama & Component Responsibilities
 
 ```text
-  Web Cockpit (5 views, HTTP + SSE)   WeChat (iLink)   Feishu (WS)   Custom ChannelAdapter
-                 │                         │               │                  │
-                 └─────────────────────────┴───────┬───────┴──────────────────┘
-                                                   ▼
-                                   ┌───────────────────────────────┐
-                                   │         FulcrumKernel         │
-                                   │ (orchestrator.py, commands.py)│
-                                   │  • Per-(adapter, channel_id)  │
-                                   │    independent chat queues    │
-                                   │  • Concurrency budget queue   │
-                                   └──────┬──────────┬────────┬────┘
-                                          │          │        │
-                 ┌────────────────────────┘          │        └──────────────────────┐
-                 ▼                                   ▼                               ▼
-     ┌───────────────────────┐        ┌──────────────────────────┐      ┌────────────────────────┐
-     │      GoalEngine       │        │        WorkerPool        │      │  Governance & Config   │
-     │       (goals.py)      │        │       (runtime.py)       │      │ decision.py            │
-     │ • Multi-batch planner │        │ • WorkerInstance pool    │      │ guardrails.py          │
-     │ • Non-blocking task   │        │ • max_concurrent_workers │      │ tool_permissions.py    │
-     │   L2 Gates            │        │ • keep_open & reap_idle  │      │ config_service.py      │
-     │ • WorktreeManager     │        │ • AgentCliRegistry SPI   │      │ config_changes.py      │
-     └───────────┬───────────┘        └────────────┬─────────────┘      └───────────┬────────────┘
-                 │                                 │                                │
-                 │                    ┌────────────┴────────────┐                   │
-                 │                    ▼                         ▼                   │
-                 │         ┌────────────────────┐    ┌────────────────────┐         │
-                 │         │  AgentCliAdapter   │    │   GatewayManager   │         │
-                 │         │ claude|codex|gemini│    │   (gateway.py)     │         │
-                 │         │ + custom plugins   │    │ N-gateway failover │         │
-                 │         └────────────────────┘    └────────────────────┘         │
-                 │                                                                  │
-                 └──────────────────────────────┬───────────────────────────────────┘
-                                                ▼
-                      ┌──────────────────────────────────────────────────┐
-                      │  StateStore (SQLite WAL) + EventBus + Reports    │
-                      │  fulcrum.db · reports/<job_id>/report.md (0600)  │
-                      └──────────────────────────────────────────────────┘
+┌───────────────────────────────────────────────────────────────────────────────────┐
+│ Layer 1 · Channels & 0-Token Fast Plane                                           │
+│   Web Cockpit (5 views, HTTP + SSE) · WeChat (iLink) · Feishu (WS) · Plugins      │
+│   • 0-Token panels: /board · /team · /done · /status · /workers · /todo · /topics │
+│   • 0-Token control: #N quick L2 sign-off · /inject · handle_recall emergency stop│
+│   • Per-(adapter, channel_id, leader_key) queues · SQLite delivery_outbox         │
+└──────────────────────────────────────────┬────────────────────────────────────────┘
+                                           ▼
+┌───────────────────────────────────────────────────────────────────────────────────┐
+│ Layer 2 · Multi-Instance LeaderPool & Scoped Context (leader_pool.py)             │
+│   • Resident owner:main + parallel owner:topic:* / owner:ch:* + ext:* shards      │
+│   • Bounded by execution.max_active_leaders (6) · leader_idle_sec (300s) reap     │
+│   • Isolated <data_dir>/leaders/<slug>/handoff/HANDOFF_MEMO.md (0700/0600)        │
+│   • Public GroupContextWindow (redacted) · exact caller_leader_key callback       │
+└──────────────────────────────┬───────────────────────────┬────────────────────────┘
+                               ▼                           ▼
+┌───────────────────────────────────────────────┐ ┌─────────────────────────────────┐
+│ Layer 3 · Dynamic WorkerPool & Verification   │ │ Governance & Config Plane       │
+│   (runtime.py, detached_runner.py, goals.py,  │ │   decision.py (L1/L2 3-scope)   │
+│    topic_coordinator.py, verification.py)     │ │   guardrails.py (L3 Hook/Stream)│
+│ • Tiered quota: max_concurrent_workers &      │ │   tool_permissions.py (stdio)   │
+│   max_write_workers (read bypasses write cap) │ │   waterline.py (3-state tokens) │
+│ • AgentCliRegistry: claude|codex|gemini|custom│ │   automations.py · items.py     │
+│ • Detached Runner + Dual Watchdog + Worktrees │ │   gateway.py (N-Gateway HA)     │
+│ • TopicCoordinator (read dedup / write lock)  │ │   config_service.py             │
+│ • required_checks: 2-round repair -> L2 Gate  │ │                                 │
+└──────────────────────────────┬────────────────┘ └────────────────┬────────────────┘
+                               └──────────────────┬────────────────┘
+                                                  ▼
+                 ┌──────────────────────────────────────────────────┐
+                 │  StateStore (SQLite WAL, 16 tables) + EventBus   │
+                 │  fulcrum.db · reports/<job_id>/report.md (0600)  │
+                 └──────────────────────────────────────────────────┘
 ```
 
 ---
@@ -100,11 +98,12 @@ Once registered, the custom CLI automatically participates in `fulcrum agents li
 
 `WorkerPool` replaces fixed worker slots with on-demand `WorkerInstance` objects keyed by unique `instance_id` (`wrk_...`). At the runtime routing layer, `CompositeRuntime` delegates `claude` and `codex` executions to their specialized `ClaudeCodeRuntime` and `CodexRuntime` drivers (preserving native warm standby, `live_inject`, L3 `PreToolUse` hooks, and OS sandboxes), while routing all other registered `AgentCliAdapter` implementations (such as `gemini` and custom plugins) transparently through `WorkerPool`.
 
-### 4.1 Concurrency Budget & Overflow Queueing
+### 4.1 Tiered Read/Write Concurrency Budget & Overflow Queueing
 
-- **Budget enforcement.** `execution.max_concurrent_workers` (default `3`) caps total active worker instances (`starting`, `running`, `warm_standby`, `idle`, or `keep_open=True` / pending tool permissions).
-- **Graceful slot reclamation.** Before rejecting or queueing a new dispatch at budget, the kernel calls `WorkerPool.reclaim_one_idle()` **outside** `_dispatch_lock` to evict the oldest idle/warm-standby instance that is neither `keep_open` nor waiting on an unresolved tool permission.
-- **Overflow queue.** If all budget slots remain occupied, `FulcrumKernel.dispatch_worker_task()` persists the session with `status="queued"` and appends the dispatch entry to `_pending_dispatches` (and GoalEngine keeps excess batch jobs `queued`). Whenever any worker finishes, stops, releases, or clears `keep_open`, `on_slot_freed` triggers `_drain_pending_dispatches()` and wakes `GoalEngine` to immediately fill the freed capacity.
+- **Total & write quotas.** `execution.max_concurrent_workers` (default `3`) caps total active worker instances (`starting`, `running`, `warm_standby`, `idle`, or `keep_open=True` / pending tool permissions), while `execution.max_write_workers` (clamped to `1..max_concurrent_workers`, default equal to `max_concurrent_workers`) caps concurrent mutating workers (`exec_mode="write"`).
+- **Read bypass:** Read-only tasks (`exec_mode="read"`, explicit or inferred from `permission_mode="read_only"` / `session_scope="external_readonly"`) never consume write quota and launch immediately whenever total budget permits—even if all write slots are occupied.
+- **Graceful slot reclamation.** Before queueing a dispatch at total or write budget, the kernel calls `WorkerPool.reclaim_one_idle()` (or `reclaim_one_idle(exec_mode="write")` when only the write cap is saturated) **outside** `_dispatch_lock` to evict the oldest idle/warm-standby instance that is neither `keep_open` nor waiting on an unresolved tool permission.
+- **Overflow queue & `required_checks` circuit breaker (`fulcrum/core/verification.py`).** Overflow dispatches persist with `status="queued"` and wake automatically via `on_slot_freed` -> `_drain_pending_dispatches()`. Write workers configured with `required_checks` automatically run each command in a sanitized environment (stripping provider credentials) after completion; on failure, the kernel feeds concise stdout/stderr diagnostics back to the same worker for up to `MAX_CHECK_REPAIR_ROUNDS = 2` auto-repair rounds before tripping a circuit breaker that transitions the worker to `waiting_gate` and opens a non-blocking task-scoped L2 Gate (`scope="task"`).
 
 ### 4.2 `keep_open` & Idle Reclamation Protection
 
@@ -159,28 +158,37 @@ When `execution.detached_workers` is enabled (default `true`), `WorkerPool` deco
 
 ---
 
-## 5. Orchestrator Routing, Locking & Channel Isolation (`fulcrum/core/orchestrator.py`)
+## 5. Layer 2 Multi-Instance `LeaderPool`, Routing & Channel Isolation (`leader_pool.py`, `leader_routing.py`, `orchestrator.py`)
 
-### 5.1 Per-`(adapter, channel_id)` Independent Queueing
+### 5.1 Multi-Instance Leader Shards & Public Group Window
 
-- **Coordinator chat isolation.** Chief conversations are keyed by `chat:<seat_id>:<source_adapter>:<channel_id>`. Simultaneous chats on Web, WeChat, and Feishu maintain independent sessions and persistent queues (`pending_chats`) so a busy turn in one channel never blocks another channel.
-- **Channel matching & deduplication.** Inbound messages require unique `message_id`s for idempotent deduplication. `/new` seals only the active `(seat, adapter, channel_id)` conversation.
-- **Ordered outbound delivery.** Outbound messages run on a dedicated thread per adapter. External channel replies are committed atomically to SQLite `delivery_outbox` alongside their message/decision/goal state, retrying with backoff across send failures and restarts.
+- **Shard routing (`resolve_leader_route`):**
+  - Owner messages route to the resident `owner:main` shard by default, or to isolated parallel shards `owner:topic:<slug>` when `topic_slug` is specified, or `owner:ch:<adapter>:<channel>` when `execution.leader_per_channel = true`.
+  - Non-owner `external_readonly` messages (when `execution.multi_identity_enabled = true`) always route to `ext:<adapter>:<channel>:<peer>` shards.
+- **Concurrency & lifecycle (`LeaderPool`):** Bounded by `execution.max_active_leaders` (default `6`) via a lock-free-I/O condition variable. Non-resident shards enter `warm` after a turn and are reaped after `execution.leader_idle_sec` (default `300s`) while retaining `session_id` in SQLite for the `90`-minute `--resume` window; resident `owner:main` stays permanently warm and uses 3-state `ctx_tokens` waterline hygiene.
+- **Physical isolation & public group context:** Each shard receives an isolated directory `<data_dir>/leaders/<workspace_slug>/` (`0700`) and scoped `HANDOFF_MEMO.md` (`0600`). `external_readonly` shards are hard-denied (`PermissionError`) from reading any `owner:*` or cross-shard memo. For group chats, `GroupContextWindow` buffers only explicitly public (`is_public=True`) secret-redacted messages per `(adapter, channel_id)`.
+- **Exact callback routing:** Worker dispatches record `caller_leader_key`; completion, failure, and verification circuit-breaker callbacks always route back to the originating Leader shard rather than collapsing into a single queue.
 
-### 5.2 Lock Hierarchy & Lock-Free I/O Scheduling
+### 5.2 Per-`(adapter, channel_id, leader_key)` Queueing & Message-Recall Emergency Stop
+
+- **Independent queues.** Coordinator chats queue per `leader:<leader_key>` (for non-main shards) or `chat:<seat_id>:<source_adapter>:<channel_id>[:ext_ro]` (for `owner:main`), isolating concurrent channels and topic shards.
+- **0-Token message-recall emergency stop (`handle_recall`):** When an inbound message is recalled (via adapter event or `POST /api/recall`), the kernel locates all active/queued Leader turns and Worker sessions matching `trigger_message_id`, removes queued entries, terminates subprocesses strictly outside `_dispatch_lock`, releases `TopicCoordinator` holds, and cascades expiry of pending `ToolPermissions` and task-scoped L2 Gates. Scope isolation is strictly enforced: `external_readonly` callers receive `403` (`forbidden`) if targeting any `owner:*` or another peer's task.
+- **Channel matching, deduplication & ordered outbox.** Inbound messages deduplicate by unique `message_id`; `/new` seals only the active conversation; outbound external replies commit atomically to SQLite `delivery_outbox`.
+
+### 5.3 Lock Hierarchy & Lock-Free I/O Scheduling
 
 To prevent AB-BA deadlocks and keep the control plane responsive:
 
 - **Canonical lock order:** `_setup_lock` → `_dispatch_lock` → `gateway._lock`.
-- **Lock-free I/O:** Concurrency slot reservations and Goal state transitions occur atomically under `_dispatch_lock`; Git worktree operations (`_worktree_lock`, `GIT_TERMINAL_PROMPT=0`), CLI subprocess spawning, and process termination (`_finalize_terminated_handle`) execute **outside** `_dispatch_lock` and `WorkerPool._lock`.
+- **Lock-free I/O:** Concurrency slot reservations and Goal state transitions occur atomically under `_dispatch_lock`; `LeaderPool` filesystem/SQLite I/O, Git worktree operations (`_worktree_lock`, `GIT_TERMINAL_PROMPT=0`), CLI subprocess spawning, and process termination (`_finalize_terminated_handle`) execute **outside** `_dispatch_lock`, `LeaderPool._lock`, and `WorkerPool._lock`.
 - **Single-kernel exclusivity:** `kernel.lock` (`fcntl.flock`) prevents two kernel processes from sharing the same SQLite database and worktree root.
 
-### 5.3 Reusable `profiles` & Legacy Config Migration
+### 5.4 Reusable `profiles` & Legacy Config Migration
 
 - `profiles.<id>` stores optional presets (`agent`, `model`, `effort`, `permission_mode`, `system_prompt`, `system_prompt_file`, `name`, `role`, `workspace`, `gateway_id`) that the assistant or user can reference during dispatch.
 - Legacy `fleet.workers` configurations load losslessly: when `execution` is omitted, `max_concurrent_workers` inherits `len(fleet.workers)` and `default_agent` normalizes `runtime.provider`; when `profiles` is omitted, each legacy worker entry is projected into `profiles.<id>`.
 
-### 5.4 Bundled Mobile Channels (WeChat & Feishu)
+### 5.5 Bundled Mobile Channels (WeChat & Feishu)
 
 - **WeChat** (`fulcrum/adapters/wechat.py`): pairs the owner via QR code, polls iLink with a persistent cursor, and replies with the latest context token.
 - **Feishu** (`fulcrum/adapters/feishu.py`): defaults to PersonalAgent device registration (with same-open-ID re-verification when tenant is omitted) and also supports operator-configured organization apps (`FULCRUM_FEISHU_APP_ID` / `FULCRUM_FEISHU_APP_SECRET`). Receives private text events over an outbound WebSocket long connection and verifies app, tenant, and open ID before entering the kernel.
@@ -212,15 +220,15 @@ Work orders and Goal batches support four explicit `worktree` strategies:
 
 ## 7. SQLite WAL Single-Source Persistence (`fulcrum/core/store.py`)
 
-`StateStore` manages `<data_dir>/fulcrum.db` (`0600`, `PRAGMA journal_mode = WAL`, `PRAGMA synchronous = NORMAL`) across fifteen core tables:
+`StateStore` manages `<data_dir>/fulcrum.db` (`0600`, `PRAGMA journal_mode = WAL`, `PRAGMA synchronous = NORMAL`) across sixteen core tables:
 
-- `sessions`, `goals`, `messages`, `execution_checks`, `pending_chats`, `delivery_outbox`, `decisions`, `decision_continuations`, `audit_logs`, `stream_events`, `automations`, `automation_runs`, `items`, `topics`, `topic_subscribers`.
+- `sessions`, `goals`, `messages`, `execution_checks`, `pending_chats`, `delivery_outbox`, `decisions`, `decision_continuations`, `audit_logs`, `stream_events`, `automations`, `automation_runs`, `items`, `topics`, `topic_subscribers`, `leaders`.
 
 **Idempotent incremental schema migration (`_migrate_schema_locked`):**
 Existing databases upgrade automatically on startup via `ALTER TABLE ... ADD COLUMN` without data loss:
-- `sessions` adds: `instance_id`, `agent_id`, `model`, `effort`, `keep_open`, `profile_id`, `ctx_tokens`, `compact_count`, `session_scope` (indexed by `idx_sessions_instance_id`).
+- `sessions` adds: `instance_id`, `agent_id`, `model`, `effort`, `keep_open`, `profile_id`, `ctx_tokens`, `compact_count`, `session_scope`, `leader_key`, `caller_leader_key`, `exec_mode`, `trigger_message_id` (indexed by `idx_sessions_instance_id`, `idx_sessions_leader_key`, `idx_sessions_trigger_msg`).
 - `decisions` adds: `scope` (`goal` | `task` | `tool`), `dispatch_id`, `short_no`, `initiator`, `source_channel`, `origin_quote`, `impact_summary` (indexed by `idx_decisions_dispatch_id`, `idx_decisions_short_no`).
-- `automations`, `automation_runs`, `items`, `topics`, and `topic_subscribers` are created idempotently with `CREATE TABLE IF NOT EXISTS`.
+- `automations`, `automation_runs`, `items`, `topics`, `topic_subscribers`, and `leaders` are created idempotently with `CREATE TABLE IF NOT EXISTS`.
 
 **Transactional boundaries:**
 - A goal's decision card and its chat notification commit in one SQLite transaction.
@@ -256,7 +264,9 @@ On first initialization (or when clicking **重新检测本机 CLI**), Fulcrum c
 
 - **Declarative Automations (`fulcrum/core/automations.py`):** Supports stdlib 5-field `cron`, `interval` (`30s`/`5m`/`1h`), and signed inbound `webhook` (`POST /api/webhooks/<id>` validated via `X-Fulcrum-Token` or HMAC-SHA256 `X-Fulcrum-Signature`; secrets reference env vars only and are never persisted in SQLite). Optional `--precheck` shell commands run in a minimal sanitized environment—non-zero exits skip worker launch at **0 LLM tokens** (`status="skipped_precheck"`).
 - **4-State Decision Triage (`fulcrum/core/items.py`):** Tracks work items across `in_progress`, `waiting` (`waiting_note` + optional `automation_id`), `needs_you` (strictly requires a pending L2 `decision_id`), and `done` (`canceled`), with optimistic-lock CAS updates (`expected_version`, HTTP `409` on conflict) and automatic bidirectional sync with `DecisionCenter`.
-- **0-Token Interactive UX (`orchestrator.py`, `commands.py`, `decision.py`):**
+- **0-Token Interactive UX & Workbench Panels (`orchestrator.py`, `commands.py`, `decision.py`):**
+  - **0-Token workbench panels:** `/board` renders the 3-layer real-time status board (Layer 1 channels/queues, Layer 2 LeaderPool occupancy, Layer 3 total & write worker quotas, pending L2 queue, active topics); `/team` renders the `Leader → Worker` ownership hierarchy tree; `/done` renders today's autonomous closure ledger (completed goals, worker tasks, L1 audits, resolved L2 decisions). All three are strictly owner-only.
+  - **0-Token message-recall emergency stop:** `handle_recall()` stops running Leader/Worker turns tied to a recalled inbound `message_id`, removes queued entries, and cascades expiry of pending tool permissions and task gates.
   - **Live progress cards:** `upsert_progress_card()` edits a single status message in place via `ChannelAdapter.edit_message()` (gracefully falling back to new status messages when unsupported).
   - **Self-contained 5-section L2 cards & `#N` quick sign-off:** Every L2 decision receives a stable incremental `short_no`; owners reply `#N 1`, `#N 2`, or `#N 拒绝 <reason>` at 0 LLM tokens (with optional emoji reaction via `react_message()`).
   - **Live worker hot injection:** Replying directly to a progress card or sending `/inject <instance_id> <instruction>` appends straight to a detached runner's `live_inbox.jsonl` (or persistent stdin) at 0 tokens.
@@ -278,6 +288,8 @@ On first initialization (or when clicking **重新检测本机 CLI**), Fulcrum c
 
 ## 12. Multi-Channel Control Plane & Evolution
 
-- **Web Cockpit (`fulcrum/adapters/web/server.py`, `static/`):** Loopback-only (`127.0.0.1` / `::1`) HTTP + SSE interface with strict `Host`/`Origin` and proxy-header validation against DNS rebinding and CSRF. Exposes five views: **助理对话**, **执行记录**, **动态实例**, **决策与授权**, and **设置**, alongside REST APIs (`/api/agents`, `/api/instances`, `/api/instances/<id>/{stop,release,keep-open}`, `/api/dispatch`, `/api/automations`, `/api/webhooks/<id>`, `/api/items`, `/api/topics`).
+- **Web Cockpit (`fulcrum/adapters/web/server.py`, `static/`):** Loopback-only (`127.0.0.1` / `::1`) HTTP + SSE interface with strict `Host`/`Origin`, proxy-header, and `session_scope` validation against DNS rebinding, CSRF, and cross-scope leakage. Exposes five views: **助理对话**, **执行记录**, **动态实例** (upgraded with the 3-layer overview KPI bar, `Leader → Worker` ownership tree with shard Stop controls, and `exec_mode`/`topic_key`/`required_checks` dispatch form), **决策与授权**, and **设置**, alongside REST APIs:
+  - Layer 2 & Workbench APIs (owner-only, `403` for `external_readonly`): `GET /api/leaders`, `POST /api/leaders/<leader_key>/stop` (and `POST /api/leaders/stop`), `GET /api/workbench/board`, `GET /api/workbench/team`, `GET /api/workbench/done`, `POST /api/recall`.
+  - Dynamic Pool, Governance & Automation APIs: `GET /api/agents`, `GET /api/instances`, `GET /api/instances/<id>`, `POST /api/instances/<id>/{stop,release,keep-open}`, `POST /api/dispatch` (supports `exec_mode`, `required_checks`, `topic_key`, `caller_leader_key`; `external_readonly` is hard-locked to `exec_mode="read"` and rejects write mode or forged `caller_leader_key` with `403`), `GET|POST /api/automations`, `POST /api/webhooks/<id>`, `GET|POST /api/items`, `GET /api/topics`.
 - **Natural-language configuration (`config_service.py`, `config_changes.py`):** Owners can modify `agents`, `execution`, `profiles`, `gateways.pool`, Web, and plugin settings via chat; sensitive fields go through L2 approval with private secret input and automatic rollback if a restart check fails.
 - **Future direction:** Authenticated multi-workstation federation allowing one coordinator to dispatch dynamic CLI instances across remote worker nodes.
