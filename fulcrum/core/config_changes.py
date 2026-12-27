@@ -25,6 +25,7 @@ from fulcrum.config import (
     run_preflight_checks,
 )
 from fulcrum.core.guardrails import VALID_PERMISSION_MODES, check_protected_file_path, collect_protected_paths
+from fulcrum.core.role_prompts import normalize_domains, validate_profile_role_fields
 
 COLLECTIONS = {"fleet.workers": "id", "gateways.pool": "id", "adapters.plugins": "name"}
 MAP_COLLECTIONS = {"agents", "profiles"}
@@ -63,6 +64,10 @@ def _profile_schema_template():
         "workspace": "",
         "system_prompt_file": "",
         "gateway_id": "",
+        "worker_role": "",
+        "exec_mode": "",
+        "tier": "",
+        "domains": [],
     }
 
 
@@ -227,6 +232,14 @@ def prepare_changes(cfg, changes, private=None):
                 if not isinstance(value, list) or not all(isinstance(a, str) for a in value):
                     raise ValueError(f"{path} 必须是字符串参数数组。")
                 entry[field_name] = list(value)
+            elif section == "profiles" and field_name == "domains":
+                if isinstance(value, str):
+                    raw_doms = [p.strip() for p in value.split(",") if p.strip()]
+                elif isinstance(value, list) and all(isinstance(d, str) for d in value):
+                    raw_doms = [d.strip() for d in value if d.strip()]
+                else:
+                    raise ValueError(f"{path} 必须是领域名称字符串数组。")
+                entry[field_name] = normalize_domains(raw_doms, prompts_config=cfg.prompts, strict=True)
             else:
                 if isinstance(expected, (list, dict)) or isinstance(value, (list, dict)):
                     raise ValueError(f"请指定具有具体值的字段：{path}")
@@ -236,7 +249,7 @@ def prepare_changes(cfg, changes, private=None):
                     raise ValueError("环境变量引用仅可用于密钥和环境设置。")
                 if section == "profiles" and field_name == "agent" and value:
                     value = normalize_agent_id(value)
-                elif section == "profiles" and field_name in ("effort", "permission_mode", "gateway_id"):
+                elif section == "profiles" and field_name in ("effort", "permission_mode", "gateway_id", "worker_role", "exec_mode", "tier"):
                     value = value.strip().lower()
                 elif section == "agents" and field_name in ("bin", "default_model"):
                     value = value.strip()
@@ -424,6 +437,19 @@ def prepare_changes(cfg, changes, private=None):
             raise ValueError("受保护的文件不能用作角色预设提示词。")
         if prof.gateway_id and prof.gateway_id not in after.gateways:
             raise ValueError(f"角色预设 {pid} 的首选网关不存在：{prof.gateway_id}")
+        validate_profile_role_fields(
+            worker_role=prof.worker_role,
+            exec_mode=prof.exec_mode,
+            tier=prof.tier,
+            domains=prof.domains,
+            permission_mode=prof.permission_mode,
+            prompts_config=after.prompts,
+        )
+    for rk, rentry in (after.prompts.roles if after.prompts else {}).items():
+        if isinstance(rentry, dict):
+            rf = str(rentry.get("file") or "").strip()
+            if rf and protected_paths and check_protected_file_path(rf, protected_paths):
+                raise ValueError(f"受保护的文件不能用作角色 `{rk}` 提示词。")
     for name in ("max_planning_turns", "max_turns", "timeout_sec", "max_session_mb", "sticky_window_sec", "idle_warm_sec"):
         if after.runtime[name] < (0 if name in ("idle_warm_sec", "sticky_window_sec") else 1):
             raise ValueError(f"runtime.{name} 超出有效范围。")

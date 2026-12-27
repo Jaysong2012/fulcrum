@@ -51,11 +51,23 @@
     }
   },
   "profiles": {
+    "architect": {
+      "agent": "claude",
+      "model": "",
+      "effort": "high",
+      "permission_mode": "read_only",
+      "worker_role": "architect",
+      "tier": "t1",
+      "role": "Independent architect producing grounded, single-recommendation design contracts",
+      "system_prompt": ""
+    },
     "reviewer": {
       "agent": "codex",
       "model": "",
       "effort": "high",
       "permission_mode": "read_only",
+      "worker_role": "review",
+      "tier": "t1",
       "role": "Code reviewer focused on correctness and regressions",
       "system_prompt": ""
     }

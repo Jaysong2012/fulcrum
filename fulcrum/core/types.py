@@ -36,7 +36,7 @@ class InboundMessage:
 
 @dataclass
 class DispatchSpec:
-    """Structured dispatch specification supporting dynamic CLI selection, SessionScope & TopicCoordinator."""
+    """Structured dispatch specification supporting dynamic CLI selection, Role Prompts, SessionScope & TopicCoordinator."""
 
     title: str
     prompt: str
@@ -58,15 +58,24 @@ class DispatchSpec:
     system_prompt: str = ""
     session_scope: str = "owner"  # owner | external_readonly
     topic_key: str = ""
-    topic_mode: str = "read"  # read | write
+    topic_mode: str = ""  # "" (auto-derive from exec_mode) | read | write
     exclusive_write: bool = False
     caller_key: str = ""
-    exec_mode: str = ""  # read | write | "" (derived from permission_mode / session_scope)
+    exec_mode: str = ""  # "" | auto | read | write
     required_checks: List[str] = field(default_factory=list)
     check_timeout_sec: float = 120.0
     caller_leader_key: str = ""
     peer_id: str = ""
     trigger_message_id: str = ""
+    worker_role: str = ""  # "" | normal | research | architect | coding | review | cr | audit | custom
+    tier: str = ""         # "" | t0 | t1 | t2
+    cr_round: int = 1
+    max_cr_rounds: Optional[int] = None
+    cr_scope: str = ""     # "" | full | incremental
+    domains: List[str] = field(default_factory=list)
+    base_ref: str = ""
+    prior_review_summary: str = ""
+    verification_evidence: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -189,6 +198,14 @@ class SessionRecord:
     caller_leader_key: str = ""
     exec_mode: str = ""  # read | write | ""
     trigger_message_id: str = ""
+    worker_role: str = ""
+    tier: str = ""
+    cr_round: int = 1
+    max_cr_rounds: int = 0
+    cr_scope: str = ""
+    domains: List[str] = field(default_factory=list)
+    cr_verdict: str = ""
+    architect_status: str = ""
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
 
