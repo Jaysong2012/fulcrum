@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional
 
 from fulcrum import __version__
 from fulcrum.service_account import enter_service_account
+from fulcrum.adapters.cli_chat import ChatSession, DaemonChatTransport, ensure_standalone_config
 from fulcrum.adapters.web import WebCockpitAdapter
 from fulcrum.adapters.feishu import FeishuAdapter
 from fulcrum.adapters.wechat import WeChatAdapter
@@ -1174,6 +1175,91 @@ def cmd_setup(args: argparse.Namespace) -> int:
     return subprocess.call(cmd, env={**os.environ, "FULCRUM_BOOTSTRAP_PYTHON": sys.executable})
 
 
+def _resolve_chat_prompt(args: argparse.Namespace) -> Optional[str]:
+    """Resolves single-shot chat prompt from --prompt-file, -m/--message, positional args, or piped stdin; returns None for REPL."""
+    sources = sum(
+        bool(x)
+        for x in (
+            getattr(args, "prompt_file", ""),
+            getattr(args, "message_opt", None) is not None,
+            bool(getattr(args, "message", None)),
+        )
+    )
+    if sources > 1:
+        raise ValueError("请仅使用一种消息输入方式：位置参数、-m/--message 或 --prompt-file。")
+    if getattr(args, "prompt_file", ""):
+        with open(args.prompt_file, "r", encoding="utf-8") as fh:
+            return fh.read()
+    if getattr(args, "message_opt", None) is not None:
+        return str(args.message_opt)
+    pos = list(getattr(args, "message", None) or [])
+    if pos:
+        if pos == ["-"]:
+            return sys.stdin.read()
+        return " ".join(pos)
+    try:
+        is_tty = sys.stdin.isatty()
+    except Exception:
+        is_tty = True
+    if not is_tty:
+        return sys.stdin.read()
+    return None
+
+
+def cmd_chat(args: argparse.Namespace) -> int:
+    if args.attach and args.standalone:
+        print("--attach 与 --standalone 不能同时使用。", file=sys.stderr)
+        return 1
+    try:
+        prompt = _resolve_chat_prompt(args)
+    except (OSError, ValueError) as exc:
+        print(exc, file=sys.stderr)
+        return 1
+
+    interactive = prompt is None
+    if not interactive and not str(prompt).strip():
+        # Piped empty stdin exits cleanly; explicit empty -m / file returns error.
+        if getattr(args, "message_opt", None) is not None or getattr(args, "prompt_file", "") or getattr(args, "message", None):
+            print("消息内容不能为空。", file=sys.stderr)
+            return 1
+        return 0
+    if interactive and args.json:
+        print("--json 仅支持单次提问模式（请通过 -m、位置参数、--prompt-file 或管道传入消息）。", file=sys.stderr)
+        return 1
+
+    cfg = load_config(args.config)
+    target_cfg = resolve_config_path(args.config)
+    if not args.attach and not os.path.exists(target_cfg):
+        if args.standalone or DaemonChatTransport.probe_health(cfg) is None:
+            ensure_standalone_config(target_cfg)
+            cfg = load_config(target_cfg)
+
+    session = ChatSession(
+        cfg,
+        seat_id=args.seat,
+        topic_slug=args.topic,
+        channel_id=args.channel,
+        attach=bool(args.attach),
+        standalone=bool(args.standalone),
+        stream_enabled=not bool(args.no_stream),
+        json_mode=bool(args.json),
+        no_color=bool(args.no_color),
+        timeout=float(args.timeout),
+        interactive=interactive,
+    )
+    try:
+        session.open()
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    try:
+        if interactive:
+            return session.run_repl(history_limit=max(0, int(args.history)))
+        return session.run_once(str(prompt))
+    finally:
+        session.close()
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     pf = run_preflight_checks(cfg)
@@ -1203,6 +1289,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument("--host", default=None, help="Local Web listener (localhost or a loopback IP only)")
     p_srv.add_argument("--port", type=int, default=None)
     p_srv.set_defaults(func=cmd_serve)
+
+    p_chat = sub.add_parser("chat", help="Interactive terminal REPL or single-shot CLI chat with Fulcrum Leaders")
+    p_chat.add_argument("message", nargs="*", help="Optional single-shot prompt (use '-' to read from stdin; omit for REPL)")
+    p_chat.add_argument("-m", "--message", dest="message_opt", metavar="TEXT", default=None, help="Single-shot message to send")
+    p_chat.add_argument("--prompt-file", default="", help="Read single-shot prompt from a UTF-8 file")
+    p_chat.add_argument("--seat", default="", help="Target seat ID (default: chief)")
+    p_chat.add_argument("--topic", default="", help="Route to Layer 2 topic Leader shard (owner:topic:<slug>)")
+    p_chat.add_argument("--channel", default="", help="Custom channel ID (default: cli:<seat>; use web:chief to sync with Web UI)")
+    p_chat.add_argument("--attach", action="store_true", help="Require a running `fulcrum serve` daemon (fail if offline)")
+    p_chat.add_argument("--standalone", action="store_true", help="Run an embedded in-process kernel without connecting to `fulcrum serve`")
+    p_chat.add_argument("--no-stream", action="store_true", help="Hide real-time thinking/tool_use progress lines")
+    p_chat.add_argument("--history", type=int, default=0, help="Show last N messages from current channel when entering REPL")
+    p_chat.add_argument("--timeout", type=float, default=600.0, help="Per-turn reply timeout in seconds (default: 600)")
+    p_chat.add_argument("--json", action="store_true", help="Emit structured JSON output in single-shot mode")
+    p_chat.add_argument("--no-color", action="store_true", help="Disable ANSI color formatting")
+    p_chat.set_defaults(func=cmd_chat)
 
     p_st = sub.add_parser("status", help="Show live fleet, gateway, and pending decision status")
     p_st.add_argument("--json", action="store_true")

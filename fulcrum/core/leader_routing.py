@@ -12,7 +12,7 @@ from typing import Any, Deque, Dict, Iterable, List, Optional, Tuple
 
 from fulcrum.core.guardrails import normalize_session_scope, redact_secrets
 
-_MAIN_OWNER_CHANNELS = frozenset({"", "chief", "main", "default", "web:chief"})
+_MAIN_OWNER_CHANNELS = frozenset({"", "chief", "main", "default", "web:chief", "cli:chief"})
 _CLEAN_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$")
 _UNSAFE_CHARS_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _MULTI_DOT_RE = re.compile(r"\.{2,}")
