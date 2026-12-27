@@ -687,7 +687,7 @@ class StateStore:
             metadata=msg.metadata, created_at=msg.created_at,
         )
 
-        if inserted and deliver and msg.target_adapter not in ("web", "internal", "kernel"):
+        if inserted and deliver and msg.target_adapter not in ("web", "cli", "internal", "kernel"):
             self._conn.execute("INSERT INTO delivery_outbox VALUES (?,?,?)", (
                 msg.message_id, msg.target_adapter, json.dumps(msg.to_dict(), ensure_ascii=False)))
         return inserted

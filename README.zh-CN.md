@@ -124,6 +124,7 @@ CLI 按 `--config`、`FULCRUM_CONFIG`、已有的 `./config.json`、`~/.fulcrum/
 | `python3 -m fulcrum setup [--runtime ...] [--workers N] [--workspace DIR]` | 交互式引导安装（`scripts/bootstrap.sh`），安装所选 CLI 并写入配置。 |
 | `python3 -m fulcrum doctor` | 检查本机配置、依赖与运行环境就绪状态。 |
 | `python3 -m fulcrum serve [--host 127.0.0.1] [--port 7788]` | 启动 Fulcrum 内核、Web 驾驶舱及已启用的消息渠道适配器。 |
+| `python3 -m fulcrum chat [-m <消息> \| <消息...> \| --prompt-file <path>] [--topic <slug>] [--channel <id>] [--seat <id>] [--attach \| --standalone] [--no-stream] [--history N] [--json]` | 交互式终端对话 REPL 或单次 CLI 提问（自动附着运行中的 `serve` HTTP+SSE 或离线拉起嵌入式单机内核，支持实时流式进度、0-Token 斜杠命令、`#N` 秒批与多 Leader 话题分片）。 |
 | `python3 -m fulcrum status [--json]` | 查看动态池并发预算、已注册 Agent CLI、活跃动态实例、委托进度、网关与待决事项。 |
 | `python3 -m fulcrum board [--json]` / `team [--json]` / `done [--json]` | 查看三层工作台实时态势板（`/board`）、`Leader → Worker` 归属层级树（`/team`）与今日自主闭环台账（`/done`）。 |
 | `python3 -m fulcrum leaders list [--all] [--json]` / `leaders stop <leader_key> [--json]` | 查看 Layer 2 Leader 分片与池容量，停止非常驻分片或中止常驻分片活跃回合。 |

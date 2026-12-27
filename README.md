@@ -124,6 +124,7 @@ With Python 3.9+ from the repository root (or after `python3 -m pip install -e .
 | `python3 -m fulcrum setup [--runtime ...] [--workers N] [--workspace DIR]` | Interactive bootstrap wizard (`scripts/bootstrap.sh`) to install CLIs and initialize config. |
 | `python3 -m fulcrum doctor` | Run environment and configuration readiness self-checks. |
 | `python3 -m fulcrum serve [--host 127.0.0.1] [--port 7788]` | Start Fulcrum Kernel, Web Cockpit, and enabled ChannelAdapters. |
+| `python3 -m fulcrum chat [-m <text> \| <text...> \| --prompt-file <path>] [--topic <slug>] [--channel <id>] [--seat <id>] [--attach \| --standalone] [--no-stream] [--history N] [--json]` | Interactive terminal REPL or single-shot CLI chat with Fulcrum Leaders (auto-attaches to running `serve` via HTTP+SSE or runs an embedded standalone kernel; supports live tool telemetry, 0-token commands, `#N` sign-offs, and topic shards). |
 | `python3 -m fulcrum status [--json]` | Show live pool budget, registered Agent CLIs, active dynamic instances, goals, gateways and pending L2 items. |
 | `python3 -m fulcrum board [--json]` / `team [--json]` / `done [--json]` | Show the 3-layer real-time workbench board (`/board`), `Leader → Worker` ownership tree (`/team`), or today's autonomous closure ledger (`/done`). |
 | `python3 -m fulcrum leaders list [--all] [--json]` / `leaders stop <leader_key> [--json]` | Inspect Layer 2 Leader shards & capacity, stop a non-resident shard, or abort active turns on `owner:main`. |

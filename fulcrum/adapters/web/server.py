@@ -200,6 +200,7 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
         finally:
+            self.close_connection = True
             unsub()
 
     def do_GET(self) -> None:
@@ -521,6 +522,14 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                 if req_scope == "external_readonly" and not k.is_multi_identity_enabled():
                     self._send_json({"error": "multi_identity_disabled"}, HTTPStatus.FORBIDDEN)
                     return
+                raw_mid = str(body.get("message_id") or "").strip()
+                msg_kwargs: Dict[str, Any] = {}
+                if raw_mid and len(raw_mid) <= 128 and re.fullmatch(r"[A-Za-z0-9_.:-]+", raw_mid):
+                    msg_kwargs["message_id"] = raw_mid
+                msg_meta: Dict[str, Any] = {}
+                raw_topic = str(body.get("topic_slug") or "").strip()
+                if raw_topic and req_scope == "owner":
+                    msg_meta["topic_slug"] = raw_topic
                 msg = InboundMessage(
                     source=self.adapter.name,
                     channel_id=str(body.get("channel_id") or f"web:{seat_id}"),
@@ -531,8 +540,13 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                     is_owner=(req_scope == "owner"),
                     session_scope=req_scope,
                     reply_to=str(body.get("reply_to") or ""),
+                    metadata=msg_meta,
+                    **msg_kwargs,
                 )
                 res = self.adapter.emit_inbound(msg)
+                if isinstance(res, dict):
+                    res.setdefault("message_id", msg.message_id)
+                    res.setdefault("channel_id", msg.channel_id)
                 self._send_json(res)
                 return
 

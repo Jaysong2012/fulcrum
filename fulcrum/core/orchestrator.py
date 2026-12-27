@@ -4494,7 +4494,7 @@ class FulcrumKernel:
         self.event_bus.publish("message.outbound", msg.to_dict())
         adapter = self._adapters.get(msg.target_adapter)
         if adapter:
-            if adapter.name == "web":
+            if adapter.name in ("web", "cli"):
                 self._deliveries[adapter.name].submit(adapter.send_message, msg)
             else:
                 self._deliveries[adapter.name].wake_outbox()
