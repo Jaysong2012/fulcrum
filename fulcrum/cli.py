@@ -312,6 +312,235 @@ def cmd_agents(args: argparse.Namespace) -> int:
     return 1
 
 
+def _collect_cli_domains(args: argparse.Namespace) -> List[str]:
+    domains: List[str] = []
+    for raw_dom in getattr(args, "domain", None) or []:
+        for part in str(raw_dom or "").split(","):
+            clean = part.strip()
+            if clean and clean not in domains:
+                domains.append(clean)
+    return domains
+
+
+def _add_role_prompt_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--role",
+        default="",
+        help="Worker role policy: normal | research | architect | coding | review (cr) | audit | custom",
+    )
+    parser.add_argument("--exec-mode", default="", help="Execution mode: auto | read | write")
+    parser.add_argument("--tier", default="", help="Change governance tier: t0 | t1 | t2")
+    parser.add_argument("--cr-round", type=int, default=1, help="Code Review round index (>= 1)")
+    parser.add_argument("--max-cr-rounds", type=int, default=None, help="Override max CR rounds ceiling (defaults by tier)")
+    parser.add_argument("--cr-scope", default="", help="Code Review scope: full | incremental")
+    parser.add_argument(
+        "--domain",
+        action="append",
+        default=[],
+        help="Domain micro-checklist (repeatable or comma-separated: python, java, go, frontend, database, security, distributed)",
+    )
+    parser.add_argument("--base-ref", default="", help="Base git ref for review diff (default: merge-base)")
+    parser.add_argument("--prior-review-summary", default="", help="Blocking summary from prior CR round for convergence")
+    parser.add_argument(
+        "--verification-evidence",
+        default="",
+        help="Coordinator verification evidence (HEAD SHA / clean tree / test logs) for read-only reviewers",
+    )
+    parser.add_argument(
+        "--require-check",
+        action="append",
+        default=[],
+        help="Required acceptance verification command to inject upfront (repeatable)",
+    )
+
+
+def cmd_prompts(args: argparse.Namespace) -> int:
+    from fulcrum.config import normalize_agent_id
+    from fulcrum.core.guardrails import check_protected_file_path, collect_protected_paths
+    from fulcrum.core.role_prompts import describe_role_prompts_catalog, preview_role_prompt
+
+    cfg = load_config(args.config)
+    if args.prompts_cmd == "list":
+        live = _api_request(cfg, "GET", "/api/prompts")
+        if live is not None:
+            catalog = live
+        else:
+            catalog = describe_role_prompts_catalog(cfg.prompts)
+            catalog["profiles"] = {pid: pc.to_dict() for pid, pc in (cfg.profiles or {}).items()}
+            catalog["default_agent"] = cfg.execution.default_agent
+        if args.json:
+            print(json.dumps(catalog, ensure_ascii=False, indent=2))
+            return 0
+        print("Built-in Worker Roles:")
+        for rk, meta in catalog.get("builtin_roles", {}).items():
+            ro = "read-only" if meta.get("read_only") else "read/write"
+            aliases = f" (aliases: {', '.join(meta['aliases'])})" if meta.get("aliases") else ""
+            print(f"  - {rk}{aliases} [{ro}]: {meta.get('description', '')}")
+        if catalog.get("custom_roles"):
+            print("\nConfigured Custom / Override Roles (prompts.roles):")
+            for rk, meta in catalog["custom_roles"].items():
+                kind = "override" if meta.get("overrides_builtin") else "custom"
+                src = f"file={meta['file']}" if meta.get("file") else "inline"
+                rw = " requires_write=true" if meta.get("requires_write") else ""
+                print(f"  - {rk} ({kind}, mode={meta.get('mode')}, {src}{rw})")
+        print("\nBuilt-in Domains:", ", ".join(catalog.get("builtin_domains") or []))
+        if catalog.get("custom_domains"):
+            print("Custom Domains  :", ", ".join(catalog["custom_domains"]))
+        aliases_map = catalog.get("domain_aliases") or {}
+        if aliases_map:
+            print("Domain Aliases  :", ", ".join(f"{k}->{v}" for k, v in sorted(aliases_map.items())))
+        print("CR Scopes       :", ", ".join(catalog.get("cr_scopes") or []))
+        print("\nTier Governance Defaults:")
+        for tk, pol in (catalog.get("tiers") or {}).items():
+            print(f"  - {tk}: max_cr_rounds={pol.get('max_cr_rounds')}, nit_cap={pol.get('nit_cap')}")
+        if catalog.get("profiles"):
+            print("\nConfigured Profiles:")
+            for pid, pinfo in catalog["profiles"].items():
+                parts = []
+                if pinfo.get("agent"):
+                    parts.append(f"agent={pinfo['agent']}")
+                if pinfo.get("worker_role"):
+                    parts.append(f"role={pinfo['worker_role']}")
+                if pinfo.get("tier"):
+                    parts.append(f"tier={pinfo['tier']}")
+                if pinfo.get("permission_mode"):
+                    parts.append(f"perm={pinfo['permission_mode']}")
+                if pinfo.get("domains"):
+                    parts.append(f"domains={','.join(pinfo['domains'])}")
+                print(f"  - {pid}: {' · '.join(parts) or '(defaults)'}")
+        return 0
+
+    if args.prompts_cmd == "preview":
+        domains = _collect_cli_domains(args)
+        checks = [str(c).strip() for c in (getattr(args, "require_check", None) or []) if str(c).strip()]
+        payload: Dict[str, Any] = {
+            "profile": args.profile,
+            "agent": args.agent,
+            "permission_mode": args.permission_mode,
+            "session_scope": args.session_scope,
+            "worker_role": args.role,
+            "exec_mode": args.exec_mode,
+            "tier": args.tier,
+            "cr_round": args.cr_round,
+            "max_cr_rounds": args.max_cr_rounds,
+            "cr_scope": args.cr_scope,
+            "domains": domains,
+            "base_ref": args.base_ref,
+            "prior_review_summary": args.prior_review_summary,
+            "verification_evidence": args.verification_evidence,
+            "required_checks": checks,
+            "has_repo": bool(args.has_repo),
+        }
+        try:
+            res = _api_request(cfg, "POST", "/api/prompts/preview", payload)
+            if res is None:
+                # Pure local dry-run without touching SQLite or spawning any daemon/subprocess.
+                prof = (cfg.profiles or {}).get(args.profile) if args.profile else None
+                if args.profile and prof is None:
+                    raise ValueError(f"Unknown worker profile: {args.profile}")
+                eff_agent = (
+                    normalize_agent_id(args.agent or (prof.agent if prof else "") or cfg.execution.default_agent or "claude")
+                    or "claude"
+                )
+                eff_perm = (
+                    args.permission_mode
+                    or (prof.permission_mode if prof else "")
+                    or str(cfg.runtime.get("permission_mode") or "full_auto")
+                ).strip().lower()
+                eff_role = args.role or (prof.worker_role if prof else "")
+                eff_mode = args.exec_mode or (prof.exec_mode if prof else "")
+                eff_tier = args.tier or (prof.tier if prof else "")
+                eff_domains = domains or (list(prof.domains) if prof and prof.domains else [])
+                protected = collect_protected_paths(cfg) if cfg.runtime.get("l3_guardrails", True) else []
+
+                def _safe_load(fp: str) -> str:
+                    if not fp:
+                        return ""
+                    if protected and check_protected_file_path(fp, protected):
+                        raise ValueError(f"Protected file cannot be loaded as prompt: {fp}")
+                    expanded = os.path.abspath(os.path.expanduser(fp))
+                    if not os.path.isfile(expanded):
+                        return ""
+                    with open(expanded, "r", encoding="utf-8") as fh:
+                        return fh.read().strip()
+
+                base_prompt = (
+                    f"[Preview Base Prompt — agent={eff_agent}, profile={args.profile or '-'}, "
+                    f"session_scope={args.session_scope}, workspace={cfg.workspace_root}]"
+                )
+                if prof and (prof.system_prompt or prof.system_prompt_file):
+                    custom_p = prof.system_prompt or _safe_load(prof.system_prompt_file)
+                    if custom_p:
+                        base_prompt = f"{custom_p}\n\n{base_prompt}"
+                res = preview_role_prompt(
+                    base_prompt=base_prompt,
+                    worker_role=eff_role,
+                    exec_mode=eff_mode,
+                    tier=eff_tier,
+                    cr_round=args.cr_round,
+                    max_cr_rounds=args.max_cr_rounds,
+                    cr_scope=args.cr_scope,
+                    domains=eff_domains,
+                    base_ref=args.base_ref,
+                    prior_review_summary=args.prior_review_summary,
+                    verification_evidence=args.verification_evidence,
+                    required_checks=checks,
+                    has_repo=bool(args.has_repo),
+                    session_scope=args.session_scope,
+                    permission_mode=eff_perm,
+                    agent_id=eff_agent,
+                    prompts_config=cfg.prompts,
+                    file_loader=_safe_load,
+                )
+        except (ValueError, PermissionError, RuntimeError) as exc:
+            print(f"Prompt preview error: {exc}", file=sys.stderr)
+            return 1
+
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0 if res.get("ok") else 1
+
+        r = res.get("resolved") or {}
+        st = res.get("stats") or {}
+        if res.get("blocked"):
+            print(f"⛔ BLOCKED: {res.get('error')} (session_scope={r.get('session_scope')})")
+            return 1
+        print("Resolved Role Prompt Plan:")
+        print(
+            f"  strategy={r.get('strategy')} · role={r.get('worker_role') or '(none)'} · "
+            f"exec_mode={r.get('exec_mode') or '(none)'} · tier={r.get('tier') or '(none)'} · "
+            f"perm={r.get('effective_permission_mode')} · can_run_commands={r.get('can_run_commands')}"
+        )
+        if r.get("worker_role") in ("review", "cr"):
+            print(
+                f"  review: round={r.get('cr_round')}/{r.get('max_cr_rounds')} · "
+                f"cr_scope={r.get('cr_scope')} · nit_cap={r.get('nit_cap')} · "
+                f"limit_exceeded={res.get('cr_limit_exceeded')}"
+            )
+        if r.get("domains"):
+            print(f"  domains: {', '.join(r['domains'])}")
+        print(
+            f"  stats: role_section={st.get('role_section_chars', 0)} chars · "
+            f"full_system_prompt={st.get('full_system_prompt_chars', 0)} chars (~{st.get('approx_tokens', 0)} tokens)"
+        )
+        body = res.get("full_system_prompt") if args.full else res.get("role_prompt_section")
+        if body:
+            print("\n--- Rendered Prompt ---\n")
+            print(body)
+        else:
+            print("\n(empty role section — base prompt only)")
+        blocks = res.get("task_data_blocks") or {}
+        if blocks.get("required_checks_block"):
+            print("\n--- Required Checks Block ---\n")
+            print(blocks["required_checks_block"])
+        if blocks.get("review_task_data"):
+            print("\n--- Review Task Data Block ---\n")
+            print(blocks["review_task_data"])
+        return 0
+
+    return 1
+
+
 def cmd_worker(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     if args.worker_cmd == "spawn":
@@ -338,10 +567,19 @@ def cmd_worker(args: argparse.Namespace) -> int:
             "task_id": args.task_id,
             "permission_mode": args.permission_mode,
             "callback_chief": not args.no_callback,
-            "exec_mode": args.mode or "",
-            "required_checks": list(args.require_check or []),
-            "topic_key": args.topic or "",
-            "caller_leader_key": args.leader or "",
+            "topic_key": getattr(args, "topic", "") or "",
+            "caller_leader_key": getattr(args, "leader", "") or "",
+            "worker_role": getattr(args, "role", "") or "",
+            "exec_mode": getattr(args, "exec_mode", "") or getattr(args, "mode", "") or "",
+            "tier": getattr(args, "tier", "") or "",
+            "cr_round": getattr(args, "cr_round", 1),
+            "max_cr_rounds": getattr(args, "max_cr_rounds", None),
+            "cr_scope": getattr(args, "cr_scope", "") or "",
+            "domains": _collect_cli_domains(args),
+            "base_ref": getattr(args, "base_ref", "") or "",
+            "prior_review_summary": getattr(args, "prior_review_summary", "") or "",
+            "verification_evidence": getattr(args, "verification_evidence", "") or "",
+            "required_checks": [str(c).strip() for c in (getattr(args, "require_check", None) or []) if str(c).strip()],
         }
         res = _api_request(cfg, "POST", "/api/dispatch", payload)
         if res is None:
@@ -776,6 +1014,7 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
     if not prompt:
         print("Either --prompt or --prompt-file is required.", file=sys.stderr)
         return 1
+    domains = _collect_cli_domains(args)
     payload = {
         "worker": args.worker,
         "agent": args.agent,
@@ -790,6 +1029,17 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         "repo": args.repo,
         "branch": args.branch,
         "callback_chief": not args.no_callback,
+        "worker_role": getattr(args, "role", "") or "",
+        "exec_mode": getattr(args, "exec_mode", "") or "",
+        "tier": getattr(args, "tier", "") or "",
+        "cr_round": getattr(args, "cr_round", 1),
+        "max_cr_rounds": getattr(args, "max_cr_rounds", None),
+        "cr_scope": getattr(args, "cr_scope", "") or "",
+        "domains": domains,
+        "base_ref": getattr(args, "base_ref", "") or "",
+        "prior_review_summary": getattr(args, "prior_review_summary", "") or "",
+        "verification_evidence": getattr(args, "verification_evidence", "") or "",
+        "required_checks": [str(c).strip() for c in (getattr(args, "require_check", None) or []) if str(c).strip()],
     }
     res = _api_request(cfg, "POST", "/api/dispatch", payload)
     if res is None:
@@ -1391,8 +1641,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_wspawn.add_argument("--model", default="", help="Model override")
     p_wspawn.add_argument("--effort", default="", help="Reasoning effort override (e.g. low, medium, high)")
     p_wspawn.add_argument("--profile", default="", help="Reusable worker profile preset ID")
-    p_wspawn.add_argument("--mode", choices=["read", "write"], default="", help="Execution mode: read (bypasses write quota) or write")
-    p_wspawn.add_argument("--require-check", action="append", default=[], help="Required verification command for write tasks (repeatable)")
+    p_wspawn.add_argument("--mode", choices=["read", "write"], default="", help="Alias for --exec-mode: read (bypasses write quota) or write")
     p_wspawn.add_argument("--topic", default="", help="TopicCoordinator key for read dedup or write lock")
     p_wspawn.add_argument("--leader", default="", help="Owning Layer 2 Leader key (e.g. owner:main or owner:topic:alpha)")
     p_wspawn.add_argument("--keep-open", action="store_true", help="Protect instance from idle reclamation")
@@ -1401,6 +1650,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_wspawn.add_argument("--branch", default="", help="Target git branch")
     p_wspawn.add_argument("--workspace", default="", help="Working directory override")
     p_wspawn.add_argument("--permission-mode", default="", help="Permission mode override")
+    _add_role_prompt_arguments(p_wspawn)
     p_wspawn.add_argument("--task-id", default="")
     p_wspawn.add_argument("--title", default="")
     p_wspawn.add_argument("--prompt", default="")
@@ -1451,10 +1701,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_dp.add_argument("--title", required=True)
     p_dp.add_argument("--repo", default="")
     p_dp.add_argument("--branch", default="")
+    _add_role_prompt_arguments(p_dp)
     p_dp.add_argument("--prompt", default="")
     p_dp.add_argument("--prompt-file", default="")
     p_dp.add_argument("--no-callback", action="store_true")
     p_dp.set_defaults(func=cmd_dispatch)
+
+    p_pr = sub.add_parser("prompts", help="Inspect role-based prompt catalog and dry-run rendered worker prompts")
+    psub = p_pr.add_subparsers(dest="prompts_cmd", required=True)
+
+    p_pr_list = psub.add_parser("list", help="List built-in/custom roles, domain checklists, tier policies, and profiles")
+    p_pr_list.add_argument("--json", action="store_true")
+    p_pr_list.set_defaults(func=cmd_prompts)
+
+    p_pr_prev = psub.add_parser("preview", help="Dry-run resolve and render the exact layered worker prompt without spawning")
+    p_pr_prev.add_argument("--profile", default="", help="Worker profile preset ID")
+    p_pr_prev.add_argument("--agent", default="", help="Target agent CLI (e.g. claude, codex, gemini)")
+    p_pr_prev.add_argument("--permission-mode", default="", help="Base permission mode override")
+    p_pr_prev.add_argument("--session-scope", default="owner", help="Session scope: owner | external_readonly")
+    p_pr_prev.add_argument("--has-repo", action="store_true", help="Simulate repository context (affects exec_mode=auto)")
+    p_pr_prev.add_argument("--full", action="store_true", help="Show full system prompt including base prompt")
+    _add_role_prompt_arguments(p_pr_prev)
+    p_pr_prev.add_argument("--json", action="store_true")
+    p_pr_prev.set_defaults(func=cmd_prompts)
 
     p_wt = sub.add_parser("worktree", help="Attach an isolated git worktree to an existing task session")
     p_wt.add_argument("--task-id", required=True)

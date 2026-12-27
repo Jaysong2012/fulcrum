@@ -250,6 +250,14 @@ class StateStore:
             ("caller_leader_key", "TEXT NOT NULL DEFAULT ''"),
             ("exec_mode", "TEXT NOT NULL DEFAULT ''"),
             ("trigger_message_id", "TEXT NOT NULL DEFAULT ''"),
+            ("worker_role", "TEXT NOT NULL DEFAULT ''"),
+            ("tier", "TEXT NOT NULL DEFAULT ''"),
+            ("cr_round", "INTEGER NOT NULL DEFAULT 1"),
+            ("max_cr_rounds", "INTEGER NOT NULL DEFAULT 0"),
+            ("cr_scope", "TEXT NOT NULL DEFAULT ''"),
+            ("domains_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("cr_verdict", "TEXT NOT NULL DEFAULT ''"),
+            ("architect_status", "TEXT NOT NULL DEFAULT ''"),
         )
         for col, ddl in session_additions:
             if col not in session_cols:
@@ -384,8 +392,9 @@ class StateStore:
                     instance_id, agent_id, model, effort, keep_open, profile_id,
                     ctx_tokens, compact_count, session_scope, leader_key, caller_leader_key,
                     exec_mode, trigger_message_id,
+                    worker_role, tier, cr_round, max_cr_rounds, cr_scope, domains_json, cr_verdict, architect_status,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(task_id) DO UPDATE SET
                     seat_id=excluded.seat_id,
                     seat_name=excluded.seat_name,
@@ -416,6 +425,14 @@ class StateStore:
                     caller_leader_key=excluded.caller_leader_key,
                     exec_mode=excluded.exec_mode,
                     trigger_message_id=excluded.trigger_message_id,
+                    worker_role=excluded.worker_role,
+                    tier=excluded.tier,
+                    cr_round=excluded.cr_round,
+                    max_cr_rounds=excluded.max_cr_rounds,
+                    cr_scope=excluded.cr_scope,
+                    domains_json=excluded.domains_json,
+                    cr_verdict=excluded.cr_verdict,
+                    architect_status=excluded.architect_status,
                     updated_at=excluded.updated_at
                 """,
                 (
@@ -449,6 +466,14 @@ class StateStore:
                     rec.caller_leader_key or "",
                     rec.exec_mode or "",
                     rec.trigger_message_id or "",
+                    rec.worker_role or "",
+                    rec.tier or "",
+                    max(1, int(rec.cr_round or 1)),
+                    max(0, int(rec.max_cr_rounds or 0)),
+                    rec.cr_scope or "",
+                    json.dumps(list(rec.domains or []), ensure_ascii=False),
+                    rec.cr_verdict or "",
+                    rec.architect_status or "",
                     rec.created_at,
                     rec.updated_at,
                 ),
@@ -456,6 +481,13 @@ class StateStore:
 
     def _row_to_session(self, row: sqlite3.Row) -> SessionRecord:
         keys = set(row.keys())
+        raw_domains = row["domains_json"] if "domains_json" in keys else "[]"
+        try:
+            parsed_domains = json.loads(raw_domains or "[]")
+            if not isinstance(parsed_domains, list):
+                parsed_domains = []
+        except (ValueError, TypeError):
+            parsed_domains = []
         return SessionRecord(
             task_id=row["task_id"],
             seat_id=row["seat_id"],
@@ -487,6 +519,14 @@ class StateStore:
             caller_leader_key=(row["caller_leader_key"] or "") if "caller_leader_key" in keys else "",
             exec_mode=(row["exec_mode"] or "") if "exec_mode" in keys else "",
             trigger_message_id=(row["trigger_message_id"] or "") if "trigger_message_id" in keys else "",
+            worker_role=(row["worker_role"] or "") if "worker_role" in keys else "",
+            tier=(row["tier"] or "") if "tier" in keys else "",
+            cr_round=int(row["cr_round"] or 1) if "cr_round" in keys else 1,
+            max_cr_rounds=int(row["max_cr_rounds"] or 0) if "max_cr_rounds" in keys else 0,
+            cr_scope=(row["cr_scope"] or "") if "cr_scope" in keys else "",
+            domains=[str(d) for d in parsed_domains if str(d).strip()],
+            cr_verdict=(row["cr_verdict"] or "") if "cr_verdict" in keys else "",
+            architect_status=(row["architect_status"] or "") if "architect_status" in keys else "",
             created_at=float(row["created_at"]),
             updated_at=float(row["updated_at"]),
         )

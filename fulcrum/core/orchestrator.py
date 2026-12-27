@@ -13,7 +13,7 @@ import subprocess
 import threading
 import time
 import uuid
-from typing import Any, Deque, Dict, List, Optional, Tuple
+from typing import Any, Deque, Dict, List, Optional, Sequence, Tuple
 
 from fulcrum.adapters.base import ChannelAdapter, ChannelDelivery
 from fulcrum.config import AgentSeatConfig, FulcrumConfig, legacy_provider_name, normalize_agent_id
@@ -36,6 +36,28 @@ from fulcrum.core.guardrails import (
     normalize_permission_mode,
     normalize_session_scope,
     redact_secrets,
+)
+from fulcrum.core.role_prompts import (
+    ARCHITECT_ROLES,
+    READONLY_ROLES,
+    REVIEW_ROLES,
+    agent_supports_command_execution,
+    compose_role_prompt_section,
+    describe_role_prompts_catalog,
+    format_architect_callback_guidance,
+    format_cr_verdict_callback_guidance,
+    format_live_role_delta_block,
+    format_required_checks_prompt_block,
+    format_review_task_data_block,
+    normalize_domains,
+    normalize_tier,
+    parse_architect_status,
+    parse_cr_verdict,
+    preview_role_prompt,
+    resolve_effective_execution,
+    resolve_max_cr_rounds,
+    sanitize_base_ref,
+    sanitize_required_checks,
 )
 from fulcrum.core.runtime import (
     BaseAgentRuntime,
@@ -137,6 +159,7 @@ class FulcrumKernel:
         self._deliveries: Dict[str, ChannelDelivery] = {}
         self._dispatch_lock = threading.RLock()
         self._setup_lock = threading.Lock()
+        self._config_version: int = 0
         self.reload_requested = threading.Event()
         self.reload_previous = None
         self.reload_origin = None
@@ -486,6 +509,64 @@ class FulcrumKernel:
 
         return alive_task_ids, alive_dispatch_ids, completed_task_ids
 
+    def _finalize_worker_completion_metadata(
+        self,
+        rec: SessionRecord,
+        safe_text: str,
+        is_error: bool,
+    ) -> Tuple[Optional[Dict[str, Any]], str]:
+        """Shared CR verdict & Architect status parsing + callback guidance for live turns and detached recovery."""
+        if rec.seat_id == self.config.chief.id or is_error:
+            return None, ""
+        if rec.worker_role in REVIEW_ROLES:
+            verdict_info = parse_cr_verdict(safe_text)
+            rec.cr_verdict = verdict_info["verdict"]
+            guidance = format_cr_verdict_callback_guidance(
+                verdict_info,
+                tier=rec.tier or "t1",
+                cr_round=rec.cr_round,
+                max_cr_rounds=rec.max_cr_rounds or None,
+                prompts_config=getattr(self.config, "prompts", None),
+            )
+            return {"kind": "cr", "info": verdict_info}, guidance
+        if rec.worker_role in ARCHITECT_ROLES:
+            arch_info = parse_architect_status(safe_text)
+            rec.architect_status = arch_info["status"]
+            guidance = format_architect_callback_guidance(
+                arch_info,
+                tier=rec.tier or "t1",
+            )
+            return {"kind": "architect", "info": arch_info}, guidance
+        return None, ""
+
+    def _build_worker_callback_prompt(
+        self,
+        rec: SessionRecord,
+        safe_text: str,
+        is_error: bool,
+        *,
+        cr_guidance: str = "",
+        leader_key: str = "",
+    ) -> str:
+        """Builds a unified worker completion/failure callback prompt for Coordinator."""
+        target_lk = leader_key or rec.caller_leader_key or "owner:main"
+        if is_error:
+            return (
+                f"❌ [Worker Failed Callback] [Leader Shard: {target_lk}] {rec.seat_name} FAILED on task `{rec.task_id}` "
+                f"(`{rec.title}`, status: `failed`).\n"
+                "CRITICAL: Do NOT treat this work order as completed or advance dependent steps. "
+                "Inspect the error below, either retry/reassign to another worker or escalate to the owner as an L2 decision:\n\n"
+                f"{safe_text[:2500]}"
+            )
+        guidance_line = f"{cr_guidance}\n" if cr_guidance else ""
+        return (
+            f"✅ [Worker Completed Callback] [Leader Shard: {target_lk}] {rec.seat_name} finished task `{rec.task_id}` "
+            f"(`{rec.title}`, status: `{rec.status}`).\n"
+            f"{guidance_line}"
+            "Continue any next L1 pipeline step or report concise final results:\n\n"
+            f"{safe_text[:2500]}"
+        )
+
     def _apply_detached_completion(
         self,
         *,
@@ -510,6 +591,7 @@ class FulcrumKernel:
         self.goals.reconcile_detached_job_result(task_id, safe_text, is_error)
         callback_payload = None
         outbound_msg = None
+        done_ev = None
         with self._dispatch_lock:
             rec = self._active_sessions.get(task_id) or self.store.get_session(task_id) or self.store.get_session_by_instance(instance_id)
             if rec is not None:
@@ -524,6 +606,7 @@ class FulcrumKernel:
                 if ctx > 0:
                     rec.ctx_tokens = ctx
                 rec.status = status if status in ("done", "failed", "timeout", "interrupted", "warm_standby") else ("failed" if is_error else "done")
+                role_meta, cr_guidance = self._finalize_worker_completion_metadata(rec, safe_text, is_error)
                 rec.last_result_preview = safe_text[:800]
                 rec.last_step = (
                     f"Failed: {safe_text.splitlines()[-1][:70]}" if is_error and safe_text else (
@@ -533,6 +616,29 @@ class FulcrumKernel:
                 rec.updated_at = time.time()
                 self.store.upsert_session(rec)
                 self._release_session_tracking_locked(rec)
+
+                done_detail: Dict[str, Any] = {
+                    "turn_count": rec.turn_count,
+                    "status": rec.status,
+                    "is_error": is_error,
+                    "recovered": True,
+                }
+                if role_meta is not None:
+                    if role_meta["kind"] == "cr":
+                        done_detail["cr_verdict"] = role_meta["info"]["verdict"]
+                        done_detail["cr_verdict_detail"] = role_meta["info"]
+                    elif role_meta["kind"] == "architect":
+                        done_detail["architect_status"] = role_meta["info"]["status"]
+                        done_detail["architect_status_detail"] = role_meta["info"]
+                done_ev = StreamEvent(
+                    seat_id=rec.seat_id,
+                    seat_name=rec.seat_name,
+                    task_id=rec.task_id,
+                    kind="error" if is_error else "done",
+                    summary=rec.last_step,
+                    detail=done_detail,
+                )
+                self.store.append_stream_event(done_ev)
 
                 if rec.source_adapter != "kernel":
                     outbound_msg = OutboundMessage(
@@ -554,12 +660,10 @@ class FulcrumKernel:
                         leader_key=target_lk,
                     )
                     cb_channel = target_route.channel_id or rec.channel_id
-                    prefix = "❌ [Worker Failed Callback]" if is_error else "✅ [Worker Completed Callback]"
                     callback_payload = dict(
                         seat_id=self.config.chief.id,
-                        prompt=(
-                            f"{prefix} [Leader Shard: {target_lk}] {rec.seat_name} finished task "
-                            f"`{rec.task_id}` (`{rec.title}`, status: `{rec.status}`):\n\n{safe_text[:2500]}"
+                        prompt=self._build_worker_callback_prompt(
+                            rec, safe_text, is_error, cr_guidance=cr_guidance, leader_key=target_lk
                         ),
                         source_adapter="internal",
                         channel_id=cb_channel,
@@ -570,6 +674,8 @@ class FulcrumKernel:
                         session_scope=target_route.scope,
                     )
 
+        if done_ev is not None:
+            self.event_bus.publish("stream.event", done_ev.to_dict())
         if outbound_msg is not None and not self._closing:
             try:
                 self._emit_outbound(outbound_msg, internal=(not (rec.conversational if rec else False) or outbound_msg.target_adapter == "internal"))
@@ -660,8 +766,27 @@ class FulcrumKernel:
             lines.append(f"- Pending L2 `{d.decision_id}`: {d.question[:100]} (recommended: {d.recommend[:80]})")
         return "\n".join(lines)
 
-    def build_system_prompt(self, seat: AgentSeatConfig, task_id: str, *,
-                            work_dir: str = "", charter: str = "", session_scope: str = "owner") -> str:
+    def build_system_prompt(
+        self,
+        seat: AgentSeatConfig,
+        task_id: str,
+        *,
+        work_dir: str = "",
+        charter: str = "",
+        session_scope: str = "owner",
+        worker_role: str = "",
+        exec_mode: str = "",
+        tier: str = "",
+        cr_round: int = 1,
+        max_cr_rounds: Optional[int] = None,
+        cr_scope: str = "",
+        domains: Optional[Sequence[str]] = None,
+        base_ref: str = "",
+        prior_review_summary: str = "",
+        has_repo: bool = False,
+        agent_id: str = "",
+        prompts_config: Any = None,
+    ) -> str:
         workspace = work_dir or self.config.workspace_for(seat)
         custom = seat.system_prompt or self._load_prompt_file(seat.system_prompt_file)
         builtin = self._builtin_prompt(seat, task_id, workspace, charter, session_scope=session_scope)
@@ -682,9 +807,41 @@ class FulcrumKernel:
                 "If an action requires write access or owner sign-off, escalate it as an L2 request for the owner."
             )
         if not custom:
-            return builtin
-        custom = custom.replace("{seat_name}", seat.name).replace("{task_id}", task_id)
-        return f"{custom}\n\nThe following Fulcrum operating rules take precedence over seat instructions.\n{builtin}"
+            assembled = builtin
+        else:
+            custom = custom.replace("{seat_name}", seat.name).replace("{task_id}", task_id)
+            assembled = f"{custom}\n\nThe following Fulcrum operating rules take precedence over seat instructions.\n{builtin}"
+
+        # Apply layered role prompts to ALL non-chief workers (both standalone and Goal workers with WORKER_CHARTER).
+        if not seat.is_chief:
+            eff_perm = (
+                "read_only"
+                if normalize_session_scope(session_scope) == "external_readonly"
+                else effective_permission_mode(self.config, seat)
+            )
+            eff_agent = agent_id or normalize_agent_id(effective_runtime_provider(self.config, seat))
+            can_run = agent_supports_command_execution(eff_agent, eff_perm)
+            eff_prompts = prompts_config if prompts_config is not None else getattr(self.config, "prompts", None)
+            role_section = compose_role_prompt_section(
+                worker_role=worker_role,
+                exec_mode=exec_mode,
+                tier=tier,
+                cr_round=cr_round,
+                max_cr_rounds=max_cr_rounds,
+                cr_scope=cr_scope,
+                domains=domains,
+                base_ref=base_ref,
+                prior_review_summary=prior_review_summary,
+                has_repo=has_repo,
+                session_scope=session_scope,
+                permission_mode=eff_perm,
+                can_run_commands=can_run,
+                prompts_config=eff_prompts,
+                file_loader=self._load_prompt_file,
+            )
+            if role_section:
+                assembled = f"{assembled.rstrip()}\n\n{role_section}\n"
+        return assembled
 
     def _builtin_prompt(self, seat: AgentSeatConfig, task_id: str, workspace: str, charter: str,
                         *, session_scope: str = "owner") -> str:
@@ -1054,9 +1211,20 @@ class FulcrumKernel:
         system_prompt: str = "",
         gateway_id: str = "",
         session_scope: str = "owner",
+        worker_role: str = "",
         exec_mode: str = "",
+        tier: str = "",
+        cr_round: int = 1,
+        max_cr_rounds: Optional[int] = None,
+        cr_scope: str = "",
+        domains: Optional[Sequence[str]] = None,
+        base_ref: str = "",
+        prior_review_summary: str = "",
+        verification_evidence: str = "",
+        required_checks: Optional[Sequence[str]] = None,
+        has_repo: bool = False,
     ) -> Tuple[AgentSeatConfig, Dict[str, Any]]:
-        """Resolves dynamic worker execution target from (agent, model, effort, profile, legacy worker)."""
+        """Resolves dynamic worker execution target from (agent, model, effort, profile, role, legacy worker)."""
         req_profile = (profile or "").strip()
         req_worker = (worker or "").strip()
         if req_worker.lower() == "auto":
@@ -1108,16 +1276,40 @@ class FulcrumKernel:
         eff_model = (model or "").strip() or (prof_match.model if prof_match else "") or (agent_cfg.default_model if agent_cfg else "")
         eff_effort = (effort or "").strip().lower() or (prof_match.effort if prof_match else "")
         eff_scope = normalize_session_scope(session_scope)
-        eff_perm = (
-            "read_only"
-            if eff_scope == "external_readonly"
-            else normalize_permission_mode(
-                permission_mode
-                or (prof_match.permission_mode if prof_match and prof_match.permission_mode else "")
-                or (seat_match.permission_mode if seat_match and seat_match.permission_mode else "")
-                or str(self.config.runtime.get("permission_mode") or "full_auto")
-            )
+
+        # Inherit role/exec_mode/tier/domains defaults from matched WorkerProfileConfig when not explicitly passed.
+        req_role = (worker_role or "").strip() or (prof_match.worker_role if prof_match and prof_match.worker_role else "")
+        req_mode = (exec_mode or "").strip() or (prof_match.exec_mode if prof_match and prof_match.exec_mode else "")
+        req_tier = (tier or "").strip() or (prof_match.tier if prof_match and prof_match.tier else "")
+        req_domains = domains if domains else (list(prof_match.domains) if prof_match and prof_match.domains else [])
+
+        base_perm = normalize_permission_mode(
+            permission_mode
+            or (prof_match.permission_mode if prof_match and prof_match.permission_mode else "")
+            or (seat_match.permission_mode if seat_match and seat_match.permission_mode else "")
+            or str(self.config.runtime.get("permission_mode") or "full_auto")
         )
+        role_plan = resolve_effective_execution(
+            worker_role=req_role,
+            exec_mode=req_mode,
+            tier=req_tier,
+            cr_round=cr_round,
+            max_cr_rounds=max_cr_rounds,
+            cr_scope=cr_scope,
+            domains=req_domains,
+            session_scope=eff_scope,
+            has_repo=has_repo,
+            permission_mode=base_perm,
+            prompts_config=getattr(self.config, "prompts", None),
+            strict=True,
+        )
+        if role_plan["blocked"]:
+            raise PermissionError(role_plan["error"])
+
+        eff_perm = "read_only" if role_plan["force_read_only"] else base_perm
+        clean_base_ref = sanitize_base_ref(base_ref, strict=True)
+        can_run_cmds = agent_supports_command_execution(adapter.id, eff_perm)
+        prompts_snapshot = copy.deepcopy(getattr(self.config, "prompts", None))
         eff_sys = system_prompt or (prof_match.system_prompt if prof_match else "") or (seat_match.system_prompt if seat_match else "")
         eff_sys_file = (
             (prof_match.system_prompt_file if prof_match else "")
@@ -1159,6 +1351,7 @@ class FulcrumKernel:
             gateway_id=eff_gw,
             permission_mode=eff_perm,
         )
+        pool_exec_mode = role_plan["exec_mode"] or resolve_exec_mode(exec_mode, eff_perm, eff_scope)
         spec = {
             "agent_id": adapter.id,
             "model": eff_model,
@@ -1167,13 +1360,118 @@ class FulcrumKernel:
             "workspace": os.path.abspath(os.path.expanduser(eff_ws)),
             "permission_mode": eff_perm,
             "session_scope": eff_scope,
-            "exec_mode": resolve_exec_mode(exec_mode, eff_perm, eff_scope),
             "explicit_seat_id": seat_match.id if seat_match else "",
+            "worker_role": role_plan["worker_role"],
+            "exec_mode": pool_exec_mode,
+            "prompt_exec_mode": role_plan["exec_mode"],
+            "tier": role_plan["tier"],
+            "cr_round": role_plan["cr_round"],
+            "max_cr_rounds": role_plan["max_cr_rounds"],
+            "cr_scope": role_plan["cr_scope"],
+            "nit_cap": role_plan["nit_cap"],
+            "domains": list(role_plan["domains"]),
+            "base_ref": clean_base_ref,
+            "prior_review_summary": str(prior_review_summary or "").strip(),
+            "verification_evidence": str(verification_evidence or "").strip(),
+            "required_checks": sanitize_required_checks(required_checks, strict=True),
+            "can_run_commands": can_run_cmds,
+            "prompts_snapshot": prompts_snapshot,
+            "has_repo": bool(has_repo),
         }
         return virtual_seat, spec
 
+    def _escalate_cr_round_limit_l2(
+        self,
+        *,
+        tid: str,
+        explicit_task_id: str,
+        title: str,
+        repo: str,
+        branch: str,
+        source_adapter: str,
+        channel_id: str,
+        caller_key: str,
+        session_scope: str,
+        worker_role: str,
+        tier: str,
+        cr_round: int,
+        max_cr_rounds: int,
+    ) -> Dict[str, Any]:
+        """Idempotently escalates CR round-limit circuit-breaker to DecisionCenter + channel outbox."""
+        eff_tier = (tier or "t1").lower()
+        eff_tier_u = eff_tier.upper()
+        hint = (
+            f"已达 {eff_tier_u} 分级最大 CR 轮次上限（请求第 {cr_round} 轮 > 上限 "
+            f"{max_cr_rounds} 轮），调度层已硬熔断拒绝继续开启新一轮 CR。"
+            "请由负责人拍板决定放行、人工架构评审或回退。"
+        )
+        decision_id = ""
+        short_no = 0
+        if session_scope == "owner":
+            if explicit_task_id:
+                stable_did = f"cr-limit-{_slugify(explicit_task_id)[:30]}-r{cr_round}"
+            else:
+                dedup_src = json.dumps(
+                    [source_adapter, channel_id, repo, branch, title.strip(), eff_tier, cr_round],
+                    ensure_ascii=False,
+                )
+                digest = hashlib.sha256(dedup_src.encode("utf-8")).hexdigest()[:12]
+                stable_did = f"cr-limit-{digest}-r{cr_round}"
+            existing = self.store.get_decision(stable_did)
+            if existing is not None and existing.status == "pending":
+                decision_id = existing.decision_id
+                short_no = existing.short_no
+            else:
+                target_ch = channel_id or f"seat:{self.config.chief.id}"
+                out_msg = None
+                if source_adapter and source_adapter not in ("internal", "kernel"):
+                    out_msg = OutboundMessage(
+                        target_adapter=source_adapter,
+                        channel_id=target_ch,
+                        seat_id=self.config.chief.id,
+                        seat_name=self.config.chief.name,
+                        kind="decision",
+                        text="",
+                        metadata={"render_l2_card": True, "dispatch_id": tid},
+                    )
+                dec = self.decisions.ask_l2(
+                    decision_id=stable_did,
+                    message=out_msg,
+                    title=f"CR 轮次超限熔断：{title.strip()[:80]}",
+                    question=(
+                        f"任务 `{title.strip()[:100]}` 请求第 {cr_round} 轮独立 Code Review，"
+                        f"已超过 {eff_tier_u} 分级上限（最多 {max_cr_rounds} 轮）。请拍板下一步处理方式。"
+                    ),
+                    recommend=f"停止自动 CR 循环，进入人工架构评审或按 {eff_tier_u} 止停规则放行",
+                    alternatives="批准破例追加 1 轮定向复审 | 暂停当前变更并回退重构",
+                    context=(
+                        f"task_id={tid}, tier={eff_tier_u}, cr_round={cr_round}, "
+                        f"max_cr_rounds={max_cr_rounds}, repo={repo or '-'}"
+                    ),
+                    source_seat="chief",
+                    scope="task",
+                    dispatch_id=tid,
+                    initiator=caller_key or f"{source_adapter}:{target_ch}",
+                    source_channel=f"{source_adapter}:{target_ch}",
+                    origin_quote=title.strip()[:200],
+                    impact_summary=f"拦截第 {cr_round}/{max_cr_rounds} 轮超限 CR，防止低收益返工与 Token 空转。",
+                )
+                decision_id = dec.decision_id
+                short_no = dec.short_no
+        return {
+            "ok": False,
+            "error": "cr_round_limit_reached",
+            "worker_role": worker_role,
+            "tier": eff_tier,
+            "cr_round": cr_round,
+            "max_cr_rounds": max_cr_rounds,
+            "decision_id": decision_id,
+            "short_no": short_no,
+            "hint": hint,
+        }
+
     def dispatch_spec(self, spec: DispatchSpec, *, allow_zero_static_workers: Optional[bool] = None) -> Dict[str, Any]:
-        """Dispatches a structured `DispatchSpec` (supporting `session_scope` and `TopicCoordinator`)."""
+        """Dispatches a structured `DispatchSpec` (supporting Role Prompts, `session_scope` and `TopicCoordinator`)."""
         return self.dispatch_worker_task(
             worker=spec.worker,
             title=spec.title,
@@ -1204,6 +1502,15 @@ class FulcrumKernel:
             caller_leader_key=spec.caller_leader_key,
             peer_id=spec.peer_id,
             trigger_message_id=spec.trigger_message_id,
+            worker_role=spec.worker_role,
+            tier=spec.tier,
+            cr_round=spec.cr_round,
+            max_cr_rounds=spec.max_cr_rounds,
+            cr_scope=spec.cr_scope,
+            domains=spec.domains,
+            base_ref=spec.base_ref,
+            prior_review_summary=spec.prior_review_summary,
+            verification_evidence=spec.verification_evidence,
             allow_zero_static_workers=allow_zero_static_workers,
         )
 
@@ -1229,15 +1536,24 @@ class FulcrumKernel:
         system_prompt: str = "",
         session_scope: str = "owner",
         topic_key: str = "",
-        topic_mode: str = "read",
+        topic_mode: str = "",
         exclusive_write: bool = False,
         caller_key: str = "",
         exec_mode: str = "",
-        required_checks: Optional[List[str]] = None,
+        required_checks: Optional[Sequence[str]] = None,
         check_timeout_sec: float = DEFAULT_CHECK_TIMEOUT_SEC,
         caller_leader_key: str = "",
         peer_id: str = "",
         trigger_message_id: str = "",
+        worker_role: str = "",
+        tier: str = "",
+        cr_round: int = 1,
+        max_cr_rounds: Optional[int] = None,
+        cr_scope: str = "",
+        domains: Optional[Sequence[str]] = None,
+        base_ref: str = "",
+        prior_review_summary: str = "",
+        verification_evidence: str = "",
     ) -> Dict[str, Any]:
         """Orca-aligned dynamic worker dispatch backed by `WorkerPool` and `max_concurrent_workers`."""
         return self.dispatch_worker_task(
@@ -1270,6 +1586,15 @@ class FulcrumKernel:
             caller_leader_key=caller_leader_key,
             peer_id=peer_id,
             trigger_message_id=trigger_message_id,
+            worker_role=worker_role,
+            tier=tier,
+            cr_round=cr_round,
+            max_cr_rounds=max_cr_rounds,
+            cr_scope=cr_scope,
+            domains=domains,
+            base_ref=base_ref,
+            prior_review_summary=prior_review_summary,
+            verification_evidence=verification_evidence,
             allow_zero_static_workers=True,
         )
 
@@ -1296,15 +1621,24 @@ class FulcrumKernel:
         system_prompt: str = "",
         session_scope: str = "owner",
         topic_key: str = "",
-        topic_mode: str = "read",
+        topic_mode: str = "",
         exclusive_write: bool = False,
         caller_key: str = "",
         exec_mode: str = "",
-        required_checks: Optional[List[str]] = None,
+        required_checks: Optional[Sequence[str]] = None,
         check_timeout_sec: float = DEFAULT_CHECK_TIMEOUT_SEC,
         caller_leader_key: str = "",
         peer_id: str = "",
         trigger_message_id: str = "",
+        worker_role: str = "",
+        tier: str = "",
+        cr_round: int = 1,
+        max_cr_rounds: Optional[int] = None,
+        cr_scope: str = "",
+        domains: Optional[Sequence[str]] = None,
+        base_ref: str = "",
+        prior_review_summary: str = "",
+        verification_evidence: str = "",
         allow_zero_static_workers: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """Dispatches an isolated non-conversational worker task, queuing smoothly at concurrency budget."""
@@ -1312,12 +1646,14 @@ class FulcrumKernel:
         if eff_scope == "external_readonly" and not self.is_multi_identity_enabled():
             return {"ok": False, "error": "multi_identity_disabled", "session_scope": eff_scope}
         clean_topic_key = str(topic_key or "").strip()
-        clean_topic_mode = str(topic_mode or "read").strip().lower()
+        raw_topic_mode = str(topic_mode or "").strip().lower()
+        if raw_topic_mode and raw_topic_mode not in ("read", "write"):
+            raise ValueError(f"Invalid topic_mode `{topic_mode}`; expected 'read' or 'write'")
         clean_exec_mode = str(exec_mode or "").strip().lower()
-        if clean_exec_mode and clean_exec_mode not in ("read", "write"):
-            raise ValueError(f"Invalid exec_mode: {exec_mode!r} (expected 'read' or 'write')")
+        if clean_exec_mode and clean_exec_mode not in ("auto", "read", "write"):
+            raise ValueError(f"Invalid exec_mode: {exec_mode!r} (expected 'auto', 'read', or 'write')")
         if eff_scope == "external_readonly" and (
-            clean_topic_mode == "write" or exclusive_write or clean_exec_mode == "write"
+            raw_topic_mode == "write" or exclusive_write or clean_exec_mode == "write"
         ):
             return {"ok": False, "error": "readonly_scope_cannot_write", "session_scope": eff_scope}
         clean_checks = [] if eff_scope == "external_readonly" else normalize_required_checks(required_checks)
@@ -1334,7 +1670,6 @@ class FulcrumKernel:
             if raw_caller_lk and raw_caller_lk != derived_lk:
                 return {"ok": False, "error": "forged_caller_leader_key", "session_scope": eff_scope}
             eff_caller_lk = derived_lk
-            clean_exec_mode = "read"
         else:
             eff_caller_lk = raw_caller_lk
             if not eff_caller_lk:
@@ -1352,20 +1687,92 @@ class FulcrumKernel:
 
         wt_strategy = normalize_worktree_strategy(worktree, has_repo=bool(repo))
         has_dynamic_args = bool(agent or model or effort or profile or worktree or workspace or keep_open)
-        has_enabled_agents = bool(self.worker_pool.registry.list_enabled(self.config))
-        is_solo = bool(getattr(self.config, "solo_mode", False))
-        if allow_zero_static_workers is None:
-            allow_zero = has_dynamic_args or bool(self.config.profiles) or (has_enabled_agents and not is_solo)
+        tid = _slugify(task_id) if task_id else f"{_slugify(title)[:22]}-{uuid.uuid4().hex[:10]}"
+
+        # Phase 1: Atomically resolve target & policy snapshot under `_dispatch_lock` (memory-only, zero I/O).
+        with self._dispatch_lock:
+            if self._closing:
+                return {"ok": False, "error": "kernel_stopping"}
+            has_enabled_agents = bool(self.worker_pool.registry.list_enabled(self.config))
+            is_solo = bool(getattr(self.config, "solo_mode", False))
+            if allow_zero_static_workers is None:
+                allow_zero = has_dynamic_args or bool(self.config.profiles) or (has_enabled_agents and not is_solo)
+            else:
+                allow_zero = bool(allow_zero_static_workers) or has_dynamic_args or bool(self.config.profiles)
+            if not self.config.workers and not allow_zero:
+                return {"ok": False, "error": "no_workers_configured"}
+            cfg_ver = self._config_version
+            try:
+                seat, spec = self.resolve_dynamic_target(
+                    agent=agent,
+                    model=model,
+                    effort=effort,
+                    profile=profile,
+                    worker=worker,
+                    workspace=workspace,
+                    permission_mode=permission_mode,
+                    system_prompt=system_prompt,
+                    session_scope=eff_scope,
+                    worker_role=worker_role,
+                    exec_mode=exec_mode,
+                    tier=tier,
+                    cr_round=cr_round,
+                    max_cr_rounds=max_cr_rounds,
+                    cr_scope=cr_scope,
+                    domains=domains,
+                    base_ref=base_ref,
+                    prior_review_summary=prior_review_summary,
+                    verification_evidence=verification_evidence,
+                    required_checks=required_checks,
+                    has_repo=bool(repo),
+                )
+            except PermissionError as exc:
+                return {
+                    "ok": False,
+                    "error": str(exc) or "readonly_scope_cannot_write",
+                    "session_scope": eff_scope,
+                    "worker_role": str(worker_role or "").strip().lower() or "coding",
+                    "exec_mode": str(exec_mode or "").strip().lower() or "write",
+                }
+
+        # Phase 2 (outside `_dispatch_lock`): CR circuit breaker, topic_mode alignment, idle reclamation & TopicCoordinator.
+        if spec["worker_role"] in REVIEW_ROLES and spec["cr_round"] > spec["max_cr_rounds"]:
+            return self._escalate_cr_round_limit_l2(
+                tid=tid,
+                explicit_task_id=task_id,
+                title=title,
+                repo=repo,
+                branch=branch,
+                source_adapter=source_adapter,
+                channel_id=channel_id,
+                caller_key=caller_key,
+                session_scope=eff_scope,
+                worker_role=spec["worker_role"],
+                tier=spec["tier"] or "t1",
+                cr_round=spec["cr_round"],
+                max_cr_rounds=spec["max_cr_rounds"],
+            )
+
+        # Derive / validate topic_mode against explicit role/mode intent and read-only enforcement.
+        prompt_exec_mode = str(spec.get("prompt_exec_mode") or "")
+        is_readonly_target = spec["exec_mode"] == "read" or spec["worker_role"] in READONLY_ROLES
+        if raw_topic_mode:
+            if prompt_exec_mode == "write" and raw_topic_mode == "read":
+                raise ValueError("Conflicting topic_mode='read' with write/coding execution mode")
+            if is_readonly_target and (raw_topic_mode == "write" or exclusive_write):
+                raise ValueError("Conflicting topic_mode='write' with read-only execution mode")
+            eff_topic_mode = raw_topic_mode
         else:
-            allow_zero = bool(allow_zero_static_workers) or has_dynamic_args or bool(self.config.profiles)
+            if is_readonly_target and exclusive_write:
+                raise ValueError("Conflicting exclusive_write=True with read-only execution mode")
+            eff_topic_mode = "write" if (prompt_exec_mode == "write" or exclusive_write) else "read"
 
         # Reclaim an idle non-keep_open pool slot outside _dispatch_lock if currently at budget
         if self.active_worker_count() >= self.max_concurrent_workers():
             self.worker_pool.reclaim_one_idle()
-        elif resolve_exec_mode(exec_mode, permission_mode, eff_scope) != "read" and self.active_write_worker_count() >= self.max_write_workers():
+        elif spec["exec_mode"] != "read" and self.active_write_worker_count() >= self.max_write_workers():
             self.worker_pool.reclaim_one_idle(exec_mode="write")
 
-        tid = _slugify(task_id) if task_id else f"{_slugify(title)[:22]}-{uuid.uuid4().hex[:10]}"
         iid = new_id("wrk")
 
         # Execute TopicCoordinator strictly OUTSIDE `_dispatch_lock` to eliminate AB-BA lock inversion.
@@ -1374,7 +1781,7 @@ class FulcrumKernel:
             eff_caller = (caller_key or "").strip() or f"{source_adapter}:{channel_id}:{tid}"
             coord = self.topics.coordinate(
                 topic_key=clean_topic_key,
-                mode=clean_topic_mode,
+                mode=eff_topic_mode,
                 caller_key=eff_caller,
                 repo=repo,
                 branch=branch,
@@ -1407,129 +1814,179 @@ class FulcrumKernel:
             coord_acquired = coord.mode in ("read_inflight", "write_locked")
 
         registered = False
+        cr_limit_exceeded_spec: Optional[Dict[str, Any]] = None
         try:
             with self._dispatch_lock:
                 if self._closing:
                     return {"ok": False, "error": "kernel_stopping"}
-                if not self.config.workers and not allow_zero:
-                    return {"ok": False, "error": "no_workers_configured"}
+                # If configuration hot-reloaded between Phase 1 and Phase 3, re-validate atomically under lock!
+                if self._config_version != cfg_ver:
+                    try:
+                        seat, spec = self.resolve_dynamic_target(
+                            agent=agent,
+                            model=model,
+                            effort=effort,
+                            profile=profile,
+                            worker=worker,
+                            workspace=workspace,
+                            permission_mode=permission_mode,
+                            system_prompt=system_prompt,
+                            session_scope=eff_scope,
+                            worker_role=worker_role,
+                            exec_mode=exec_mode,
+                            tier=tier,
+                            cr_round=cr_round,
+                            max_cr_rounds=max_cr_rounds,
+                            cr_scope=cr_scope,
+                            domains=domains,
+                            base_ref=base_ref,
+                            prior_review_summary=prior_review_summary,
+                            verification_evidence=verification_evidence,
+                            required_checks=required_checks,
+                            has_repo=bool(repo),
+                        )
+                    except PermissionError as exc:
+                        return {
+                            "ok": False,
+                            "error": str(exc) or "readonly_scope_cannot_write",
+                            "session_scope": eff_scope,
+                        }
+                    if spec["worker_role"] in REVIEW_ROLES and spec["cr_round"] > spec["max_cr_rounds"]:
+                        cr_limit_exceeded_spec = spec
+                if cr_limit_exceeded_spec is None:
+                    if wt_strategy == "existing_path":
+                        existing_dir = spec["workspace"]
+                        if repo and not workspace:
+                            expanded_repo = os.path.abspath(os.path.expanduser(repo))
+                            if os.path.isdir(expanded_repo):
+                                existing_dir = expanded_repo
+                        if not os.path.isdir(existing_dir):
+                            raise ValueError(f"Existing worktree path does not exist: {existing_dir}")
+                    if self.store.get_session(tid):
+                        return {"ok": False, "error": "task_id_already_exists", "task_id": tid}
 
-                seat, spec = self.resolve_dynamic_target(
-                    agent=agent,
-                    model=model,
-                    effort=effort,
-                    profile=profile,
-                    worker=worker,
-                    workspace=workspace,
-                    permission_mode=permission_mode,
-                    system_prompt=system_prompt,
-                    session_scope=eff_scope,
-                    exec_mode=exec_mode,
-                )
-                if wt_strategy == "existing_path":
-                    existing_dir = spec["workspace"]
-                    if repo and not workspace:
-                        expanded_repo = os.path.abspath(os.path.expanduser(repo))
-                        if os.path.isdir(expanded_repo):
-                            existing_dir = expanded_repo
-                    if not os.path.isdir(existing_dir):
-                        raise ValueError(f"Existing worktree path does not exist: {existing_dir}")
-                if self.store.get_session(tid):
-                    return {"ok": False, "error": "task_id_already_exists", "task_id": tid}
-
-                now = time.time()
-                eff_exec_mode = spec["exec_mode"]
-                rec = SessionRecord(
-                    task_id=tid,
-                    seat_id=seat.id,
-                    seat_name=seat.name,
-                    session_id=str(uuid.uuid4()),
-                    title=title.strip()[:120],
-                    source_adapter=source_adapter,
-                    channel_id=channel_id or f"seat:{seat.id}",
-                    status="running",
-                    conversational=False,
-                    callback_chief=callback_chief and (eff_scope == "owner"),
-                    initialized=False,
-                    sticky_closed=False,
-                    turn_count=0,
-                    worktrees={},
-                    last_step=f"Dispatched: {title[:60]}",
-                    instance_id=iid,
-                    agent_id=spec["agent_id"],
-                    model=spec["model"],
-                    effort=spec["effort"],
-                    keep_open=bool(keep_open),
-                    profile_id=spec["profile_id"],
-                    session_scope=eff_scope,
-                    leader_key=eff_caller_lk,
-                    caller_leader_key=eff_caller_lk,
-                    exec_mode=eff_exec_mode,
-                    trigger_message_id=eff_trigger_mid,
-                    created_at=now,
-                    updated_at=now,
-                )
-
-                explicit_seat = spec["explicit_seat_id"]
-                seat_qkey = f"seat:{explicit_seat}" if explicit_seat else ""
-                seat_busy = bool(seat_qkey and seat_qkey in self._active_by_queue)
-                total_over = self.active_worker_count() >= self.max_concurrent_workers()
-                write_over = (eff_exec_mode != "read") and (self.active_write_worker_count() >= self.max_write_workers())
-
-                if total_over or write_over or seat_busy:
-                    rec.status = "queued"
-                    rec.last_step = (
-                        "Queued awaiting write worker quota"
-                        if (write_over and not total_over)
-                        else "Queued awaiting worker concurrency budget"
+                    now = time.time()
+                    eff_exec_mode = spec["exec_mode"]
+                    rec = SessionRecord(
+                        task_id=tid,
+                        seat_id=seat.id,
+                        seat_name=seat.name,
+                        session_id=str(uuid.uuid4()),
+                        title=title.strip()[:120],
+                        source_adapter=source_adapter,
+                        channel_id=channel_id or f"seat:{seat.id}",
+                        status="running",
+                        conversational=False,
+                        callback_chief=callback_chief and (eff_scope == "owner"),
+                        initialized=False,
+                        sticky_closed=False,
+                        turn_count=0,
+                        worktrees={},
+                        last_step=f"Dispatched: {title[:60]}",
+                        instance_id=iid,
+                        agent_id=spec["agent_id"],
+                        model=spec["model"],
+                        effort=spec["effort"],
+                        keep_open=bool(keep_open),
+                        profile_id=spec["profile_id"],
+                        session_scope=eff_scope,
+                        leader_key=eff_caller_lk,
+                        caller_leader_key=eff_caller_lk,
+                        trigger_message_id=eff_trigger_mid,
+                        worker_role=spec["worker_role"],
+                        exec_mode=eff_exec_mode,
+                        tier=spec["tier"],
+                        cr_round=spec["cr_round"],
+                        max_cr_rounds=spec["max_cr_rounds"] if spec["worker_role"] in REVIEW_ROLES else 0,
+                        cr_scope=spec["cr_scope"] if spec["worker_role"] in REVIEW_ROLES else "",
+                        domains=list(spec["domains"]),
+                        created_at=now,
+                        updated_at=now,
                     )
-                    self.store.upsert_session(rec)
-                    entry = {
-                        "seat": seat,
-                        "spec": spec,
-                        "session": rec,
-                        "prompt": prompt,
-                        "repo": repo,
-                        "branch": branch,
-                        "worktree": wt_strategy,
-                        "workspace_explicit": bool(workspace),
-                        "seat_qkey": seat_qkey,
-                        "required_checks": clean_checks,
-                        "check_timeout_sec": eff_check_timeout,
-                    }
-                    self._pending_dispatches.append(entry)
-                    registered = True
-                    qpos = len(self._pending_dispatches)
-                    self.event_bus.publish("instance.updated", self._session_to_instance_dict(rec))
-                    return {
-                        "ok": True,
-                        "mode": "queued",
-                        "seat_id": seat.id,
-                        "seat_name": seat.name,
-                        "task_id": tid,
-                        "instance_id": iid,
-                        "agent_id": spec["agent_id"],
-                        "model": spec["model"],
-                        "effort": spec["effort"],
-                        "profile_id": spec["profile_id"],
-                        "exec_mode": eff_exec_mode,
-                        "caller_leader_key": eff_caller_lk,
-                        "keep_open": bool(keep_open),
-                        "queue_position": qpos,
-                    }
 
-                self.store.upsert_session(rec)
-                self._active_sessions[tid] = rec
-                self._active_worker_tasks[tid] = rec
-                if seat_qkey:
-                    self._active_by_queue[seat_qkey] = rec
-                registered = True
+                    explicit_seat = spec["explicit_seat_id"]
+                    seat_qkey = f"seat:{explicit_seat}" if explicit_seat else ""
+                    seat_busy = bool(seat_qkey and seat_qkey in self._active_by_queue)
+                    total_over = self.active_worker_count() >= self.max_concurrent_workers()
+                    write_over = (eff_exec_mode != "read") and (self.active_write_worker_count() >= self.max_write_workers())
+
+                    if total_over or write_over or seat_busy:
+                        rec.status = "queued"
+                        rec.last_step = (
+                            "Queued awaiting write worker quota"
+                            if (write_over and not total_over)
+                            else "Queued awaiting worker concurrency budget"
+                        )
+                        self.store.upsert_session(rec)
+                        entry = {
+                            "seat": seat,
+                            "spec": spec,
+                            "session": rec,
+                            "prompt": prompt,
+                            "repo": repo,
+                            "branch": branch,
+                            "worktree": wt_strategy,
+                            "workspace_explicit": bool(workspace),
+                            "seat_qkey": seat_qkey,
+                            "required_checks": clean_checks,
+                            "check_timeout_sec": eff_check_timeout,
+                        }
+                        self._pending_dispatches.append(entry)
+                        registered = True
+                        qpos = len(self._pending_dispatches)
+                        self.event_bus.publish("instance.updated", self._session_to_instance_dict(rec))
+                        return {
+                            "ok": True,
+                            "mode": "queued",
+                            "seat_id": seat.id,
+                            "seat_name": seat.name,
+                            "task_id": tid,
+                            "instance_id": iid,
+                            "agent_id": spec["agent_id"],
+                            "model": spec["model"],
+                            "effort": spec["effort"],
+                            "profile_id": spec["profile_id"],
+                            "caller_leader_key": eff_caller_lk,
+                            "keep_open": bool(keep_open),
+                            "worker_role": spec["worker_role"],
+                            "exec_mode": eff_exec_mode,
+                            "tier": spec["tier"],
+                            "cr_round": spec["cr_round"],
+                            "max_cr_rounds": spec["max_cr_rounds"] if spec["worker_role"] in REVIEW_ROLES else 0,
+                            "cr_scope": spec["cr_scope"] if spec["worker_role"] in REVIEW_ROLES else "",
+                            "domains": list(spec["domains"]),
+                            "queue_position": qpos,
+                        }
+
+                    self.store.upsert_session(rec)
+                    self._active_sessions[tid] = rec
+                    self._active_worker_tasks[tid] = rec
+                    if seat_qkey:
+                        self._active_by_queue[seat_qkey] = rec
+                    registered = True
         finally:
             if coord_acquired and not registered:
                 try:
                     self.topics.release_holder(iid, is_error=True)
                 except Exception:
                     pass
+
+        if cr_limit_exceeded_spec is not None:
+            return self._escalate_cr_round_limit_l2(
+                tid=tid,
+                explicit_task_id=task_id,
+                title=title,
+                repo=repo,
+                branch=branch,
+                source_adapter=source_adapter,
+                channel_id=channel_id,
+                caller_key=caller_key,
+                session_scope=eff_scope,
+                worker_role=cr_limit_exceeded_spec["worker_role"],
+                tier=cr_limit_exceeded_spec["tier"] or "t1",
+                cr_round=cr_limit_exceeded_spec["cr_round"],
+                max_cr_rounds=cr_limit_exceeded_spec["max_cr_rounds"],
+            )
 
         return self._launch_dispatched_task(
             seat,
@@ -1560,6 +2017,11 @@ class FulcrumKernel:
     ) -> Dict[str, Any]:
         work_dir = spec["workspace"]
         wt_strategy = normalize_worktree_strategy(worktree, has_repo=bool(repo))
+        is_readonly_plan = (
+            rec.exec_mode == "read"
+            or rec.worker_role in READONLY_ROLES
+            or normalize_session_scope(rec.session_scope) == "external_readonly"
+        )
         if wt_strategy == "existing_path":
             if repo and not workspace_explicit:
                 expanded_repo = os.path.abspath(os.path.expanduser(repo))
@@ -1569,6 +2031,13 @@ class FulcrumKernel:
                 err_msg = f"Existing worktree path does not exist: {work_dir}"
                 self.abort_reserved_goal_turn(seat.id, rec, err_msg)
                 raise ValueError(err_msg)
+        elif repo and is_readonly_plan:
+            # Read-only plans inspect the existing repository path directly without creating branches/worktrees.
+            try:
+                work_dir = self.worktrees_for(seat, work_dir).resolve_repo(repo)
+            except Exception as exc:
+                self.abort_reserved_goal_turn(seat.id, rec, str(exc))
+                raise
         elif repo and wt_strategy in ("inherit_goal", "new_child"):
             try:
                 with self._worktree_lock:
@@ -1584,13 +2053,36 @@ class FulcrumKernel:
                 self.abort_reserved_goal_turn(seat.id, rec, str(exc))
                 raise
 
+        eff_prompt = prompt
+        checks_block = format_required_checks_prompt_block(spec.get("required_checks"))
+        if checks_block:
+            eff_prompt = f"{eff_prompt}{checks_block}"
+        if rec.worker_role in REVIEW_ROLES:
+            review_block = format_review_task_data_block(
+                cr_round=rec.cr_round,
+                cr_scope=rec.cr_scope,
+                base_ref=str(spec.get("base_ref") or ""),
+                prior_review_summary=str(spec.get("prior_review_summary") or ""),
+                verification_evidence=str(spec.get("verification_evidence") or ""),
+            )
+            if review_block:
+                eff_prompt = f"{eff_prompt}{review_block}"
+
+        role_ctx = {
+            "base_ref": spec.get("base_ref", ""),
+            "has_repo": bool(spec.get("has_repo", bool(repo))),
+            "agent_id": spec.get("agent_id", rec.agent_id),
+            "prompts_snapshot": spec.get("prompts_snapshot"),
+            "prompt_exec_mode": spec.get("prompt_exec_mode", ""),
+        }
         return self._run_session(
             seat,
             rec,
-            prompt,
+            eff_prompt,
             work_dir=work_dir,
             required_checks=required_checks,
             check_timeout_sec=check_timeout_sec,
+            role_ctx=role_ctx,
         )
 
     def _drain_pending_dispatches(self) -> None:
@@ -2210,6 +2702,12 @@ class FulcrumKernel:
         explicit_seat_id: str = "",
         exec_mode: str = "",
         caller_leader_key: str = "",
+        worker_role: str = "",
+        tier: str = "",
+        cr_round: int = 1,
+        max_cr_rounds: int = 0,
+        cr_scope: str = "",
+        domains: Optional[Sequence[str]] = None,
     ) -> SessionRecord:
         iid = new_id("pln" if planner else "wrk")
         eff_agent = agent_id or normalize_agent_id(effective_runtime_provider(self.config, seat))
@@ -2234,7 +2732,13 @@ class FulcrumKernel:
             profile_id=profile_id,
             leader_key=eff_caller_lk,
             caller_leader_key="" if planner else eff_caller_lk,
+            worker_role=worker_role,
             exec_mode=eff_exec_mode,
+            tier=tier,
+            cr_round=max(1, int(cr_round or 1)),
+            max_cr_rounds=max(0, int(max_cr_rounds or 0)),
+            cr_scope=cr_scope,
+            domains=list(domains or []),
         )
         previous = self.store.get_session(task_id) if planner else None
         if previous and not previous.sticky_closed and previous.channel_id == goal_id and previous.status in ("done", "warm_standby"):
@@ -2264,6 +2768,7 @@ class FulcrumKernel:
         *,
         required_checks: Optional[List[str]] = None,
         check_timeout_sec: float = DEFAULT_CHECK_TIMEOUT_SEC,
+        role_ctx: Optional[Dict[str, Any]] = None,
     ):
         return self._run_session(
             seat,
@@ -2273,6 +2778,7 @@ class FulcrumKernel:
             charter=charter,
             required_checks=required_checks,
             check_timeout_sec=check_timeout_sec,
+            role_ctx=role_ctx,
         )
 
     def _release_session_tracking_locked(self, session: SessionRecord) -> List[str]:
@@ -2370,6 +2876,7 @@ class FulcrumKernel:
         leader_route: Optional[LeaderRoute] = None,
         required_checks: Optional[List[str]] = None,
         check_timeout_sec: float = DEFAULT_CHECK_TIMEOUT_SEC,
+        role_ctx: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         last_checkpoint = 0.0
         clean_checks = normalize_required_checks(required_checks)
@@ -2788,6 +3295,7 @@ class FulcrumKernel:
                 done_session.status = "failed"
             elif done_session.status == "running":
                 done_session.status = "done"
+            role_meta, cr_guidance = self._finalize_worker_completion_metadata(done_session, safe_text, is_error)
             done_session.last_result_preview = safe_text[:800]
             done_session.last_step = (
                 f"Failed: {safe_text.splitlines()[-1][:70]}" if is_error and safe_text else (
@@ -2797,13 +3305,25 @@ class FulcrumKernel:
             done_session.updated_at = time.time()
             self.store.upsert_session(done_session)
 
+            done_detail: Dict[str, Any] = {
+                "turn_count": done_session.turn_count,
+                "status": done_session.status,
+                "is_error": is_error,
+            }
+            if role_meta is not None:
+                if role_meta["kind"] == "cr":
+                    done_detail["cr_verdict"] = role_meta["info"]["verdict"]
+                    done_detail["cr_verdict_detail"] = role_meta["info"]
+                elif role_meta["kind"] == "architect":
+                    done_detail["architect_status"] = role_meta["info"]["status"]
+                    done_detail["architect_status_detail"] = role_meta["info"]
             done_ev = StreamEvent(
                 seat_id=seat.id,
                 seat_name=seat.name,
                 task_id=done_session.task_id,
                 kind="error" if is_error else "done",
                 summary=done_session.last_step,
-                detail={"turn_count": done_session.turn_count, "status": done_session.status, "is_error": is_error},
+                detail=done_detail,
             )
             self.store.append_stream_event(done_ev)
             self.event_bus.publish("stream.event", done_ev.to_dict())
@@ -2836,21 +3356,9 @@ class FulcrumKernel:
                     leader_key=target_lk,
                 )
                 cb_channel = target_route.channel_id or done_session.channel_id
-                if is_error:
-                    cb_prompt = (
-                        f"❌ [Worker Failed Callback] [Leader Shard: {target_lk}] {seat.name} FAILED on task `{done_session.task_id}` "
-                        f"(`{done_session.title}`, status: `failed`).\n"
-                        "CRITICAL: Do NOT treat this work order as completed or advance dependent steps. "
-                        "Inspect the error below, either retry/reassign to another worker or escalate to the owner as an L2 decision:\n\n"
-                        f"{safe_text[:2500]}"
-                    )
-                else:
-                    cb_prompt = (
-                        f"✅ [Worker Completed Callback] [Leader Shard: {target_lk}] {seat.name} finished task `{done_session.task_id}` "
-                        f"(`{done_session.title}`, status: `{done_session.status}`).\n"
-                        "Continue any next L1 pipeline step or report concise final results:\n\n"
-                        f"{safe_text[:2500]}"
-                    )
+                cb_prompt = self._build_worker_callback_prompt(
+                    done_session, safe_text, is_error, cr_guidance=cr_guidance, leader_key=target_lk
+                )
                 callback = dict(
                     seat_id=self.config.chief.id,
                     prompt=cb_prompt,
@@ -2873,7 +3381,6 @@ class FulcrumKernel:
             if eff_scope == "external_readonly":
                 exec_seat = copy.copy(seat)
                 exec_seat.permission_mode = "read_only"
-
             eff_route: Optional[LeaderRoute] = None
             if seat.is_chief and session.conversational:
                 eff_route = self._resolve_leader_route(
@@ -2906,8 +3413,25 @@ class FulcrumKernel:
                 with self._dispatch_lock:
                     self._active_leader_releases[session.task_id] = _release_leader_once
 
+            rc = role_ctx or {}
+            prompt_exec_mode = rc["prompt_exec_mode"] if "prompt_exec_mode" in rc else session.exec_mode
             sys_prompt = self.build_system_prompt(
-                exec_seat, session.task_id, work_dir=work_dir, charter=charter, session_scope=eff_scope
+                exec_seat,
+                session.task_id,
+                work_dir=work_dir,
+                charter=charter,
+                session_scope=eff_scope,
+                worker_role=session.worker_role,
+                exec_mode=prompt_exec_mode,
+                tier=session.tier,
+                cr_round=session.cr_round,
+                max_cr_rounds=session.max_cr_rounds or None,
+                cr_scope=session.cr_scope,
+                domains=session.domains,
+                base_ref=str(rc.get("base_ref") or ""),
+                has_repo=bool(rc.get("has_repo", bool(session.worktrees))),
+                agent_id=str(rc.get("agent_id") or session.agent_id or ""),
+                prompts_config=rc.get("prompts_snapshot"),
             )
             if eff_route is not None:
                 group_ctx = ""
@@ -2977,7 +3501,13 @@ class FulcrumKernel:
             "session_scope": session.session_scope,
             "leader_key": session.leader_key,
             "caller_leader_key": session.caller_leader_key,
+            "worker_role": session.worker_role,
             "exec_mode": session.exec_mode,
+            "tier": session.tier,
+            "cr_round": session.cr_round,
+            "max_cr_rounds": session.max_cr_rounds,
+            "cr_scope": session.cr_scope,
+            "domains": list(session.domains),
         }
 
     # ── Seat & Dynamic Instance Controls & Snapshots ──────────────────────────
@@ -3620,6 +4150,15 @@ class FulcrumKernel:
                 "model": pool_inst.model or rec.model,
                 "effort": pool_inst.effort or rec.effort,
                 "profile_id": pool_inst.profile_id or rec.profile_id,
+                "worker_role": rec.worker_role,
+                "exec_mode": rec.exec_mode,
+                "tier": rec.tier,
+                "cr_round": rec.cr_round,
+                "max_cr_rounds": rec.max_cr_rounds,
+                "cr_scope": rec.cr_scope,
+                "domains": list(rec.domains),
+                "cr_verdict": rec.cr_verdict,
+                "architect_status": rec.architect_status,
                 "status": status,
                 "keep_open": bool(pool_inst.keep_open),
                 "exec_mode": resolve_exec_mode(rec.exec_mode or pool_inst.exec_mode, pool_inst.permission_mode, rec.session_scope),
@@ -3676,6 +4215,15 @@ class FulcrumKernel:
             "model": rec.model,
             "effort": rec.effort,
             "profile_id": rec.profile_id,
+            "worker_role": rec.worker_role,
+            "exec_mode": rec.exec_mode,
+            "tier": rec.tier,
+            "cr_round": rec.cr_round,
+            "max_cr_rounds": rec.max_cr_rounds,
+            "cr_scope": rec.cr_scope,
+            "domains": list(rec.domains),
+            "cr_verdict": rec.cr_verdict,
+            "architect_status": rec.architect_status,
             "status": rec.status,
             "keep_open": bool(rec.keep_open),
             "exec_mode": resolve_exec_mode(rec.exec_mode, "", rec.session_scope),
@@ -4381,6 +4929,175 @@ class FulcrumKernel:
             return False
         return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", raw))
 
+    def describe_prompts(self, *, session_scope: str = "owner") -> Dict[str, Any]:
+        """Returns the live catalog of built-in & configured custom roles, domains, aliases, tiers, and profiles.
+
+        For `external_readonly`, enforces `multi_identity_enabled` and strips owner-private profiles & file paths.
+        """
+        eff_scope = normalize_session_scope(session_scope)
+        if eff_scope == "external_readonly":
+            if not self.is_multi_identity_enabled():
+                raise PermissionError("multi_identity_disabled")
+            catalog = describe_role_prompts_catalog(None, public_only=True)
+            catalog["profiles"] = {}
+            catalog["default_agent"] = ""
+            return catalog
+        with self._dispatch_lock:
+            prompts_snap = copy.deepcopy(getattr(self.config, "prompts", None))
+            profiles_snap = {
+                pid: pc.to_dict() for pid, pc in (getattr(self.config, "profiles", None) or {}).items()
+            }
+            default_agent = self.config.execution.default_agent
+        catalog = describe_role_prompts_catalog(prompts_snap, public_only=False)
+        catalog["profiles"] = profiles_snap
+        catalog["default_agent"] = default_agent
+        return catalog
+
+    def preview_prompt(
+        self,
+        *,
+        worker: str = "auto",
+        agent: str = "",
+        model: str = "",
+        effort: str = "",
+        profile: str = "",
+        workspace: str = "",
+        permission_mode: str = "",
+        system_prompt: str = "",
+        session_scope: str = "owner",
+        worker_role: str = "",
+        exec_mode: str = "",
+        tier: str = "",
+        cr_round: Any = 1,
+        max_cr_rounds: Any = None,
+        cr_scope: str = "",
+        domains: Optional[Sequence[str]] = None,
+        base_ref: str = "",
+        prior_review_summary: str = "",
+        verification_evidence: str = "",
+        required_checks: Optional[Sequence[str]] = None,
+        has_repo: bool = False,
+    ) -> Dict[str, Any]:
+        """Dry-run prompt resolver & renderer using the exact live kernel resolution rules (zero side effects)."""
+        eff_scope = normalize_session_scope(session_scope)
+        if eff_scope == "external_readonly" and not self.is_multi_identity_enabled():
+            return {
+                "ok": False,
+                "blocked": True,
+                "error": "multi_identity_disabled",
+                "cr_limit_exceeded": False,
+                "resolved": {
+                    "blocked": True,
+                    "error": "multi_identity_disabled",
+                    "session_scope": eff_scope,
+                    "effective_permission_mode": "read_only",
+                    "can_run_commands": False,
+                },
+                "role_prompt_section": "",
+                "full_system_prompt": "",
+                "task_data_blocks": {"review_task_data": "", "required_checks_block": ""},
+                "stats": {"role_section_chars": 0, "full_system_prompt_chars": 0, "approx_tokens": 0},
+            }
+
+        with self._dispatch_lock:
+            prompts_snap = copy.deepcopy(getattr(self.config, "prompts", None))
+            try:
+                seat, spec = self.resolve_dynamic_target(
+                    agent=agent,
+                    model=model,
+                    effort=effort,
+                    profile=profile,
+                    worker=worker,
+                    workspace="" if eff_scope == "external_readonly" else workspace,
+                    permission_mode=permission_mode,
+                    system_prompt="" if eff_scope == "external_readonly" else system_prompt,
+                    session_scope=eff_scope,
+                    worker_role=worker_role,
+                    exec_mode=exec_mode,
+                    tier=tier,
+                    cr_round=cr_round,
+                    max_cr_rounds=max_cr_rounds,
+                    cr_scope=cr_scope,
+                    domains=domains,
+                    base_ref=base_ref,
+                    prior_review_summary=prior_review_summary,
+                    verification_evidence=verification_evidence,
+                    required_checks=required_checks,
+                    has_repo=has_repo,
+                )
+            except PermissionError as exc:
+                err_code = str(exc) or "readonly_scope_cannot_write"
+                return {
+                    "ok": False,
+                    "blocked": True,
+                    "error": err_code,
+                    "cr_limit_exceeded": False,
+                    "resolved": {
+                        "blocked": True,
+                        "error": err_code,
+                        "session_scope": eff_scope,
+                        "profile_id": str(profile or "").strip(),
+                        "worker_role": str(worker_role or "").strip().lower(),
+                        "exec_mode": str(exec_mode or "").strip().lower(),
+                        "effective_permission_mode": "read_only",
+                        "can_run_commands": False,
+                    },
+                    "role_prompt_section": "",
+                    "full_system_prompt": "",
+                    "task_data_blocks": {"review_task_data": "", "required_checks_block": ""},
+                    "stats": {"role_section_chars": 0, "full_system_prompt_chars": 0, "approx_tokens": 0},
+                }
+
+        if eff_scope == "external_readonly":
+            # Never leak owner's local config_path, workspace path, private profile system_prompt, or prompt files.
+            base_only = (
+                "[SessionScope: external_readonly] You are serving a read-only external session. "
+                "Do not edit or write files, do not run mutating shell commands, do not read configs or secrets, "
+                "do not change Fulcrum configuration, and do not approve L2 decisions."
+            )
+            eff_file_loader = None
+        else:
+            base_only = self.build_system_prompt(
+                seat,
+                "preview-task",
+                work_dir=spec["workspace"],
+                session_scope=eff_scope,
+                worker_role="",
+                exec_mode="",
+                tier="",
+                domains=[],
+                has_repo=bool(has_repo),
+                agent_id=spec["agent_id"],
+                prompts_config=prompts_snap,
+            )
+            eff_file_loader = self._load_prompt_file
+
+        res = preview_role_prompt(
+            base_prompt=base_only,
+            worker_role=spec["worker_role"],
+            exec_mode=spec["exec_mode"],
+            tier=spec["tier"],
+            cr_round=spec["cr_round"],
+            max_cr_rounds=spec["max_cr_rounds"],
+            cr_scope=spec["cr_scope"],
+            domains=spec["domains"],
+            base_ref=spec["base_ref"],
+            prior_review_summary=spec["prior_review_summary"],
+            verification_evidence=spec["verification_evidence"],
+            required_checks=spec["required_checks"],
+            has_repo=bool(has_repo),
+            session_scope=eff_scope,
+            permission_mode=spec["permission_mode"],
+            agent_id=spec["agent_id"],
+            prompts_config=prompts_snap,
+            file_loader=eff_file_loader,
+        )
+        res["resolved"]["profile_id"] = "" if eff_scope == "external_readonly" else spec["profile_id"]
+        res["resolved"]["model"] = spec["model"]
+        res["resolved"]["effort"] = spec["effort"]
+        res["resolved"]["workspace"] = "" if eff_scope == "external_readonly" else spec["workspace"]
+        return res
+
     def inject_worker_live(
         self,
         instance_id: str,
@@ -4388,8 +5105,15 @@ class FulcrumKernel:
         *,
         sender: str = "owner",
         session_scope: str = "owner",
+        tier: str = "",
+        domains: Optional[Sequence[str]] = None,
+        required_checks: Optional[Sequence[str]] = None,
     ) -> Dict[str, Any]:
-        """0-Token direct hot injection into an active worker's `live_inbox.jsonl` or streaming stdin."""
+        """0-Token direct hot injection into an active worker's `live_inbox.jsonl` or streaming stdin.
+
+        Optionally updates live governance (`tier`, `domains`, `required_checks`) by prepending a compact
+        incremental delta block (`format_live_role_delta_block`) and persisting updated metadata to SQLite.
+        """
         if normalize_session_scope(session_scope) == "external_readonly":
             return {
                 "ok": False,
@@ -4400,7 +5124,13 @@ class FulcrumKernel:
         if not self._is_safe_instance_id(raw_iid):
             return {"ok": False, "error": "invalid_instance_id", "instance_id": raw_iid}
         text = str(instruction or "").strip()
-        if not text:
+
+        prompts_cfg = getattr(self.config, "prompts", None)
+        clean_tier = normalize_tier(tier, default="", strict=True) if str(tier or "").strip() else ""
+        clean_domains = normalize_domains(domains, prompts_config=prompts_cfg, strict=True) if domains else []
+        clean_checks = sanitize_required_checks(required_checks, strict=True) if required_checks else []
+
+        if not text and not clean_tier and not clean_domains and not clean_checks:
             return {"ok": False, "error": "empty_instruction", "instance_id": raw_iid}
 
         pool_inst, rec = self._find_instance_records(raw_iid)
@@ -4412,14 +5142,86 @@ class FulcrumKernel:
         if not self._is_safe_instance_id(target_iid):
             return {"ok": False, "error": "invalid_instance_id", "instance_id": raw_iid}
 
+        old_tier = rec.tier if rec is not None else ""
+        existing_domains = list(rec.domains) if rec is not None else []
+        added_domains = [d for d in clean_domains if d not in existing_domains]
+        tier_changed = bool(clean_tier and clean_tier != old_tier)
+        new_max_cr: Optional[int] = None
+        cr_exceeds_cap = False
+        if rec is not None and tier_changed and rec.worker_role in REVIEW_ROLES:
+            new_max_cr = resolve_max_cr_rounds(clean_tier, prompts_config=prompts_cfg)
+            cr_exceeds_cap = bool(rec.cr_round > new_max_cr)
+
+        delta_block = format_live_role_delta_block(
+            worker_role=rec.worker_role if rec is not None else "",
+            exec_mode=rec.exec_mode if rec is not None else "",
+            old_tier=old_tier,
+            new_tier=clean_tier,
+            added_domains=added_domains,
+            required_checks=clean_checks,
+            prompts_config=prompts_cfg,
+        )
+        if delta_block and cr_exceeds_cap and new_max_cr is not None and rec is not None:
+            delta_block += (
+                f"\n\n[Review Cap Notice] Current cr_round={rec.cr_round} exceeds updated {clean_tier.upper()} "
+                f"max_cr_rounds={new_max_cr}; apply final-round stop rules and do not trigger another automated CR round."
+            )
+        effective_text = f"{delta_block}\n\n{text}".strip() if delta_block else text
+
+        # No-op guard: if instruction is empty and tier/domains/checks yielded zero effective delta, do NOT write empty messages.
+        if not effective_text:
+            return {
+                "ok": True,
+                "mode": "noop",
+                "noop": True,
+                "instance_id": target_iid,
+                "tier": old_tier,
+                "added_domains": [],
+                "max_cr_rounds": rec.max_cr_rounds if rec is not None else 0,
+                "detail": "no_effective_changes",
+            }
+
+        def _persist_live_role_updates() -> None:
+            if rec is None or (not tier_changed and not added_domains):
+                return
+            with self._dispatch_lock:
+                if tier_changed:
+                    rec.tier = clean_tier
+                    if new_max_cr is not None:
+                        rec.max_cr_rounds = new_max_cr
+                if added_domains:
+                    rec.domains = list(dict.fromkeys([*rec.domains, *added_domains]))
+                rec.updated_at = time.time()
+                self.store.upsert_session(rec)
+
         # 1. Try active WorkerPool handle (handles both detached live_inbox.jsonl and in-process stream stdin)
-        ok, method, detail = self.worker_pool.send_live(target_iid, text, sender=sender)
+        ok, method, detail = self.worker_pool.send_live(target_iid, effective_text, sender=sender)
         if ok:
+            _persist_live_role_updates()
             self.event_bus.publish(
                 "worker.injected",
-                {"instance_id": target_iid, "method": method, "sender": sender, "instruction": text[:500]},
+                {
+                    "instance_id": target_iid,
+                    "method": method,
+                    "sender": sender,
+                    "instruction": effective_text[:500],
+                    "tier": clean_tier or old_tier,
+                    "added_domains": added_domains,
+                },
             )
-            return {"ok": True, "mode": "live_inject", "instance_id": target_iid, "method": method, "detail": detail}
+            out: Dict[str, Any] = {
+                "ok": True,
+                "mode": "live_inject",
+                "instance_id": target_iid,
+                "method": method,
+                "detail": detail,
+                "tier": clean_tier or old_tier,
+                "added_domains": added_domains,
+            }
+            if new_max_cr is not None:
+                out["max_cr_rounds"] = new_max_cr
+                out["cr_round_exceeds_new_tier_cap"] = cr_exceeds_cap
+            return out
 
         # 2. Direct fallback to verified detached run directory strictly inside `<data_dir>/runs/<instance_id>/`
         runs_root = os.path.realpath(
@@ -4450,7 +5252,7 @@ class FulcrumKernel:
                 return {"ok": False, "error": "instance_not_found", "instance_id": target_iid}
 
             inbox_path = os.path.join(real_run_dir, INBOX_FILE)
-            payload = f"[Owner live injection ({sender})]:\n{text}"
+            payload = f"[Owner live injection ({sender})]:\n{effective_text}"
             try:
                 append_jsonl_line(
                     inbox_path,
@@ -4462,17 +5264,31 @@ class FulcrumKernel:
                         "source": "owner_inject",
                     },
                 )
+                _persist_live_role_updates()
                 self.event_bus.publish(
                     "worker.injected",
-                    {"instance_id": target_iid, "method": "live_inbox", "sender": sender, "instruction": text[:500]},
+                    {
+                        "instance_id": target_iid,
+                        "method": "live_inbox",
+                        "sender": sender,
+                        "instruction": effective_text[:500],
+                        "tier": clean_tier or old_tier,
+                        "added_domains": added_domains,
+                    },
                 )
-                return {
+                out_fb: Dict[str, Any] = {
                     "ok": True,
                     "mode": "live_inject",
                     "instance_id": target_iid,
                     "method": "live_inbox",
                     "detail": inbox_path,
+                    "tier": clean_tier or old_tier,
+                    "added_domains": added_domains,
                 }
+                if new_max_cr is not None:
+                    out_fb["max_cr_rounds"] = new_max_cr
+                    out_fb["cr_round_exceeds_new_tier_cap"] = cr_exceeds_cap
+                return out_fb
             except OSError as exc:
                 return {"ok": False, "error": str(exc), "instance_id": target_iid}
 
