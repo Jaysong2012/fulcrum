@@ -24,6 +24,7 @@
         <button class="nav-item" data-view="goals">执行记录 <span class="badge badge-warn hidden" id="badge-goals"></span></button>
         <button class="nav-item" data-view="instances">动态实例 <span class="badge badge-warn hidden" id="badge-instances"></span></button>
         <button class="nav-item" data-view="decisions">决策与授权 <span class="badge badge-warn hidden" id="badge-decisions"></span></button>
+        <button class="nav-item" data-view="ops">自动化与黑板</button>
         <button class="nav-item" data-view="setup">设置 <span class="badge badge-err hidden" id="badge-setup">!</span></button>
       </nav>
       <div class="sidebar-footer"><button class="btn-ghost" id="btn-auth-token">连接凭据</button></div>
@@ -65,6 +66,22 @@
       </section>
       <!-- Chat View -->
       <section id="view-chat" class="view active">
+        <div id="chat-topic-bar" class="chat-topic-bar">
+          <div class="chat-topic-left">
+            <span class="muted">Leader 分片</span>
+            <select id="chat-topic-select" class="btn-sm" aria-label="切换 Leader 话题分片">
+              <option value="">主控 (owner:main)</option>
+            </select>
+            <button type="button" class="btn-sm" id="btn-new-topic">＋ 新话题</button>
+            <span class="pill" id="chat-leader-pill">owner:main</span>
+          </div>
+          <div class="chat-quick-cmds" aria-label="0-Token 快捷命令">
+            <button type="button" class="btn-sm" data-quick-cmd="/board">/board</button>
+            <button type="button" class="btn-sm" data-quick-cmd="/team">/team</button>
+            <button type="button" class="btn-sm" data-quick-cmd="/done">/done</button>
+            <button type="button" class="btn-sm" data-quick-cmd="/todo">/todo</button>
+          </div>
+        </div>
         <div id="chat-pages" class="hidden">
           <button class="btn-sm hidden" id="chat-older">更早的消息</button>
           <button class="btn-sm hidden" id="chat-latest">回到最新</button>
@@ -72,7 +89,7 @@
         <div id="chat-messages" class="chat-messages" role="log" aria-label="与助理的对话"></div>
         <div class="composer-area">
           <form id="chat-form" class="chat-composer">
-            <textarea id="chat-input" rows="2" aria-label="给助理发消息" placeholder="给助理发消息…" disabled></textarea>
+            <textarea id="chat-input" rows="2" aria-label="给助理发消息" placeholder="给助理发消息…（支持 /board /team /done /todo 及 #1 1 秒批决策）" disabled></textarea>
             <button type="submit" id="chat-send" class="btn-primary" disabled>发送</button>
           </form>
           <div id="chat-status" class="muted" role="status"></div>
@@ -144,12 +161,44 @@
                 <select id="disp-profile"><option value="">不使用预设</option></select>
               </label>
               <label>
+                <span>角色策略 worker_role（三权分立）</span>
+                <select id="disp-worker-role">
+                  <option value="">默认（base_only）</option>
+                  <option value="architect">architect（架构设计 · 只读）</option>
+                  <option value="coding">coding（编码实现 · 写模式）</option>
+                  <option value="review">review（对抗 CR · 只读）</option>
+                  <option value="research">research（只读调研）</option>
+                  <option value="audit">audit（独立审计 · 只读）</option>
+                </select>
+              </label>
+              <label>
+                <span>分级治理 tier（可选）</span>
+                <select id="disp-tier">
+                  <option value="">默认</option>
+                  <option value="t0">T0（微改动 · CR<=2）</option>
+                  <option value="t1">T1（常规改动 · CR<=2）</option>
+                  <option value="t2">T2（核心/架构 · CR<=3）</option>
+                </select>
+              </label>
+              <label>
                 <span>读写模式 exec_mode</span>
                 <select id="disp-exec-mode">
-                  <option value="">自动（按权限推断）</option>
+                  <option value="">自动（按角色/权限推断）</option>
                   <option value="read">read（只读，不占写配额）</option>
                   <option value="write">write（写任务，占写配额）</option>
                 </select>
+              </label>
+              <label>
+                <span>CR 审查范围 cr_scope（仅 review）</span>
+                <select id="disp-cr-scope">
+                  <option value="">自动（首轮全量 / 次轮增量）</option>
+                  <option value="full">full（五刀全量）</option>
+                  <option value="incremental">incremental（增量复审）</option>
+                </select>
+              </label>
+              <label>
+                <span>领域微清单 domains（可选，逗号分隔）</span>
+                <input id="disp-domains" type="text" placeholder="例如：python, security, database" />
               </label>
               <label>
                 <span>议题键 topic_key（可选，防打架）</span>
@@ -200,6 +249,7 @@
               </label>
               <div class="span-2 form-actions">
                 <button type="submit" class="btn-primary" id="btn-dispatch-submit">🚀 派发动态实例</button>
+                <button type="button" class="btn-sm" id="btn-dispatch-preview">🔍 预览渲染 Prompt</button>
                 <span id="dispatch-status" class="form-status" role="status"></span>
               </div>
             </form>
@@ -251,11 +301,79 @@
         <div class="panel-pad">
           <div class="panel-header">
             <div>
-              <h2>L1 Autonomous Closure Timeline</h2>
-              <p class="muted">Low-risk actions completed quietly without interrupting your inbox. Click Correct to steer.</p>
+              <h2>L1 自主闭环审计流</h2>
+              <p class="muted">在授权边界内静默完成的低风险动作，可按需查阅或纠偏。</p>
             </div>
           </div>
           <div id="audits-list" class="card-stack"></div>
+        </div>
+      </section>
+
+      <!-- Operations View: Automations, 4-State Items & Topic Blackboard -->
+      <section id="view-ops" class="view">
+        <div class="panel-pad goal-panel">
+          <div class="panel-header">
+            <div>
+              <h2>自动化、事项看板与公共黑板</h2>
+              <p class="muted">管理定时/Webhook 自动化规则、四态事项分流与跨 Leader 防打架 Topic 锁。</p>
+            </div>
+            <div class="btn-row">
+              <button type="button" class="btn-sm" id="btn-ops-refresh">🔄 刷新全部</button>
+            </div>
+          </div>
+
+          <div class="card" style="margin-bottom: 14px;">
+            <div class="card-title">
+              <span>⏰ 事件自动化（Cron / Interval / Webhook）</span>
+              <span class="pill" id="ops-auto-count">0</span>
+            </div>
+            <details style="margin-bottom: 10px;">
+              <summary style="cursor:pointer; font-size:13px;" class="muted">➕ 新建自动化规则</summary>
+              <form id="auto-create-form" class="grid-form" style="margin-top:10px;">
+                <label><span>名称</span><input id="auto-name" type="text" placeholder="例如：每日测试巡检" required /></label>
+                <label><span>触发方式</span>
+                  <select id="auto-trigger">
+                    <option value="interval">interval（间隔）</option>
+                    <option value="cron">cron（5 字段表达式）</option>
+                    <option value="webhook">webhook（签名回调）</option>
+                  </select>
+                </label>
+                <label><span>周期 / 表达式（如 30m 或 0 9 * * 1-5）</span><input id="auto-schedule" type="text" placeholder="30m" /></label>
+                <label><span>Webhook 签名密钥环境变量（仅 webhook 必填）</span><input id="auto-secret-env" type="text" placeholder="如 FULCRUM_HOOK_SECRET" /></label>
+                <label class="span-2"><span>0-Token 前置门控命令 precheck（可选）</span><input id="auto-precheck" type="text" placeholder="非 0 退出码直接跳过，0 LLM Token" /></label>
+                <label class="span-2"><span>触发指令 Prompt *</span><textarea id="auto-prompt" rows="2" required placeholder="输入触发后派发给 Worker 的任务指令…"></textarea></label>
+                <div class="span-2 form-actions">
+                  <button type="submit" class="btn-primary">保存规则</button>
+                  <span id="auto-form-status" class="form-status" role="status"></span>
+                </div>
+              </form>
+            </details>
+            <span id="ops-auto-feedback" class="form-status" role="status"></span>
+            <div id="ops-automations-list" class="card-stack"></div>
+          </div>
+
+          <div class="card" style="margin-bottom: 14px;">
+            <div class="card-title">
+              <span>📋 四态事项分流（in_progress / waiting / needs_you / done）</span>
+              <span class="pill" id="ops-items-count">0</span>
+            </div>
+            <form id="item-create-form" class="ops-inline-form" style="margin-bottom:10px;">
+              <input id="item-title" type="text" placeholder="新建事项标题…" required />
+              <input id="item-done-means" type="text" placeholder="验收标准（可选）" />
+              <button type="submit" class="btn-sm btn-primary">➕ 添加</button>
+            </form>
+            <span id="ops-items-feedback" class="form-status" role="status"></span>
+            <div id="ops-items-list" class="card-stack"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">
+              <span>📌 Topic 防打架协调锁与脱敏公共黑板</span>
+              <span class="pill" id="ops-topics-count">0</span>
+            </div>
+            <pre id="ops-blackboard-text" class="goal-text muted" style="margin-bottom:10px;"></pre>
+            <div id="ops-topics-list" class="card-stack"></div>
+          </div>
         </div>
       </section>
 
@@ -264,14 +382,14 @@
         <div class="panel-pad">
           <div class="panel-header">
             <div>
-              <h2>Multi-Gateway High Availability Pool</h2>
+              <h2>多网关高可用故障切换池</h2>
               <p class="muted">
-                Configure any number of ordered gateways. All keys stay strictly on your local disk (<code>0600</code>) and take effect immediately without restart.
+                按优先级配置多个模型网关。全部密钥仅保存在本机磁盘（<code>0600</code> 权限）并支持热重载，无需重启。
               </p>
             </div>
             <div class="btn-row">
-              <button class="btn-sm" id="btn-gw-probe-all">🔍 Probe All</button>
-              <button class="btn-sm btn-success" id="btn-gw-auto">⚡ Auto Failover</button>
+              <button class="btn-sm" id="btn-gw-probe-all">🔍 全部探活</button>
+              <button class="btn-sm btn-success" id="btn-gw-auto">⚡ 自动故障切换</button>
             </div>
           </div>
 
@@ -402,7 +520,7 @@
             </div>
             <form id="settings-form" class="grid-form">
               <label>
-                <span>Node Name</span>
+                <span>节点名称（node_name）</span>
                 <input id="set-node-name" type="text" placeholder="local-workstation" />
               </label>
               <label>
@@ -418,12 +536,24 @@
                 <input id="set-max-concurrent" type="number" min="1" max="32" value="3" />
               </label>
               <label>
+                <span>写任务并发上限（max_write_workers）</span>
+                <input id="set-max-write" type="number" min="1" max="32" value="3" />
+              </label>
+              <label>
+                <span>最大活跃 Leader 分片数（max_active_leaders）</span>
+                <input id="set-max-leaders" type="number" min="1" max="32" value="6" />
+              </label>
+              <label>
                 <span>空闲保活时长（idle_warm_sec，秒）</span>
                 <input id="set-warm-sec" type="number" min="0" max="3600" value="300" />
               </label>
-              <label class="checkbox-row span-2">
+              <label class="checkbox-row">
                 <input id="set-auto-release" type="checkbox" checked />
-                <span>自动释放空闲超时的非 Keep-Open 动态实例（execution.auto_release）</span>
+                <span>自动释放空闲超时的非 Keep-Open 实例（auto_release）</span>
+              </label>
+              <label class="checkbox-row">
+                <input id="set-detached-workers" type="checkbox" checked />
+                <span>启用 Detached 独立子进程托管（重启自动重连）</span>
               </label>
               <label>
                 <span>默认执行权限模式</span>
@@ -466,12 +596,12 @@
                 <div id="profiles-config-box"></div>
               </div>
               <label class="span-2">
-                <span>Workspace Root Directory</span>
+                <span>默认工作区根目录（workspace_root）</span>
                 <input id="set-workspace" type="text" placeholder="~/workspace" />
               </label>
               <label class="checkbox-row span-2">
                 <input id="set-create-ws" type="checkbox" checked />
-                <span>Automatically create workspace directory if it does not exist</span>
+                <span>目录不存在时自动创建工作区目录</span>
               </label>
               <div class="span-2 form-actions">
                 <button type="submit" class="btn-primary">💾 保存配置并热重载</button>
@@ -483,8 +613,8 @@
 
           <div class="card form-card" style="margin-top: 16px;">
             <div class="card-title">
-              <span>🌿 Active Git Worktrees</span>
-              <button type="button" class="btn-sm" id="btn-refresh-worktrees">🔄 Refresh</button>
+              <span>🌿 活跃隔离 Git 工作树</span>
+              <button type="button" class="btn-sm" id="btn-refresh-worktrees">🔄 刷新</button>
             </div>
             <div id="worktrees-list" class="card-stack"></div>
           </div>
@@ -499,7 +629,7 @@
   <!-- Auth Token Modal -->
   <div id="auth-modal" class="modal hidden">
     <div class="modal-card">
-      <h3>Fulcrum Cockpit Authentication</h3>
+      <h3>Fulcrum 控制台访问认证</h3>
       <p class="muted">从本机 <code>config.json</code> 复制 <code>adapters.web.auth_token</code>，粘贴到下方。</p>
       <input type="password" id="auth-token-input" placeholder="粘贴 Web 连接令牌" />
       <div class="modal-actions">

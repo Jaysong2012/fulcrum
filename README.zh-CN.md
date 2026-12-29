@@ -12,14 +12,29 @@ Fulcrum 是**三层分立的单工作站超级 Agent 工作台内核**：**Layer
 
 [![MIT 许可证](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-blue.svg)](pyproject.toml)
+[![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Linux%20%7C%20WSL2-brightgreen.svg)](docs/QUICKSTART.zh-CN.md)
 
-## 快速开始
+## 快速开始（[👉 3 分钟朋友上手速查卡](docs/QUICKSTART.zh-CN.md)）
 
-在 macOS 或 Linux 上，从源码启动控制台只需要 Python 3.9+。普通用户可直接执行以下命令；Linux root 首次安装见下方「服务器运行账号」。Fulcrum 仅依赖 Python 标准库，直接提供 HTML、CSS 和 JavaScript，无需前端构建。
+> **支持平台**：**macOS / Linux / Windows WSL2**（暂不支持原生 Windows）。核心内核仅依赖 Python 3.9+ 标准库，直接提供 Web 驾驶舱与终端 `fulcrum chat`，无需前端构建。
+
+### 方式一：一键安装并后台常驻（推荐）
 
 ```sh
-mkdir -p ~/workspace
-cd ~/workspace
+# 使用 pipx（如需微信 / 飞书绑定，把包名替换为 "fulcrum-os[all] @ git+..."）
+pipx install "git+https://github.com/Jaysong2012/fulcrum.git"
+
+# 安装并启动开机自动运行的系统后台服务（macOS launchd / Linux systemd --user）
+fulcrum service install
+
+# 随时终端对话（自动连上后台服务）
+fulcrum chat
+```
+
+### 方式二：从源码直接运行
+
+```sh
+mkdir -p ~/workspace && cd ~/workspace
 git clone https://github.com/Jaysong2012/fulcrum.git
 cd fulcrum
 python3 -m fulcrum serve
@@ -124,6 +139,7 @@ CLI 按 `--config`、`FULCRUM_CONFIG`、已有的 `./config.json`、`~/.fulcrum/
 | `python3 -m fulcrum setup [--runtime ...] [--workers N] [--workspace DIR]` | 交互式引导安装（`scripts/bootstrap.sh`），安装所选 CLI 并写入配置。 |
 | `python3 -m fulcrum doctor` | 检查本机配置、依赖与运行环境就绪状态。 |
 | `python3 -m fulcrum serve [--host 127.0.0.1] [--port 7788]` | 启动 Fulcrum 内核、Web 驾驶舱及已启用的消息渠道适配器。 |
+| `python3 -m fulcrum service install\|start\|stop\|restart\|status\|logs\|uninstall` | 管理开机自启的系统后台常驻服务（macOS `launchd` / Linux `systemd --user`，自动注入当前 `PATH` 与代理环境变量）。 |
 | `python3 -m fulcrum chat [-m <消息> \| <消息...> \| --prompt-file <path>] [--topic <slug>] [--channel <id>] [--seat <id>] [--attach \| --standalone] [--no-stream] [--history N] [--json]` | 交互式终端对话 REPL 或单次 CLI 提问（自动附着运行中的 `serve` HTTP+SSE 或离线拉起嵌入式单机内核，支持实时流式进度、0-Token 斜杠命令、`#N` 秒批与多 Leader 话题分片）。 |
 | `python3 -m fulcrum status [--json]` | 查看动态池并发预算、已注册 Agent CLI、活跃动态实例、委托进度、网关与待决事项。 |
 | `python3 -m fulcrum board [--json]` / `team [--json]` / `done [--json]` | 查看三层工作台实时态势板（`/board`）、`Leader → Worker` 归属层级树（`/team`）与今日自主闭环台账（`/done`）。 |

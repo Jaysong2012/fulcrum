@@ -581,3 +581,43 @@ button { font-family: inherit; }
 @media (max-width: 720px) {
   .workbench-kpi-bar { grid-template-columns: 1fr; }
 }
+
+/* Multi-Leader Chat Topic Bar & Ops View */
+.chat-topic-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 18px;
+  border-bottom: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.015);
+}
+.chat-topic-left, .chat-quick-cmds {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.ops-inline-form {
+  display: grid;
+  grid-template-columns: 1.2fr 1.2fr auto;
+  gap: 8px;
+  align-items: center;
+}
+.ops-inline-form input {
+  min-width: 0;
+  padding: 7px 10px;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  font: inherit;
+}
+.role-badge {
+  background: rgba(99, 102, 241, 0.18);
+  color: #c7d2fe;
+}
+@media (max-width: 720px) {
+  .ops-inline-form { grid-template-columns: 1fr; }
+}

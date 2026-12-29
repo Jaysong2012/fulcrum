@@ -8,6 +8,12 @@
     activeGoals: 0,
     settingsDirty: false,
     activeSeatId: "chief",
+    activeTopicSlug: "",
+    customTopics: [],
+    automations: [],
+    opsItems: [],
+    opsTopics: [],
+    opsBlackboard: "",
     preflight: { ready: true, missing: [], checks: [], settings: {} },
     fleet: { node_name: "", seats: [], agents: [], instances: [], leaders: [], profiles: {}, execution: {}, gateway: { pool: [] }, pending_decisions_count: 0 },
     agents: [],
@@ -34,6 +40,37 @@
   }
 
   const $ = (id) => document.getElementById(id);
+
+  function activeChatChannel() {
+    const base = "web:" + state.activeSeatId;
+    return state.activeTopicSlug ? `${base}:${state.activeTopicSlug}` : base;
+  }
+
+  function activeLeaderKeyLabel() {
+    return state.activeTopicSlug ? `owner:topic:${state.activeTopicSlug}` : "owner:main";
+  }
+
+  function renderChatTopicBar() {
+    const sel = $("chat-topic-select");
+    const pill = $("chat-leader-pill");
+    if (!sel) return;
+    const slugs = new Set(state.customTopics);
+    (state.leaders || []).forEach((l) => {
+      const lk = String(l.leader_key || "");
+      if (lk.startsWith("owner:topic:")) {
+        const s = lk.slice("owner:topic:".length).trim();
+        if (s) slugs.add(s);
+      }
+    });
+    if (state.activeTopicSlug) slugs.add(state.activeTopicSlug);
+    const ordered = [...slugs].sort();
+    sel.replaceChildren(
+      new Option("主控 (owner:main)", ""),
+      ...ordered.map((s) => new Option(`话题 · ${s}`, s))
+    );
+    sel.value = state.activeTopicSlug || "";
+    if (pill) pill.textContent = activeLeaderKeyLabel();
+  }
 
   function escapeHtml(str) {
     return String(str || "")
@@ -160,7 +197,10 @@
     if (state.view === "chat") {
       const seat = (state.fleet.seats || []).find((s) => s.id === state.activeSeatId);
       $("view-title").textContent = seat && seat.name !== "Personal Assistant" ? seat.name : "个人助理";
-      $("view-subtitle").textContent = seat?.state === "running" ? "处理中…" : "";
+      $("view-subtitle").textContent = seat?.state === "running"
+        ? `处理中… (${activeLeaderKeyLabel()})`
+        : (state.activeTopicSlug ? activeLeaderKeyLabel() : "");
+      renderChatTopicBar();
     } else if (state.view === "goals") {
       $("view-title").textContent = "执行记录";
       $("view-subtitle").textContent = "";
@@ -176,6 +216,9 @@
     } else if (state.view === "decisions") {
       $("view-title").textContent = "决策与授权";
       $("view-subtitle").textContent = "";
+    } else if (state.view === "ops") {
+      $("view-title").textContent = "自动化与黑板";
+      $("view-subtitle").textContent = "定时规则 · 四态事项 · Topic 协调锁";
     } else if (state.view === "audits") {
       $("view-title").textContent = "L1 自治审计";
       $("view-subtitle").textContent = "无需打扰用户的自治执行与安全拦截记录";
@@ -205,7 +248,7 @@
 
   function renderMessages() {
     const el = $("chat-messages");
-    const msgs = state.messagesBySeat[state.activeSeatId] || [];
+    const msgs = state.messagesBySeat[activeChatChannel()] || [];
     const nearEnd = el.scrollHeight - el.scrollTop - el.clientHeight < 70;
     if (!msgs.length) {
       if (!el.querySelector(".chat-empty")) el.innerHTML = '<p class="chat-empty">有什么需要我处理？</p>';
@@ -397,7 +440,7 @@
     if (!btn || btn.disabled) return;
     const id = btn.dataset.resolveId;
     const choice = btn.dataset.resolveChoice;
-    const message = (state.messagesBySeat[state.activeSeatId] || []).find(m => m.metadata?.decision_id === id);
+    const message = (state.messagesBySeat[activeChatChannel()] || []).find(m => m.metadata?.decision_id === id);
     const item = state.decisions.find(d => d.decision_id === id) || message?.decision;
     if (!item) return;
     let resolution = item.recommend;
@@ -823,6 +866,12 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
       const canStop = activeSet.has(st);
       const isRead = inst.exec_mode === "read";
       const modePill = `<span class="pill ${isRead ? "mode-badge-read" : "mode-badge-write"}">${isRead ? "读" : "写"}</span>`;
+      const roleTags = [];
+      if (inst.worker_role) roleTags.push(inst.worker_role);
+      if (inst.tier) roleTags.push(String(inst.tier).toUpperCase());
+      if (inst.cr_verdict) roleTags.push(inst.cr_verdict);
+      if (inst.architect_status) roleTags.push(inst.architect_status);
+      const rolePill = roleTags.length ? `<span class="pill role-badge">${escapeHtml(roleTags.join(" · "))}</span> ` : "";
       const ownerLk = inst.caller_leader_key || inst.leader_key || "";
       const metaParts = [
         `agent=${inst.agent_id || "?"}`,
@@ -835,7 +884,7 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
       return `
         <article class="card ${cls}" data-instance="${escapeHtml(inst.instance_id)}">
           <div class="card-title">
-            <span>${modePill} <code>${escapeHtml(inst.instance_id)}</code> · <strong>${escapeHtml(inst.title || inst.seat_name || inst.agent_id)}</strong></span>
+            <span>${modePill} ${rolePill}<code>${escapeHtml(inst.instance_id)}</code> · <strong>${escapeHtml(inst.title || inst.seat_name || inst.agent_id)}</strong></span>
             <span>
               ${inst.keep_open ? '<span class="pill" style="color:#fde68a;">keep_open</span> ' : ""}
               <span class="pill">${escapeHtml(instanceStates[st] || st)} (${escapeHtml(st)})</span>
@@ -1066,8 +1115,11 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
       defAgentEl.value = exec.default_agent || "claude";
     }
     $("set-max-concurrent").value = String(exec.max_concurrent_workers ?? 3);
+    if ($("set-max-write")) $("set-max-write").value = String(exec.max_write_workers ?? exec.max_concurrent_workers ?? 3);
+    if ($("set-max-leaders")) $("set-max-leaders").value = String(exec.max_active_leaders ?? 6);
     $("set-warm-sec").value = String(exec.idle_warm_sec ?? s.idle_warm_sec ?? 300);
     $("set-auto-release").checked = exec.auto_release !== false;
+    if ($("set-detached-workers")) $("set-detached-workers").checked = exec.detached_workers !== false;
     $("set-permission-mode").value = s.permission_mode || "full_auto";
     $("set-l3-guardrails").checked = s.l3_guardrails !== false;
     const chief = s.chief || {};
@@ -1159,23 +1211,117 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
   async function refreshChat(before = "") {
     const request = ++chatRequest;
     const seat = state.activeSeatId;
-    const qs = new URLSearchParams({seat_id: seat, source: "web", channel_id: "web:" + seat, limit: 100});
+    const ch = activeChatChannel();
+    const qs = new URLSearchParams({seat_id: seat, source: "web", channel_id: ch, limit: 100});
     if (before) qs.set("before", before);
     const res = await api("/api/messages?" + qs);
-    if (request !== chatRequest || seat !== state.activeSeatId) return;
-    const cached = before || state.olderPage ? [] : state.messagesBySeat[seat] || [];
+    if (request !== chatRequest || ch !== activeChatChannel()) return;
+    const cached = before || state.olderPage ? [] : state.messagesBySeat[ch] || [];
     const merged = new Map(cached.map(m => [m.message_id, m]));
     for (const m of res.messages) merged.set(m.message_id, m);
-    state.messagesBySeat[seat] = [...merged.values()].sort((a,b) => a.created_at - b.created_at).slice(-100);
+    state.messagesBySeat[ch] = [...merged.values()].sort((a,b) => a.created_at - b.created_at).slice(-100);
     state.olderPage = Boolean(before);
     $("chat-pages").classList.toggle("hidden", !res.has_more && !before);
     $("chat-older").classList.toggle("hidden", !res.has_more);
     $("chat-latest").classList.toggle("hidden", !before);
     if (state.view === "chat") renderMessages();
   }
-  $("chat-older").onclick = () => refreshChat(state.messagesBySeat[state.activeSeatId][0].message_id).catch(showChatError);
+  $("chat-older").onclick = () => {
+    const list = state.messagesBySeat[activeChatChannel()] || [];
+    if (list.length) refreshChat(list[0].message_id).catch(showChatError);
+  };
   $("chat-latest").onclick = () => refreshChat().catch(showChatError);
   function showChatError(err) { $("chat-status").textContent = err.message; }
+
+  const itemStatusLabels = {
+    in_progress: "进行中 (in_progress)",
+    waiting: "等待外部 (waiting)",
+    needs_you: "待你处理 (needs_you)",
+    done: "已完成 (done)",
+  };
+
+  function renderOps() {
+    const autoList = $("ops-automations-list");
+    const autoCount = $("ops-auto-count");
+    if (autoCount) autoCount.textContent = String(state.automations.length);
+    if (autoList) {
+      if (!state.automations.length) {
+        autoList.innerHTML = '<div class="muted">暂无自动化规则。可点击上方「新建自动化规则」或用 `fulcrum automation add` 创建。</div>';
+      } else {
+        autoList.innerHTML = state.automations.map((a) => `
+          <article class="card" data-auto-id="${escapeHtml(a.automation_id)}">
+            <div class="card-title">
+              <span><strong>${escapeHtml(a.name || a.automation_id)}</strong> · <code>${escapeHtml(a.trigger_type)}</code>${a.schedule_expr ? ` (<code>${escapeHtml(a.schedule_expr)}</code>)` : ""}</span>
+              <span class="pill">${a.enabled ? "已启用" : "已禁用"}</span>
+            </div>
+            ${a.precheck_cmd ? `<div class="muted" style="font-size:12px;">0-Token precheck: <code>${escapeHtml(a.precheck_cmd)}</code></div>` : ""}
+            <div class="goal-text" style="margin-block:4px;">${escapeHtml(String(a.prompt || "").slice(0, 220))}</div>
+            <div class="card-actions" style="margin-top:6px;">
+              <button type="button" class="btn-sm" data-auto-action="run">▶ 立即运行</button>
+              <button type="button" class="btn-sm btn-danger" data-auto-action="delete">🗑️ 删除</button>
+            </div>
+          </article>`).join("");
+      }
+    }
+
+    const itemsList = $("ops-items-list");
+    const itemsCount = $("ops-items-count");
+    if (itemsCount) itemsCount.textContent = String(state.opsItems.length);
+    if (itemsList) {
+      if (!state.opsItems.length) {
+        itemsList.innerHTML = '<div class="muted">暂无跟踪事项。</div>';
+      } else {
+        itemsList.innerHTML = state.opsItems.map((it) => {
+          const stOpts = ["in_progress", "waiting", "needs_you", "done"]
+            .map((k) => `<option value="${k}" ${it.status === k ? "selected" : ""}>${escapeHtml(itemStatusLabels[k])}</option>`)
+            .join("");
+          return `
+            <article class="card" data-item-id="${escapeHtml(it.item_id)}" data-item-ver="${Number(it.version || 1)}">
+              <div class="card-title">
+                <span><strong>${escapeHtml(it.title)}</strong> <code class="muted">${escapeHtml(it.item_id)}</code></span>
+                <select class="btn-sm" data-item-status="${escapeHtml(it.item_id)}">${stOpts}</select>
+              </div>
+              ${it.done_means ? `<div class="muted" style="font-size:12.5px;">验收标准：${escapeHtml(it.done_means)}</div>` : ""}
+            </article>`;
+        }).join("");
+      }
+    }
+
+    const topicsList = $("ops-topics-list");
+    const topicsCount = $("ops-topics-count");
+    const bbEl = $("ops-blackboard-text");
+    if (topicsCount) topicsCount.textContent = String(state.opsTopics.length);
+    if (bbEl) bbEl.textContent = state.opsBlackboard || "（公共黑板暂无近期完成摘要）";
+    if (topicsList) {
+      if (!state.opsTopics.length) {
+        topicsList.innerHTML = '<div class="muted">当前无活跃 Topic 锁或订阅。</div>';
+      } else {
+        topicsList.innerHTML = state.opsTopics.map((t) => `
+          <div class="card" style="padding:10px 12px;">
+            <div class="card-title" style="margin-bottom:4px;">
+              <span><code>${escapeHtml(t.topic_key)}</code></span>
+              <span class="pill">${escapeHtml(t.mode || "idle")}</span>
+            </div>
+            <div class="muted" style="font-size:12px;">
+              holder=${escapeHtml(t.holder_instance_id || "-")} · repo=${escapeHtml(t.repo || "-")} · branch=${escapeHtml(t.branch || "-")}
+            </div>
+          </div>`).join("");
+      }
+    }
+  }
+
+  async function refreshOps() {
+    const [aRes, iRes, tRes] = await Promise.all([
+      api("/api/automations").catch(() => ({ automations: [] })),
+      api("/api/items?limit=100").catch(() => ({ items: [] })),
+      api("/api/topics?limit=50").catch(() => ({ topics: [], blackboard: "" })),
+    ]);
+    state.automations = aRes.automations || [];
+    state.opsItems = iRes.items || [];
+    state.opsTopics = tRes.topics || [];
+    state.opsBlackboard = tRes.blackboard || "";
+    renderOps();
+  }
 
   async function selectView(viewName) {
     setMobileMenu(false);
@@ -1189,6 +1335,7 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
       await Promise.all([refreshAgents(false), refreshInstances(), refreshWorkbench()]);
     }
     if (viewName === "decisions") renderDecisions();
+    if (viewName === "ops") await refreshOps();
     if (viewName === "audits") renderAudits();
     if (viewName === "gateway") renderGateway(await api("/api/gateway?probe=0"));
     if (viewName === "setup") {
@@ -1289,14 +1436,15 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
         renderTelemetry();
       } else if (topic === "message.inbound" || topic === "message.outbound") {
         const sid = data.seat_id;
-        if (sid !== state.activeSeatId || data.channel_id !== "web:" + sid || (data.target_adapter || data.source) !== "web") return;
+        const ch = activeChatChannel();
+        if (sid !== state.activeSeatId || data.channel_id !== ch || (data.target_adapter || data.source) !== "web") return;
         if (state.olderPage) return;
-        if (!state.messagesBySeat[sid]) state.messagesBySeat[sid] = [];
+        if (!state.messagesBySeat[ch]) state.messagesBySeat[ch] = [];
         const normalized = Object.assign({ direction: topic === "message.inbound" ? "in" : "out" }, data);
-        if (!state.messagesBySeat[sid].some((m) => m.message_id === normalized.message_id)) {
-          state.messagesBySeat[sid].push(normalized);
-          if (state.messagesBySeat[sid].length > 100) {
-            state.messagesBySeat[sid].shift();
+        if (!state.messagesBySeat[ch].some((m) => m.message_id === normalized.message_id)) {
+          state.messagesBySeat[ch].push(normalized);
+          if (state.messagesBySeat[ch].length > 100) {
+            state.messagesBySeat[ch].shift();
             $("chat-pages").classList.remove("hidden");
             $("chat-older").classList.remove("hidden");
           }
@@ -1384,7 +1532,8 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
     $("chat-status").textContent = "发送中…";
     try {
       const text = draft.trim();
-      const messages = state.messagesBySeat[state.activeSeatId] || [];
+      const ch = activeChatChannel();
+      const messages = state.messagesBySeat[ch] || [];
       const pending = decisionForMessage(messages.at(-1));
       const solePending = messages.filter(m => decisionForMessage(m)?.status === "pending").length === 1;
       const explicit = !state.olderPage && pending?.status === "pending" && solePending && /^(同意|批准|采用建议|拒绝)[。！!]?$/.test(text);
@@ -1396,7 +1545,9 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
         $("cancel-reply").click();
         await loadOverview();
       } else {
-        const res = await api("/api/chat", { method: "POST", body: JSON.stringify({seat_id: state.activeSeatId, text}) });
+        const chatBody = { seat_id: state.activeSeatId, channel_id: ch, text };
+        if (state.activeTopicSlug) chatBody.topic_slug = state.activeTopicSlug;
+        const res = await api("/api/chat", { method: "POST", body: JSON.stringify(chatBody) });
         if (!res.ok) throw new Error(res.error || "发送失败");
       }
       if (input.value === draft) input.value = "";
@@ -1416,6 +1567,34 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
     }
   };
   $("chat-history").onclick = () => selectView("goals");
+  if ($("chat-topic-select")) {
+    $("chat-topic-select").onchange = async (e) => {
+      state.activeTopicSlug = e.target.value || "";
+      state.olderPage = false;
+      renderTopbar();
+      await refreshChat().catch(showChatError);
+    };
+  }
+  if ($("btn-new-topic")) {
+    $("btn-new-topic").onclick = async () => {
+      const raw = prompt("输入新话题标识（例如 auth-refactor、release-v2）：");
+      if (!raw) return;
+      const slug = raw.trim().replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
+      if (!slug) return;
+      if (!state.customTopics.includes(slug)) state.customTopics.push(slug);
+      state.activeTopicSlug = slug;
+      state.olderPage = false;
+      renderTopbar();
+      await refreshChat().catch(showChatError);
+    };
+  }
+  document.querySelectorAll("[data-quick-cmd]").forEach((btn) => {
+    btn.onclick = () => {
+      if (!state.preflight.ready || sending) return;
+      $("chat-input").value = btn.dataset.quickCmd;
+      $("chat-form").requestSubmit();
+    };
+  });
   $("btn-banner-fix").onclick = () => selectView("setup");
   function updateQuickKey() {
     const gw = state.preflight.settings.quick_gateway || {};
@@ -1609,6 +1788,61 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
     state.instanceFilter = e.target.value;
     renderInstances();
   };
+  function buildDispatchPayload() {
+    const rawChecks = $("disp-required-checks") ? $("disp-required-checks").value : "";
+    const requiredChecks = rawChecks
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    const rawDomains = $("disp-domains") ? $("disp-domains").value.trim() : "";
+    const domains = rawDomains ? rawDomains.split(",").map((s) => s.trim()).filter(Boolean) : [];
+    return {
+      agent: $("disp-agent").value,
+      profile: $("disp-profile").value,
+      worker_role: $("disp-worker-role") ? $("disp-worker-role").value : "",
+      tier: $("disp-tier") ? $("disp-tier").value : "",
+      cr_scope: $("disp-cr-scope") ? $("disp-cr-scope").value : "",
+      domains,
+      exec_mode: $("disp-exec-mode") ? $("disp-exec-mode").value : "",
+      topic_key: $("disp-topic-key") ? $("disp-topic-key").value.trim() : "",
+      required_checks: requiredChecks,
+      model: $("disp-model").value.trim(),
+      effort: $("disp-effort").value,
+      worktree: $("disp-worktree").value,
+      repo: $("disp-repo").value.trim(),
+      keep_open: $("disp-keep-open").checked,
+      title: $("disp-title").value.trim(),
+      prompt: $("disp-prompt").value.trim(),
+    };
+  }
+  if ($("btn-dispatch-preview")) {
+    $("btn-dispatch-preview").onclick = async () => {
+      const st = $("dispatch-status");
+      st.textContent = "正在生成 Prompt 预览…";
+      st.className = "form-status";
+      try {
+        const p = buildDispatchPayload();
+        const res = await api("/api/prompts/preview", { method: "POST", body: JSON.stringify(p) });
+        if (!res.ok) throw new Error(res.error || "预览失败");
+        const r = res.resolved || {};
+        const stats = res.stats || {};
+        const blocks = res.task_data_blocks || {};
+        $("instance-output-title").textContent = "角色分层 Prompt Dry-Run 预览";
+        $("instance-output-meta").textContent =
+          `role=${r.worker_role || "(base_only)"} · mode=${r.exec_mode || "-"} · tier=${r.tier || "-"} · perm=${r.effective_permission_mode || "-"} · strategy=${r.strategy || "-"} · ~${stats.approx_tokens || 0} tokens`;
+        const parts = [res.full_system_prompt || "(empty)"];
+        if (blocks.required_checks_block) parts.push("\n--- Required Checks Block ---\n" + blocks.required_checks_block);
+        if (blocks.review_task_data) parts.push("\n--- Review Task Data ---\n" + blocks.review_task_data);
+        $("instance-output-text").textContent = parts.join("\n");
+        $("instance-output-events").innerHTML = "";
+        $("instance-output-dialog").showModal();
+        st.textContent = "";
+      } catch (err) {
+        st.textContent = `❌ ${err.message}`;
+        st.className = "form-status err";
+      }
+    };
+  }
   $("dispatch-form").onsubmit = async (e) => {
     e.preventDefault();
     const st = $("dispatch-status");
@@ -1617,28 +1851,10 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
     st.textContent = "派发中…";
     st.className = "form-status";
     try {
-      const rawChecks = $("disp-required-checks") ? $("disp-required-checks").value : "";
-      const requiredChecks = rawChecks
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .filter(Boolean);
-      const payload = {
-        agent: $("disp-agent").value,
-        profile: $("disp-profile").value,
-        exec_mode: $("disp-exec-mode") ? $("disp-exec-mode").value : "",
-        topic_key: $("disp-topic-key") ? $("disp-topic-key").value.trim() : "",
-        required_checks: requiredChecks,
-        model: $("disp-model").value.trim(),
-        effort: $("disp-effort").value,
-        worktree: $("disp-worktree").value,
-        repo: $("disp-repo").value.trim(),
-        keep_open: $("disp-keep-open").checked,
-        title: $("disp-title").value.trim(),
-        prompt: $("disp-prompt").value.trim(),
-      };
+      const payload = buildDispatchPayload();
       const res = await api("/api/dispatch", { method: "POST", body: JSON.stringify(payload) });
       if (!res.ok) throw new Error(res.error || "派发失败");
-      st.textContent = `✅ 已派发实例 ${res.instance_id || res.holder_instance_id || ""} (${res.agent_id || ""} · ${res.exec_mode || ""} · ${res.mode})`;
+      st.textContent = `✅ 已派发实例 ${res.instance_id || res.holder_instance_id || ""} (${res.agent_id || ""} · ${res.worker_role || "base"} · ${res.exec_mode || ""} · ${res.mode})`;
       st.className = "form-status ok";
       $("disp-title").value = "";
       $("disp-prompt").value = "";
@@ -1652,6 +1868,112 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
       btn.disabled = false;
     }
   };
+  if ($("btn-ops-refresh")) {
+    $("btn-ops-refresh").onclick = () => refreshOps().catch(console.error);
+  }
+  if ($("auto-create-form")) {
+    $("auto-create-form").onsubmit = async (e) => {
+      e.preventDefault();
+      const st = $("auto-form-status");
+      st.textContent = "保存中…";
+      st.className = "form-status";
+      try {
+        await api("/api/automations", {
+          method: "POST",
+          body: JSON.stringify({
+            name: $("auto-name").value.trim(),
+            trigger_type: $("auto-trigger").value,
+            schedule_expr: $("auto-schedule").value.trim(),
+            webhook_secret_env: $("auto-secret-env") ? $("auto-secret-env").value.trim() : "",
+            precheck_cmd: $("auto-precheck").value.trim(),
+            prompt: $("auto-prompt").value.trim(),
+          }),
+        });
+        $("auto-name").value = "";
+        $("auto-schedule").value = "";
+        if ($("auto-secret-env")) $("auto-secret-env").value = "";
+        $("auto-precheck").value = "";
+        $("auto-prompt").value = "";
+        st.textContent = "✅ 已保存";
+        st.className = "form-status ok";
+        await refreshOps();
+      } catch (err) {
+        st.textContent = `❌ ${err.message}`;
+        st.className = "form-status err";
+      }
+    };
+  }
+  if ($("ops-automations-list")) {
+    $("ops-automations-list").onclick = async (e) => {
+      const btn = e.target.closest("[data-auto-action]");
+      if (!btn) return;
+      const card = btn.closest("[data-auto-id]");
+      if (!card) return;
+      const aid = card.dataset.autoId;
+      const fb = $("ops-auto-feedback");
+      fb.textContent = "";
+      try {
+        if (btn.dataset.autoAction === "run") {
+          const r = await api(`/api/automations/${encodeURIComponent(aid)}/run`, { method: "POST", body: "{}" });
+          fb.textContent = `✅ 已触发 ${aid}（状态：${r.run?.status || "ok"}）`;
+          fb.className = "form-status ok";
+        } else if (btn.dataset.autoAction === "delete") {
+          if (!confirm(`删除自动化规则 ${aid}？`)) return;
+          await api(`/api/automations/${encodeURIComponent(aid)}`, { method: "DELETE" });
+          fb.textContent = `🗑️ 已删除 ${aid}`;
+          fb.className = "form-status ok";
+        }
+        await refreshOps();
+      } catch (err) {
+        fb.textContent = `❌ ${err.message}`;
+        fb.className = "form-status err";
+      }
+    };
+  }
+  if ($("item-create-form")) {
+    $("item-create-form").onsubmit = async (e) => {
+      e.preventDefault();
+      const fb = $("ops-items-feedback");
+      fb.textContent = "";
+      try {
+        await api("/api/items", {
+          method: "POST",
+          body: JSON.stringify({
+            title: $("item-title").value.trim(),
+            done_means: $("item-done-means").value.trim(),
+            status: "in_progress",
+          }),
+        });
+        $("item-title").value = "";
+        $("item-done-means").value = "";
+        await refreshOps();
+      } catch (err) {
+        fb.textContent = `❌ ${err.message}`;
+        fb.className = "form-status err";
+      }
+    };
+  }
+  if ($("ops-items-list")) {
+    $("ops-items-list").onchange = async (e) => {
+      const sel = e.target.closest("[data-item-status]");
+      if (!sel) return;
+      const card = sel.closest("[data-item-id]");
+      if (!card) return;
+      const fb = $("ops-items-feedback");
+      fb.textContent = "";
+      try {
+        await api(`/api/items/${encodeURIComponent(card.dataset.itemId)}`, {
+          method: "POST",
+          body: JSON.stringify({ status: sel.value, expected_version: Number(card.dataset.itemVer || 1) }),
+        });
+        await refreshOps();
+      } catch (err) {
+        fb.textContent = `❌ ${err.message}`;
+        fb.className = "form-status err";
+        await refreshOps();
+      }
+    };
+  }
   $("instances-list").onclick = async (e) => {
     const btn = e.target.closest("[data-inst-action]");
     if (!btn || btn.disabled) return;
@@ -1736,12 +2058,19 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
           },
           agents: agentsCfg,
           profiles: profilesCfg,
-          execution: {
-            max_concurrent_workers: Number($("set-max-concurrent").value || 3),
-            default_agent: defaultAgent,
-            idle_warm_sec: Number($("set-warm-sec").value || 300),
-            auto_release: $("set-auto-release").checked,
-          },
+          execution: (() => {
+            const maxConc = Math.max(1, Number($("set-max-concurrent").value || 3));
+            const rawWrite = Number($("set-max-write") ? $("set-max-write").value || maxConc : maxConc);
+            return {
+              max_concurrent_workers: maxConc,
+              max_write_workers: Math.max(1, Math.min(maxConc, rawWrite)),
+              max_active_leaders: Math.max(1, Number($("set-max-leaders") ? $("set-max-leaders").value || 6 : 6)),
+              default_agent: defaultAgent,
+              idle_warm_sec: Number($("set-warm-sec").value || 300),
+              auto_release: $("set-auto-release").checked,
+              detached_workers: $("set-detached-workers") ? $("set-detached-workers").checked : true,
+            };
+          })(),
           workspace_root: $("set-workspace").value.trim(),
           create_workspace_dir: $("set-create-ws").checked,
         }),

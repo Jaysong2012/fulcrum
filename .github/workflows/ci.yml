@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+jobs:
+  test-and-package:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.12"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Verify Python bytecode compilation
+        run: python -m compileall -q fulcrum tests
+
+      - name: Run full unittest suite
+        run: python -m unittest discover -s tests -v
+
+      - name: Verify clean wheel/package install & bundled assets
+        run: |
+          python -m venv /tmp/fulcrum-pkg-venv
+          /tmp/fulcrum-pkg-venv/bin/pip install --no-deps .
+          cd /tmp
+          /tmp/fulcrum-pkg-venv/bin/fulcrum --version
+          /tmp/fulcrum-pkg-venv/bin/fulcrum --help >/dev/null
+          /tmp/fulcrum-pkg-venv/bin/fulcrum chat --help >/dev/null
+          /tmp/fulcrum-pkg-venv/bin/fulcrum service --help >/dev/null
+          /tmp/fulcrum-pkg-venv/bin/fulcrum prompts list >/dev/null
+          /tmp/fulcrum-pkg-venv/bin/python - <<'PYEOF'
+          import os, fulcrum
+          pkg_dir = os.path.dirname(os.path.abspath(fulcrum.__file__))
+          assert "site-packages" in pkg_dir, f"Expected site-packages install, got {pkg_dir}"
+          bs = os.path.join(pkg_dir, "bootstrap.sh")
+          assert os.path.isfile(bs) and not os.path.islink(bs), f"bootstrap.sh missing or broken symlink: {bs}"
+          idx = os.path.join(pkg_dir, "adapters", "web", "static", "index.html")
+          app = os.path.join(pkg_dir, "adapters", "web", "static", "app.js")
+          assert os.path.isfile(idx) and os.path.isfile(app), "Web static assets missing in installed package"
+          print("Package asset verification OK:", pkg_dir)
+          PYEOF

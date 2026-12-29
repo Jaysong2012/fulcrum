@@ -11,7 +11,7 @@ Fulcrum 是单工作站三层分立超级 Agent 工作台内核：**Layer 1 通�
 
 已有事实和用户标准足以决定时，助理直接办理；影响结果的取舍、核实后仍有的关键疑点、用户尚未接受的风险或保留的决定，交回用户拍板（支持 `goal` 委托级、`task` 任务级非阻塞 Gate 与 `tool` 原生工具授权三种 L2 Scope）。遇到明确禁令或 L3 护栏就停止该动作，禁止换工具、换 CLI 引擎或用签批绕过。
 
-Web 仅监听本机回环地址，提供 5 个视图（**助理对话**、**执行记录**、**动态实例**〔含三层概览条、Leader 分片与 `Leader → Worker` 归属树〕、**决策与授权**、**设置**）；手机通过微信扫码或飞书机器人绑定接入，仅接收已绑定负责人的文字私聊。完整状态机、协议与安全边界见 [助理内核设计与能力盘点](docs/ASSISTANT_KERNEL.zh-CN.md) 与 [架构设计](docs/ARCHITECTURE.md)。
+Web 仅监听本机回环地址，提供 6 个视图（**助理对话**〔含多 Leader 话题分片切换与 0-Token 快捷命令〕、**执行记录**、**动态实例**〔含三层概览条、Leader 分片与 `Leader → Worker` 归属树、角色分层 Prompt 派发与 Dry-Run 预览〕、**决策与授权**、**自动化与黑板**〔Cron/Webhook 自动化、四态事项、Topic 锁与公共黑板〕、**设置**）；手机通过微信扫码或飞书机器人绑定接入，仅接收已绑定负责人的文字私聊。仅支持 **macOS / Linux / Windows WSL2**（原生 Windows 启动会友好引导至 WSL2）。完整状态机、协议与安全边界见 [3 分钟上手指南](docs/QUICKSTART.zh-CN.md)、[助理内核设计与能力盘点](docs/ASSISTANT_KERNEL.zh-CN.md) 与 [架构设计](docs/ARCHITECTURE.md)。
 
 ## 从哪里改起
 
@@ -19,7 +19,7 @@ Fulcrum 仅依赖 Python 3.9+ 标准库即可编排本机异构 Agent CLI。Web 
 
 | 改动涉及 | 入口与约定 |
 | --- | --- |
-| CLI 与配置加载 | 子命令入口在 `fulcrum/cli.py`（`init` / `setup` / `doctor` / `serve` / `chat` / `status` / `board` / `team` / `done` / `leaders` / `prompts` / `todo` / `agents` / `worker` / `goal` / `dispatch` / `worktree` / `worktree-clean` / `decision` / `gateway` / `automation`）；交互式终端对话 REPL 与单次提问客户端/适配器在 `fulcrum/adapters/cli_chat.py`（自动附着运行中的 `serve` HTTP+SSE 或离线启动嵌入式单机内核）。配置 schema（含 `prompts.{roles,domains,tiers}`、`execution.max_write_workers` / `max_active_leaders` / `leader_idle_sec` / `leader_per_channel` / `detached_workers` / `worker_idle_timeout_sec` / `worker_max_wall_sec` / `multi_identity_enabled` / `waterline`）、环境变量展开、旧版 `fleet.workers` 无损迁移与 `0600` 持久化在 `fulcrum/config.py`，示例配置在 `config.example.json`。 |
+| CLI 与配置加载 | 子命令入口在 `fulcrum/cli.py`（`init` / `setup` / `doctor` / `serve` / `service` / `chat` / `status` / `board` / `team` / `done` / `leaders` / `prompts` / `todo` / `agents` / `worker` / `goal` / `dispatch` / `worktree` / `worktree-clean` / `decision` / `gateway` / `automation`）；后台常驻服务管理（macOS `launchd` / Linux `systemd --user`）在 `fulcrum/service_manager.py`；交互式终端对话 REPL 与单次提问客户端/适配器在 `fulcrum/adapters/cli_chat.py`（自动附着运行中的 `serve` HTTP+SSE 或离线启动嵌入式单机内核）。配置 schema（含 `prompts.{roles,domains,tiers}`、`execution.max_write_workers` / `max_active_leaders` / `leader_idle_sec` / `leader_per_channel` / `detached_workers` / `worker_idle_timeout_sec` / `worker_max_wall_sec` / `multi_identity_enabled` / `waterline`）、环境变量展开、旧版 `fleet.workers` 无损迁移与 `0600` 持久化在 `fulcrum/config.py`，示例配置在 `config.example.json`。 |
 | 配置变更与热更新 | `fulcrum/core/config_service.py` 统一掌管 Quick Setup、Web 设置表单、网关 CRUD 与自然语言配置写入，严格遵循 `_setup_lock -> _dispatch_lock -> gateway._lock` 锁序并拦截 `external_readonly` 写配置。`fulcrum/core/config_changes.py` 负责字段路径校验、脱敏与敏感变更 L2 审批协议。 |
 | Layer 2 多实例 LeaderPool 与路由 | `fulcrum/core/leader_pool.py` 实现多实例 `LeaderPool`（`max_active_leaders` 信号量、`leader_idle_sec` 温回收 + SQLite `--resume`、`<data_dir>/leaders/<slug>/handoff/HANDOFF_MEMO.md` 物理隔离）；`fulcrum/core/leader_routing.py` 实现分片路由（`owner:main` / `owner:topic:*` / `owner:ch:*` / `ext:*`）与同群公开脱敏滑窗 `GroupContextWindow`。 |
 | CLI 适配器 SPI 与注册表 | `fulcrum/core/cli_adapters/`：`base.py` 定义 `AgentCliAdapter`、`AgentCapabilities`、`LaunchSpec`/`LaunchPlan`/`TurnOutcome`；`registry.py` 实现线程安全 `AgentCliRegistry` 与并发探活；`claude.py`、`codex.py`、`gemini.py` 为内置适配器实现。接入新 CLI 只需实现 SPI 并注册。 |
@@ -58,8 +58,9 @@ python3 -m unittest discover -s tests -p 'test_interactive_ux.py' -v        # �
 python3 -m unittest discover -s tests -p 'test_topic_coordinator.py' -v     # 验证 SessionScope 隔离与 TopicCoordinator
 python3 -m unittest discover -s tests -p 'test_cli_chat.py' -v              # 验证 fulcrum chat REPL 与单次模式
 python3 -m unittest discover -s tests -p 'test_role_prompts.py' -v          # 验证按角色分层 Prompt、Tier 分级、领域微清单与 CR 硬熔断
+python3 -m unittest discover -s tests -p 'test_service_manager.py' -v      # 验证 launchd/systemd 后台常驻服务与打包规范
 python3 -m unittest discover -s tests -p 'test_review_regressions.py' -v    # 验证并发锁、stdio 权限与回归用例
-python3 -m unittest discover -s tests                                       # 运行全套测试（共 27 个测试模块）
+python3 -m unittest discover -s tests                                       # 运行全套测试（共 28 个测试模块）
 ```
 
 涉及真实子进程、跨渠道排队、多 CLI / 第三方自定义 CLI 或会话恢复时，参考 `tests/test_end_to_end_scenarios.py` 与 `tests/test_dynamic_dispatch.py`；它们使用临时目录与模拟 CLI 脚本验证真实进程交互，无需模型密钥即可运行。
