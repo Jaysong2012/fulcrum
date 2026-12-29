@@ -285,7 +285,7 @@ class AgentCliConfig:
 
 @dataclass
 class ExecutionConfig:
-    """Dynamic worker pool & multi-leader execution budget, detached runner, watchdog, waterline & multi-identity config."""
+    """Dynamic worker pool & multi-leader execution budget, model routing, verification, GC, projection & waterline config."""
 
     max_concurrent_workers: int = 3
     max_write_workers: int = 3
@@ -299,10 +299,17 @@ class ExecutionConfig:
     max_active_leaders: int = 6
     leader_idle_sec: int = 300
     leader_per_channel: bool = False
+    model_routing: Dict[str, Dict[str, str]] = field(default_factory=dict)
+    auto_check_presets: bool = False
+    check_fail_auto_l2: bool = True
+    triad_advisory: bool = True
+    projection_dir: str = ""
+    gc_worktree_max_age_hours: float = 72.0
+    gc_stream_max_age_days: float = 3.0
     waterline: TokenWaterlineConfig = field(default_factory=TokenWaterlineConfig)
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        out: Dict[str, Any] = {
             "max_concurrent_workers": self.max_concurrent_workers,
             "max_write_workers": self.max_write_workers,
             "default_agent": self.default_agent,
@@ -317,6 +324,51 @@ class ExecutionConfig:
             "leader_per_channel": self.leader_per_channel,
             "waterline": self.waterline.to_dict(),
         }
+        if self.model_routing:
+            out["model_routing"] = copy.deepcopy(self.model_routing)
+        if self.auto_check_presets:
+            out["auto_check_presets"] = True
+        if not self.check_fail_auto_l2:
+            out["check_fail_auto_l2"] = False
+        if not self.triad_advisory:
+            out["triad_advisory"] = False
+        if self.projection_dir:
+            out["projection_dir"] = self.projection_dir
+        if self.gc_worktree_max_age_hours != 72.0:
+            out["gc_worktree_max_age_hours"] = self.gc_worktree_max_age_hours
+        if self.gc_stream_max_age_days != 3.0:
+            out["gc_stream_max_age_days"] = self.gc_stream_max_age_days
+        return out
+
+
+def resolve_model_routing(
+    routing_map: Optional[Dict[str, Dict[str, str]]],
+    *,
+    worker_role: str = "",
+    tier: str = "",
+) -> Dict[str, str]:
+    """Resolves `(agent, model, effort)` overrides for `(worker_role, tier)` with specificity fallback."""
+    if not isinstance(routing_map, dict) or not routing_map:
+        return {}
+    role = str(worker_role or "").strip().lower()
+    t = str(tier or "").strip().lower()
+    candidates: List[str] = []
+    if role and t:
+        candidates.append(f"{role}:{t}")
+    if role:
+        candidates.append(role)
+    if t:
+        candidates.append(f"*:{t}")
+    candidates.append("*")
+    for key in candidates:
+        entry = routing_map.get(key)
+        if isinstance(entry, dict):
+            return {
+                k: str(entry.get(k) or "").strip()
+                for k in ("agent", "model", "effort")
+                if str(entry.get(k) or "").strip()
+            }
+    return {}
 
 
 @dataclass
@@ -869,6 +921,28 @@ def _parse_execution(
     raw_leader_idle = data.get("leader_idle_sec")
     leader_idle_sec = max(0, int(raw_leader_idle)) if raw_leader_idle is not None else 300
     leader_per_channel = bool(data.get("leader_per_channel", False))
+    raw_mr = data.get("model_routing")
+    model_routing: Dict[str, Dict[str, str]] = {}
+    if isinstance(raw_mr, dict):
+        for rk, rv in raw_mr.items():
+            key = str(rk or "").strip().lower()
+            if not key or not isinstance(rv, dict):
+                continue
+            cleaned: Dict[str, str] = {}
+            for fld in ("agent", "model", "effort"):
+                val = str(rv.get(fld) or "").strip()
+                if val:
+                    cleaned[fld] = normalize_agent_id(val) if fld == "agent" else (val.lower() if fld == "effort" else val)
+            if cleaned:
+                model_routing[key] = cleaned
+    auto_check_presets = bool(data.get("auto_check_presets", False))
+    check_fail_auto_l2 = bool(data.get("check_fail_auto_l2", True))
+    triad_advisory = bool(data.get("triad_advisory", True))
+    projection_dir = str(data.get("projection_dir") or "").strip()
+    raw_gc_wt = data.get("gc_worktree_max_age_hours")
+    gc_worktree_max_age_hours = max(1.0, float(raw_gc_wt)) if raw_gc_wt is not None else 72.0
+    raw_gc_st = data.get("gc_stream_max_age_days")
+    gc_stream_max_age_days = max(0.1, float(raw_gc_st)) if raw_gc_st is not None else 3.0
     waterline = TokenWaterlineConfig.from_dict(data.get("waterline"))
     return ExecutionConfig(
         max_concurrent_workers=max_workers,
@@ -883,6 +957,13 @@ def _parse_execution(
         max_active_leaders=max_active_leaders,
         leader_idle_sec=leader_idle_sec,
         leader_per_channel=leader_per_channel,
+        model_routing=model_routing,
+        auto_check_presets=auto_check_presets,
+        check_fail_auto_l2=check_fail_auto_l2,
+        triad_advisory=triad_advisory,
+        projection_dir=projection_dir,
+        gc_worktree_max_age_hours=gc_worktree_max_age_hours,
+        gc_stream_max_age_days=gc_stream_max_age_days,
         waterline=waterline,
     )
 

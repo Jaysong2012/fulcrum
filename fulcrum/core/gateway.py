@@ -29,6 +29,16 @@ from fulcrum.config import (
 from fulcrum.core.event_bus import EventBus
 from fulcrum.core.native_cli import native_environment
 from fulcrum.core.guardrails import collect_protected_paths, normalize_session_scope, write_claude_pretool_hook
+from fulcrum.core.sleep_gate import DarkWakeGateTracker
+
+FORBIDDEN_COOLDOWN_SEC = 1800
+MODEL_404_COOLDOWN_SEC = 1800
+DUAL_FAIL_BACKOFF_SCHEDULE = (15, 30, 60, 120, 300)
+
+_MODEL_NOT_FOUND_RE = re.compile(
+    r"(?:\b(?:404|not_found_error)\b.*\bmodel\b|\bmodel\b.*(?:\bnot found\b|does not exist|not supported|unavailable|404))",
+    re.I,
+)
 
 MANAGED_LLM_ENV_KEYS = (
     "CLAUDE_CODE_OAUTH_TOKEN",
@@ -130,12 +140,32 @@ def is_gateway_failover_error(
     return False, ""
 
 
+def is_model_not_found_error(
+    result_ev: Optional[Dict[str, Any]] = None,
+    stderr_text: str = "",
+) -> Tuple[bool, str]:
+    """Detects single-model HTTP 404 / unknown-model errors that should NOT poison the entire gateway."""
+    chunks: List[str] = []
+    if isinstance(result_ev, dict):
+        if result_ev.get("is_error"):
+            chunks.append(str(result_ev.get("result") or ""))
+            chunks.append(str(result_ev.get("error") or ""))
+    if stderr_text:
+        chunks.append(str(stderr_text)[-1200:])
+    combined = " ".join(c for c in chunks if c).strip()
+    if combined and _MODEL_NOT_FOUND_RE.search(combined):
+        return True, " ".join(combined.split())[:140]
+    return False, ""
+
+
 def compute_smart_cooldown_until(now_ts: float, default_sec: int, reason_text: str) -> float:
-    """For hourly quota walls, cools down directly to :00:15 of the next hour."""
+    """Computes smart cooldown: hourly quota walls align to :00:15, HTTP 403 uses long 30m cooldown."""
     low = str(reason_text or "").lower()
     if any(k in low for k in ("整点", "当前小时", "小时配额", "cost-quota", "hourly")):
         next_hour_ts = ((int(now_ts) // 3600) + 1) * 3600 + 15
         return float(max(now_ts + 120, next_hour_ts))
+    if re.search(r"\b(?:http[/ 1.2]*403|status[: =]+403|forbidden|permission_error)\b", low):
+        return float(now_ts + max(default_sec, FORBIDDEN_COOLDOWN_SEC))
     return float(now_ts + default_sec)
 
 
@@ -217,6 +247,39 @@ class GatewayManager:
         self._lock = threading.RLock()
         self._state_path = os.path.join(config.data_dir, "gateway_state.json")
         self._state = self._load_state()
+        self.sleep_gate = DarkWakeGateTracker()
+        self._all_down_streak = 0
+
+    def report_model_not_found(self, gateway_id: str, model: str, *, cooldown_sec: int = MODEL_404_COOLDOWN_SEC) -> None:
+        """Isolates a single 404 model on `gateway_id` without putting the entire gateway into cooldown."""
+        gid = str(gateway_id or "").strip().lower()
+        mod = str(model or "").strip()
+        if not gid or not mod:
+            return
+        until = time.time() + max(60, int(cooldown_sec))
+        with self._lock:
+            m_cd: Dict[str, float] = self._state.setdefault("model_cooldowns", {})
+            m_cd[f"{gid}:{mod}"] = max(float(m_cd.get(f"{gid}:{mod}") or 0.0), until)
+            self._save_state_locked()
+
+    def is_model_cooled_down(self, gateway_id: str, model: str) -> bool:
+        gid = str(gateway_id or "").strip().lower()
+        mod = str(model or "").strip()
+        if not gid or not mod:
+            return False
+        with self._lock:
+            until = float((self._state.get("model_cooldowns") or {}).get(f"{gid}:{mod}") or 0.0)
+        return time.time() < until
+
+    def next_all_down_backoff_sec(self, *, reset: bool = False) -> int:
+        """Returns progressive backoff seconds (15 -> 30 -> 60 -> 120 -> 300) when all gateways are failing."""
+        with self._lock:
+            if reset:
+                self._all_down_streak = 0
+                return 0
+            idx = min(self._all_down_streak, len(DUAL_FAIL_BACKOFF_SCHEDULE) - 1)
+            self._all_down_streak += 1
+            return int(DUAL_FAIL_BACKOFF_SCHEDULE[idx])
 
     def _load_state(self) -> Dict[str, Any]:
         default_active = self.config.gateway_pool[0].id if self.config.gateway_pool else "primary"
@@ -352,6 +415,13 @@ class GatewayManager:
             return fb.id, fb, False
 
         now = time.time()
+        # Suppress false gateway cooldowns when a transient network error hits right after host sleep/wake.
+        low_reason = str(reason or "").lower()
+        is_transient_net = any(k in low_reason for k in ("econnrefused", "etimedout", "enotfound", "econnreset", "socket hang up", "fetch failed", "connection error"))
+        if is_transient_net and self.sleep_gate.recently_woke(window_sec=45.0):
+            cur = self.config.gateways.get(failed_id) or pool[0]
+            return cur.id, cur, False
+
         with self._lock:
             mode = str(self._state.get("mode") or "auto")
             pinned_id = self._pinned_id(mode)

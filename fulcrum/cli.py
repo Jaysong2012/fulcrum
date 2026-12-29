@@ -1607,6 +1607,113 @@ def cmd_chat(args: argparse.Namespace) -> int:
         session.close()
 
 
+def cmd_gc(args: argparse.Namespace) -> int:
+    from fulcrum.core.artifact_gc import gc_stale_artifacts, gc_stale_worktrees
+
+    cfg = load_config(args.config)
+    do_wt = bool(args.worktrees) or (not args.worktrees and not args.artifacts)
+    do_art = bool(args.artifacts) or (not args.worktrees and not args.artifacts)
+    payload = {"worktrees": do_wt, "artifacts": do_art, "dry_run": bool(args.dry_run)}
+    res = _api_request(cfg, "POST", "/api/gc", payload)
+    if res is None:
+        store = StateStore(cfg.db_path)
+        try:
+            res = {"ok": True, "dry_run": bool(args.dry_run)}
+            if do_wt:
+                res["worktrees"] = gc_stale_worktrees(
+                    cfg.worktrees_root,
+                    store=store,
+                    max_age_hours=float(args.worktree_max_age_hours or cfg.execution.gc_worktree_max_age_hours),
+                    dry_run=bool(args.dry_run),
+                )
+            if do_art:
+                res["artifacts"] = gc_stale_artifacts(
+                    cfg.data_dir,
+                    store=store,
+                    stream_max_age_days=float(args.stream_max_age_days or cfg.execution.gc_stream_max_age_days),
+                    dry_run=bool(args.dry_run),
+                )
+        finally:
+            store.close()
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        tag = "[DRY-RUN] " if res.get("dry_run") else ""
+        wt = res.get("worktrees")
+        art = res.get("artifacts")
+        if wt is not None:
+            print(f"{tag}Worktrees GC: scanned={wt['scanned']} · removed={len(wt['removed'])} · skipped={len(wt['skipped'])}")
+        if art is not None:
+            print(f"{tag}Artifacts GC: removed={art['removed_count']} · freed={art['freed_bytes']} bytes")
+    return 0
+
+
+def cmd_waves(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    if args.waves_cmd == "list":
+        qs = urllib.parse.urlencode(
+            {
+                "include_done": "1" if args.all else "0",
+                **({"project_id": args.project} if args.project else {}),
+            }
+        )
+        live = _api_request(cfg, "GET", f"/api/waves?{qs}")
+        if live is not None:
+            waves = live.get("waves") or []
+        else:
+            store = StateStore(cfg.db_path)
+            try:
+                waves = store.list_project_waves(project_id=args.project or None, include_done=bool(args.all))
+            finally:
+                store.close()
+        if args.json:
+            print(json.dumps({"waves": waves}, ensure_ascii=False, indent=2))
+            return 0
+        if not waves:
+            print("No project waves found.")
+            return 0
+        for w in waves:
+            print(f"[{w['project_id']}/{w['wave_id']}] ({w['status']}) repo={w['repo'] or '-'} — {w['title']}")
+        return 0
+
+    if args.waves_cmd == "upsert":
+        body = {
+            "project_id": args.project,
+            "wave_id": args.wave,
+            "repo": args.repo,
+            "title": args.title,
+            "status": args.status,
+            "branch": args.branch,
+            "pr_url": args.pr_url,
+            "note": args.note,
+        }
+        live = _api_request(cfg, "POST", "/api/waves", body)
+        if live is None:
+            store = StateStore(cfg.db_path)
+            try:
+                wave = store.upsert_project_wave(**body)
+            finally:
+                store.close()
+            live = {"ok": True, "wave": wave}
+        print(json.dumps(live, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.waves_cmd == "done":
+        body = {"project_id": args.project, "wave_id": args.wave, "repo": args.repo, "note": args.note}
+        live = _api_request(cfg, "POST", "/api/waves/done", body)
+        if live is None:
+            store = StateStore(cfg.db_path)
+            try:
+                updated = store.mark_project_wave_done(args.project, args.wave, repo=(args.repo or None), note=args.note)
+            finally:
+                store.close()
+            live = {"ok": True, "updated": updated}
+        print(json.dumps(live, ensure_ascii=False))
+        return 0
+
+    return 1
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     pf = run_preflight_checks(cfg)
@@ -1910,6 +2017,41 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_doc = sub.add_parser("doctor", help="Check local environment readiness")
     p_doc.set_defaults(func=cmd_doctor)
+
+    p_gc = sub.add_parser("gc", help="Run 5-gate stale worktree GC and tiered run-artifact GC")
+    p_gc.add_argument("--dry-run", action="store_true", help="Report candidates without deleting files")
+    p_gc.add_argument("--worktrees", action="store_true", help="Only run stale Git worktree GC")
+    p_gc.add_argument("--artifacts", action="store_true", help="Only run tiered run-artifact GC")
+    p_gc.add_argument("--worktree-max-age-hours", type=float, default=None)
+    p_gc.add_argument("--stream-max-age-days", type=float, default=None)
+    p_gc.add_argument("--json", action="store_true")
+    p_gc.set_defaults(func=cmd_gc)
+
+    p_waves = sub.add_parser("waves", help="Manage multi-repo project wave ledgers (/waves)")
+    wvsub = p_waves.add_subparsers(dest="waves_cmd", required=True)
+    p_wv_list = wvsub.add_parser("list", help="List project waves")
+    p_wv_list.add_argument("--project", default="")
+    p_wv_list.add_argument("--all", action="store_true", help="Include completed/cancelled waves")
+    p_wv_list.add_argument("--json", action="store_true")
+    p_wv_list.set_defaults(func=cmd_waves)
+
+    p_wv_up = wvsub.add_parser("upsert", help="Create or update a project wave entry")
+    p_wv_up.add_argument("--project", required=True)
+    p_wv_up.add_argument("--wave", required=True)
+    p_wv_up.add_argument("--repo", default="")
+    p_wv_up.add_argument("--title", default="")
+    p_wv_up.add_argument("--status", default="in_progress", choices=["planned", "in_progress", "blocked", "done", "cancelled"])
+    p_wv_up.add_argument("--branch", default="")
+    p_wv_up.add_argument("--pr-url", default="")
+    p_wv_up.add_argument("--note", default="")
+    p_wv_up.set_defaults(func=cmd_waves)
+
+    p_wv_done = wvsub.add_parser("done", help="Mark a project wave as done")
+    p_wv_done.add_argument("--project", required=True)
+    p_wv_done.add_argument("--wave", required=True)
+    p_wv_done.add_argument("--repo", default="")
+    p_wv_done.add_argument("--note", default="")
+    p_wv_done.set_defaults(func=cmd_waves)
 
     p_svc = sub.add_parser("service", help="Manage OS-native background daemon (macOS launchd / Linux systemd --user)")
     ssub = p_svc.add_subparsers(dest="service_cmd", required=True)

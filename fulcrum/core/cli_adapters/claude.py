@@ -316,14 +316,24 @@ class ClaudeCodeAdapter(AgentCliAdapter):
 
         if etype == "system":
             sid = str(ev.get("session_id") or "")
+            subtype = str(ev.get("subtype") or "system")
+            detail: Dict[str, Any] = {"session_id": sid, "raw_event": ev}
+            if subtype == "compact_boundary":
+                from fulcrum.core.session_guard import extract_compact_boundary_post_tokens
+
+                post_tok = extract_compact_boundary_post_tokens(ev)
+                if post_tok is not None:
+                    detail["compact_boundary"] = True
+                    detail["post_tokens"] = post_tok
+                    detail["usage"] = {"ctx_tokens": post_tok, "input_tokens": post_tok, "estimated": False}
             events.append(
                 StreamEvent(
                     seat_id=seat_id,
                     seat_name=seat_name,
                     task_id=task_id,
                     kind="system",
-                    summary=str(ev.get("subtype") or "system")[:180],
-                    detail={"session_id": sid, "raw_event": ev},
+                    summary=subtype[:180],
+                    detail=detail,
                 )
             )
             return events

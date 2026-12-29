@@ -432,6 +432,28 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                 return
             self._send_json(k.describe_prompts(session_scope=req_scope))
             return
+        if path == "/api/waves":
+            include_done = (qs.get("include_done") or ["0"])[0].lower() in ("1", "true", "yes")
+            project_id = (qs.get("project_id") or [""])[0].strip() or None
+            status = (qs.get("status") or [""])[0].strip() or None
+            try:
+                limit = min(200, max(1, int((qs.get("limit") or ["50"])[0])))
+            except ValueError:
+                self._send_json({"error": "Invalid limit"}, HTTPStatus.BAD_REQUEST)
+                return
+            self._send_json({"waves": k.store.list_project_waves(project_id=project_id, status=status, include_done=include_done, limit=limit)})
+            return
+        if path == "/api/events/timeline":
+            try:
+                limit = min(200, max(1, int((qs.get("limit") or ["30"])[0])))
+            except ValueError:
+                self._send_json({"error": "Invalid limit"}, HTTPStatus.BAD_REQUEST)
+                return
+            self._send_json({"events": k.store.list_team_events(limit=limit)})
+            return
+        if path == "/api/activity":
+            self._send_json(k.pool_activity_summary())
+            return
 
         self._send_json({"error": "not_found"}, HTTPStatus.NOT_FOUND)
 
@@ -1077,6 +1099,39 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                     note=body["note"] if "note" in body else None,
                 )
                 self._send_json({"ok": True, "item": updated})
+                return
+
+            if path == "/api/waves":
+                wave = k.store.upsert_project_wave(
+                    project_id=str(body.get("project_id") or ""),
+                    wave_id=str(body.get("wave_id") or ""),
+                    repo=str(body.get("repo") or ""),
+                    title=str(body.get("title") or ""),
+                    status=str(body.get("status") or "in_progress"),
+                    branch=str(body.get("branch") or ""),
+                    pr_url=str(body.get("pr_url") or ""),
+                    note=str(body.get("note") or ""),
+                )
+                self._send_json({"ok": True, "wave": wave}, HTTPStatus.CREATED)
+                return
+
+            if path == "/api/waves/done":
+                updated = k.store.mark_project_wave_done(
+                    str(body.get("project_id") or ""),
+                    str(body.get("wave_id") or ""),
+                    repo=(str(body.get("repo") or "") if body.get("repo") else None),
+                    note=str(body.get("note") or ""),
+                )
+                self._send_json({"ok": True, "updated": updated})
+                return
+
+            if path == "/api/gc":
+                res = k.run_gc(
+                    worktrees=bool(body.get("worktrees", True)),
+                    artifacts=bool(body.get("artifacts", True)),
+                    dry_run=bool(body.get("dry_run", False)),
+                )
+                self._send_json(res)
                 return
 
             self._send_json({"error": "not_found"}, HTTPStatus.NOT_FOUND)
