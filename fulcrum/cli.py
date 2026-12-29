@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
-import fcntl
 import json
 import os
 import shutil
@@ -16,8 +15,22 @@ import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional
 
+if sys.platform == "win32":
+    raise SystemExit(
+        "Fulcrum 暂不支持原生 Windows（缺少 POSIX fcntl 与进程组信号支持）。\n"
+        "请在 macOS、Linux 或 Windows WSL2 (Ubuntu/Debian) 中安装运行。"
+    )
+
+import fcntl
+
 from fulcrum import __version__
 from fulcrum.service_account import enter_service_account
+from fulcrum.service_manager import (
+    control_service,
+    install_service,
+    read_service_logs,
+    service_status,
+)
 from fulcrum.adapters.cli_chat import ChatSession, DaemonChatTransport, ensure_standalone_config
 from fulcrum.adapters.web import WebCockpitAdapter
 from fulcrum.adapters.feishu import FeishuAdapter
@@ -1422,7 +1435,91 @@ def cmd_setup(args: argparse.Namespace) -> int:
         cmd.append("--skip-install")
     if args.non_interactive:
         cmd.append("--non-interactive")
+    if getattr(args, "install_service", False):
+        cmd.append("--install-service")
     return subprocess.call(cmd, env={**os.environ, "FULCRUM_BOOTSTRAP_PYTHON": sys.executable})
+
+
+def cmd_service(args: argparse.Namespace) -> int:
+    import subprocess
+
+    action = args.service_cmd
+    name = getattr(args, "name", "") or ""
+    try:
+        if action == "install":
+            if args.host is not None:
+                args.host = local_web_host(args.host)
+            target_cfg = resolve_config_path(args.config)
+            if not os.path.exists(target_cfg):
+                init_config_file(target_cfg, force=False, with_token=False)
+                print(f"Initialized local config at {target_cfg} (mode 0600)")
+            cfg = load_config(target_cfg)
+            res = install_service(
+                cfg,
+                host=args.host,
+                port=args.port,
+                start_now=not bool(args.no_start),
+                name=name,
+            )
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                print(f"✅ 已安装 Fulcrum 后台服务（{res['manager']}: `{res['label']}`）")
+                print(f"   Unit   : {res['unit_path']}")
+                print(f"   Config : {res['config_path']}")
+                print(f"   Logs   : {res['stdout_log']}")
+                if res["started"]:
+                    host = local_web_host(args.host or cfg.web_adapter.get("host") or "127.0.0.1")
+                    uhost = f"[{host}]" if ":" in host else host
+                    port = int(args.port or cfg.web_adapter.get("port") or 7788)
+                    print(f"   Web UI : http://{uhost}:{port}")
+                else:
+                    print("   Status : 已安装（未启动，可运行 `fulcrum service start`）")
+            return 0
+
+        if action in ("start", "stop", "restart", "uninstall"):
+            res = control_service(action, name=name)
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                verb = {"start": "已启动", "stop": "已停止", "restart": "已重启", "uninstall": "已卸载"}[action]
+                print(f"✅ {verb} Fulcrum 后台服务（{res['manager']}: `{res['label']}`）。")
+            return 0
+
+        if action == "status":
+            cfg = load_config(args.config)
+            res = service_status(cfg, name=name)
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                icon = "🟢" if res["running"] else ("🟡" if res["installed"] else "⚪")
+                pid_part = f" · PID={res['pid']}" if res["pid"] else ""
+                print(f"{icon} Fulcrum Service (`{res['label']}` via {res['manager']}): {res['state']}{pid_part}")
+                print(f"   Unit   : {res['unit_path']} ({'installed' if res['installed'] else 'not installed'})")
+                print(f"   Stdout : {res['stdout_log']}")
+                print(f"   Stderr : {res['stderr_log']}")
+            return 0 if res["running"] or not res["installed"] else 1
+
+        if action == "logs":
+            cfg = load_config(args.config)
+            if args.follow:
+                info = read_service_logs(cfg, name=name, lines=args.lines, stderr=bool(args.stderr))
+                path = info["path"]
+                if not info["exists"]:
+                    print(f"日志文件尚未生成：{path}", file=sys.stderr)
+                    return 1
+                return subprocess.call(["tail", "-n", str(max(1, int(args.lines))), "-f", path])
+            res = read_service_logs(cfg, name=name, lines=args.lines, stderr=bool(args.stderr))
+            if not res["exists"]:
+                print(f"日志文件尚未生成：{res['path']}", file=sys.stderr)
+                return 1
+            sys.stdout.write(res["content"])
+            sys.stdout.flush()
+            return 0
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    return 1
 
 
 def _resolve_chat_prompt(args: argparse.Namespace) -> Optional[str]:
@@ -1814,12 +1911,43 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc = sub.add_parser("doctor", help="Check local environment readiness")
     p_doc.set_defaults(func=cmd_doctor)
 
-    p_setup = sub.add_parser("setup", help="Interactive bootstrap wizard (install Claude Code/Codex, workers 0-8, gateways)")
-    p_setup.add_argument("--runtime", choices=["claude", "codex", "both", "skip"], default=None)
-    p_setup.add_argument("--workers", type=int, default=None, help="0 (Solo Chief) to 8 workers")
+    p_svc = sub.add_parser("service", help="Manage OS-native background daemon (macOS launchd / Linux systemd --user)")
+    ssub = p_svc.add_subparsers(dest="service_cmd", required=True)
+
+    p_sinst = ssub.add_parser("install", help="Install and start Fulcrum as a login background service")
+    p_sinst.add_argument("--host", default=None, help="Local Web listener override (loopback only)")
+    p_sinst.add_argument("--port", type=int, default=None, help="Local Web port override")
+    p_sinst.add_argument("--no-start", action="store_true", help="Write service definition without starting immediately")
+    p_sinst.add_argument("--name", default="", help="Optional instance suffix for multiple isolated services")
+    p_sinst.add_argument("--json", action="store_true")
+    p_sinst.set_defaults(func=cmd_service)
+
+    for s_action, s_help in (
+        ("start", "Start the installed Fulcrum background service"),
+        ("stop", "Stop the running Fulcrum background service"),
+        ("restart", "Restart the Fulcrum background service"),
+        ("uninstall", "Stop and remove the Fulcrum background service definition"),
+        ("status", "Show status, PID, unit path, and log files of the background service"),
+    ):
+        p_sa = ssub.add_parser(s_action, help=s_help)
+        p_sa.add_argument("--name", default="", help="Optional instance suffix")
+        p_sa.add_argument("--json", action="store_true")
+        p_sa.set_defaults(func=cmd_service)
+
+    p_slogs = ssub.add_parser("logs", help="View stdout/stderr logs of the background service")
+    p_slogs.add_argument("--lines", "-n", type=int, default=80, help="Number of trailing lines to show (default: 80)")
+    p_slogs.add_argument("--stderr", action="store_true", help="Show stderr log instead of stdout log")
+    p_slogs.add_argument("--follow", "-f", action="store_true", help="Follow log output continuously")
+    p_slogs.add_argument("--name", default="", help="Optional instance suffix")
+    p_slogs.set_defaults(func=cmd_service)
+
+    p_setup = sub.add_parser("setup", help="Interactive bootstrap wizard (install Claude Code/Codex/Gemini, pool, gateways, service)")
+    p_setup.add_argument("--runtime", choices=["claude", "codex", "gemini", "both", "all", "skip"], default=None)
+    p_setup.add_argument("--workers", type=int, default=None, help="0 (Solo Chief) to 8 max concurrent workers")
     p_setup.add_argument("--workspace", default=None)
     p_setup.add_argument("--skip-install", action="store_true")
     p_setup.add_argument("--non-interactive", action="store_true")
+    p_setup.add_argument("--install-service", action="store_true", help="Install OS background service after bootstrap")
     p_setup.set_defaults(func=cmd_setup)
 
     return p

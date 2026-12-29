@@ -12,14 +12,29 @@ Pair a private WeChat or Feishu conversation to delegate work, answer decisions 
 
 [![MIT license](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-blue.svg)](pyproject.toml)
+[![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Linux%20%7C%20WSL2-brightgreen.svg)](docs/QUICKSTART.zh-CN.md)
 
-## Quick start
+## Quick start ([3-Minute Chinese Quickstart](docs/QUICKSTART.zh-CN.md))
 
-From a source checkout on macOS or Linux, Python 3.9+ is enough to open the cockpit. Use the commands below as an ordinary user. For a first installation as Linux root, see **Server account** below. Fulcrum uses the Python standard library and serves its own HTML, CSS and JavaScript without a frontend build step.
+> **Supported Platforms:** **macOS**, **Linux**, and **Windows WSL2** (native Windows is not supported). Fulcrum relies only on the Python 3.9+ standard library and serves its Web Cockpit and terminal `fulcrum chat` without any frontend build step.
+
+### Option A: Install & run as an always-on background service (recommended)
 
 ```sh
-mkdir -p ~/workspace
-cd ~/workspace
+# Install via pipx (use "fulcrum-os[all] @ git+..." to include optional WeChat/Feishu adapters)
+pipx install "git+https://github.com/Jaysong2012/fulcrum.git"
+
+# Install and start OS-native login daemon (macOS launchd / Linux systemd --user)
+fulcrum service install
+
+# Chat anytime from your terminal (auto-attaches to the running service)
+fulcrum chat
+```
+
+### Option B: Run directly from a source checkout
+
+```sh
+mkdir -p ~/workspace && cd ~/workspace
 git clone https://github.com/Jaysong2012/fulcrum.git
 cd fulcrum
 python3 -m fulcrum serve
@@ -124,6 +139,7 @@ With Python 3.9+ from the repository root (or after `python3 -m pip install -e .
 | `python3 -m fulcrum setup [--runtime ...] [--workers N] [--workspace DIR]` | Interactive bootstrap wizard (`scripts/bootstrap.sh`) to install CLIs and initialize config. |
 | `python3 -m fulcrum doctor` | Run environment and configuration readiness self-checks. |
 | `python3 -m fulcrum serve [--host 127.0.0.1] [--port 7788]` | Start Fulcrum Kernel, Web Cockpit, and enabled ChannelAdapters. |
+| `python3 -m fulcrum service install\|start\|stop\|restart\|status\|logs\|uninstall` | Manage OS-native background daemon (macOS `launchd` / Linux `systemd --user`) with captured `PATH` and proxy env. |
 | `python3 -m fulcrum chat [-m <text> \| <text...> \| --prompt-file <path>] [--topic <slug>] [--channel <id>] [--seat <id>] [--attach \| --standalone] [--no-stream] [--history N] [--json]` | Interactive terminal REPL or single-shot CLI chat with Fulcrum Leaders (auto-attaches to running `serve` via HTTP+SSE or runs an embedded standalone kernel; supports live tool telemetry, 0-token commands, `#N` sign-offs, and topic shards). |
 | `python3 -m fulcrum status [--json]` | Show live pool budget, registered Agent CLIs, active dynamic instances, goals, gateways and pending L2 items. |
 | `python3 -m fulcrum board [--json]` / `team [--json]` / `done [--json]` | Show the 3-layer real-time workbench board (`/board`), `Leader → Worker` ownership tree (`/team`), or today's autonomous closure ledger (`/done`). |

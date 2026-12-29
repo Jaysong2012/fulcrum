@@ -4,17 +4,19 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fulcrum-os"
-version = "0.4.0"
-description = "Fulcrum — An agent kernel for a personal assistant that manages delegated work using local coding CLIs and pluggable communication channels."
+version = "0.5.0"
+description = "Fulcrum — A 3-layer personal Super Agent Workbench kernel orchestrating local coding CLIs (Claude Code, Codex, Gemini) across Web, Terminal CLI, WeChat, and Feishu."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.9"
 authors = [{ name = "jaysong2012", email = "740596967@qq.com" }]
-keywords = ["ai", "agent", "multi-agent", "claude-code", "orchestrator", "cockpit", "kernel"]
+keywords = ["ai", "agent", "multi-agent", "claude-code", "codex", "gemini", "orchestrator", "cockpit", "workbench"]
 classifiers = [
-  "Development Status :: 3 - Alpha",
+  "Development Status :: 4 - Beta",
   "Intended Audience :: Developers",
   "License :: OSI Approved :: MIT License",
+  "Operating System :: MacOS",
+  "Operating System :: POSIX :: Linux",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3.9",
   "Programming Language :: Python :: 3.10",
@@ -26,6 +28,12 @@ dependencies = []
 [project.optional-dependencies]
 wechat = ["qrcode>=7.4,<9"]
 feishu = ["lark-oapi>=1.4,<2", "qrcode>=7.4,<9"]
+all = ["qrcode>=7.4,<9", "lark-oapi>=1.4,<2"]
+
+[project.urls]
+Homepage = "https://github.com/Jaysong2012/fulcrum"
+Repository = "https://github.com/Jaysong2012/fulcrum"
+Issues = "https://github.com/Jaysong2012/fulcrum/issues"
 
 [project.scripts]
 fulcrum = "fulcrum.cli:main"
