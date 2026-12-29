@@ -16,8 +16,9 @@ import uuid
 from typing import Any, Deque, Dict, List, Optional, Sequence, Tuple
 
 from fulcrum.adapters.base import ChannelAdapter, ChannelDelivery
-from fulcrum.config import AgentSeatConfig, FulcrumConfig, legacy_provider_name, normalize_agent_id
+from fulcrum.config import AgentSeatConfig, FulcrumConfig, legacy_provider_name, normalize_agent_id, resolve_model_routing
 from fulcrum.core import commands as _commands
+from fulcrum.core.artifact_gc import gc_stale_artifacts, gc_stale_worktrees
 from fulcrum.core.automations import AutomationEngine
 from fulcrum.core.config_changes import PROTOCOL, config_document, public_value
 from fulcrum.core.config_service import ConfigService
@@ -51,6 +52,7 @@ from fulcrum.core.role_prompts import (
     format_review_task_data_block,
     normalize_domains,
     normalize_tier,
+    normalize_triad_stem,
     parse_architect_status,
     parse_cr_verdict,
     preview_role_prompt,
@@ -84,14 +86,17 @@ from fulcrum.core.types import (
     SessionRecord,
     StreamEvent,
 )
+from fulcrum.core.projection import WorkspaceProjector, collect_pool_activity_summary
 from fulcrum.core.verification import (
     DEFAULT_CHECK_TIMEOUT_SEC,
     MAX_CHECK_REPAIR_ROUNDS,
     format_checks_report,
     format_circuit_breaker_context,
     format_repair_prompt,
+    format_required_checks_evidence,
     normalize_required_checks,
     run_required_checks,
+    run_verification_suite,
 )
 from fulcrum.core.waterline import (
     HOT_COMPACT_PROMPT,
@@ -202,6 +207,14 @@ class FulcrumKernel:
         self._progress_lock = threading.Lock()
         self._progress_msg_to_instance: Dict[str, str] = {}
         self._progress_cards: Dict[str, Dict[str, Any]] = {}
+        self._digest_fingerprints: Dict[str, str] = {}
+        self._triad_history: Dict[str, set[str]] = {}
+        self._verified_evidence_by_stem: Dict[str, str] = {}
+        self._last_gc_run_at: float = 0.0
+        self.projector = WorkspaceProjector(
+            getattr(config.execution, "projection_dir", "") or "",
+            extra_secrets_fn=lambda: collect_runtime_secrets(self.config),
+        )
 
         # Wire decision & audit events to all registered adapters
         self.event_bus.subscribe_callback("decision.created", self._broadcast_decision)
@@ -386,7 +399,7 @@ class FulcrumKernel:
             raise
 
     def _run_periodic_maintenance_once(self) -> None:
-        """Runs periodic Layer 2 LeaderPool idle reaping and GroupContextWindow pruning."""
+        """Runs periodic Layer 2 LeaderPool idle reaping, GroupContextWindow pruning, 7d team_events prune & GC."""
         try:
             self.leader_pool.reap_idle_leaders()
         except Exception:
@@ -395,6 +408,81 @@ class FulcrumKernel:
             self.group_context.prune()
         except Exception:
             pass
+        now = time.time()
+        if (now - self._last_gc_run_at) >= 21600.0:  # Every 6 hours
+            self._last_gc_run_at = now
+            try:
+                self.store.prune_team_events(retention_days=7.0, now=now)
+            except Exception:
+                pass
+            try:
+                self.run_gc(worktrees=True, artifacts=True, dry_run=False)
+            except Exception:
+                pass
+            if self.projector.enabled:
+                try:
+                    board_md = _commands.format_board_markdown(self)
+                    self.projector.project_document_async("dashboard/today.md", board_md)
+                except Exception:
+                    pass
+
+    def run_gc(
+        self,
+        *,
+        worktrees: bool = True,
+        artifacts: bool = True,
+        dry_run: bool = False,
+        worktree_max_age_hours: Optional[float] = None,
+        stream_max_age_days: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Runs 5-gate stale worktree GC and/or tiered run-artifact GC cleanly outside `_dispatch_lock`."""
+        exec_cfg = getattr(self.config, "execution", None)
+        wt_age = (
+            float(worktree_max_age_hours)
+            if worktree_max_age_hours is not None
+            else float(getattr(exec_cfg, "gc_worktree_max_age_hours", 72.0) or 72.0)
+        )
+        st_age = (
+            float(stream_max_age_days)
+            if stream_max_age_days is not None
+            else float(getattr(exec_cfg, "gc_stream_max_age_days", 3.0) or 3.0)
+        )
+        out: Dict[str, Any] = {"ok": True, "dry_run": bool(dry_run)}
+        if worktrees:
+            out["worktrees"] = gc_stale_worktrees(
+                self.config.worktrees_root,
+                store=self.store,
+                max_age_hours=wt_age,
+                dry_run=dry_run,
+            )
+        if artifacts:
+            out["artifacts"] = gc_stale_artifacts(
+                self.config.data_dir,
+                store=self.store,
+                stream_max_age_days=st_age,
+                dry_run=dry_run,
+            )
+        return out
+
+    def pool_activity_summary(self) -> Dict[str, Any]:
+        """Returns a strictly desensitized multi-layer activity summary (L3 privacy safe)."""
+        leaders = self.leader_pool.list_leaders(include_stopped=False)
+        with self._dispatch_lock:
+            active_workers = [
+                {
+                    "instance_id": r.instance_id,
+                    "task_id": r.task_id,
+                    "session_scope": r.session_scope,
+                    "exec_mode": r.exec_mode,
+                }
+                for r in self._active_worker_tasks.values()
+            ]
+        return collect_pool_activity_summary(
+            leaders=leaders,
+            active_workers=active_workers,
+            pending_decisions=self.store.pending_decision_count(),
+            active_waves=len(self.store.list_project_waves(include_done=False, limit=100)),
+        )
 
     def _maintenance_loop(self) -> None:
         while not self._maintenance_stop.is_set() and not self._closing:
@@ -747,24 +835,39 @@ class FulcrumKernel:
             raise ValueError(f"Prompt file is empty: {full}")
         return prompt
 
-    def _format_chief_live_digest(self) -> str:
+    def _format_chief_live_digest(self, *, session_id: str = "", turn_count: int = 0) -> str:
         goals = self.store.list_goals(limit=8)
         pending = self.store.list_decisions(status="pending", limit=8)
-        if not goals and not pending:
-            return "\n\nLive Kernel State Snapshot: no goals or pending decisions."
-        lines = ["\n\nLive Kernel State Snapshot (use when owner asks about progress):"]
-        for g in goals:
-            done_n = sum(1 for t in g.get("tasks", []) if t.get("status") == "done")
-            total_n = len(g.get("tasks", []))
-            lines.append(
-                f"- Goal `{g['id']}` [{g['status']}]: {g['brief'][:100]} "
-                f"(tasks: {done_n}/{total_n} done"
-                + (f", result: {str(g.get('result'))[:120]}" if g.get("result") else "")
-                + ")"
-            )
-        for d in pending:
-            lines.append(f"- Pending L2 `{d.decision_id}`: {d.question[:100]} (recommended: {d.recommend[:80]})")
-        return "\n".join(lines)
+        waves = self.store.list_project_waves(include_done=False, limit=6)
+        if not goals and not pending and not waves:
+            raw = "\n\nLive Kernel State Snapshot: no goals or pending decisions."
+        else:
+            lines = ["\n\nLive Kernel State Snapshot (use when owner asks about progress):"]
+            for g in goals:
+                done_n = sum(1 for t in g.get("tasks", []) if t.get("status") == "done")
+                total_n = len(g.get("tasks", []))
+                lines.append(
+                    f"- Goal `{g['id']}` [{g['status']}]: {g['brief'][:100]} "
+                    f"(tasks: {done_n}/{total_n} done"
+                    + (f", result: {str(g.get('result'))[:120]}" if g.get("result") else "")
+                    + ")"
+                )
+            for d in pending:
+                tag = f"#{d.short_no} " if d.short_no > 0 else ""
+                lines.append(f"- Pending L2 {tag}`{d.decision_id}`: {d.question[:100]} (recommended: {d.recommend[:80]})")
+            for w in waves:
+                lines.append(f"- Wave `{w['project_id']}/{w['wave_id']}` ({w['repo']}) [{w['status']}]: {w['title'][:80]}")
+            raw = "\n".join(lines)
+
+        if session_id:
+            fp = hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+            prev_fp = self._digest_fingerprints.get(session_id)
+            if len(self._digest_fingerprints) > 256 and session_id not in self._digest_fingerprints:
+                self._digest_fingerprints.pop(next(iter(self._digest_fingerprints)))
+            self._digest_fingerprints[session_id] = fp
+            if turn_count > 0 and prev_fp == fp:
+                return f"\n\nLive Kernel State Snapshot: unchanged (fp={fp})."
+        return raw
 
     def build_system_prompt(
         self,
@@ -1254,27 +1357,6 @@ class FulcrumKernel:
                     raise ValueError(f"Unknown worker or profile: {req_worker}")
 
         exec_cfg = getattr(self.config, "execution", None)
-        default_agent = (
-            exec_cfg.default_agent
-            if exec_cfg and exec_cfg.default_agent
-            else normalize_agent_id(str(self.config.runtime.get("provider") or "claude-code"))
-        )
-        raw_agent = (
-            (agent or "").strip()
-            or (prof_match.agent if prof_match and prof_match.agent else "")
-            or (normalize_agent_id(seat_match.runtime_provider) if seat_match and seat_match.runtime_provider else "")
-            or default_agent
-            or "claude"
-        )
-        adapter = registry.get(raw_agent)
-        if adapter is None:
-            raise ValueError(f"Unknown agent CLI: {raw_agent}")
-        if not registry.is_enabled(adapter.id, self.config):
-            raise ValueError(f"Agent CLI '{adapter.id}' is disabled in configuration")
-
-        agent_cfg = (getattr(self.config, "agents", None) or {}).get(adapter.id)
-        eff_model = (model or "").strip() or (prof_match.model if prof_match else "") or (agent_cfg.default_model if agent_cfg else "")
-        eff_effort = (effort or "").strip().lower() or (prof_match.effort if prof_match else "")
         eff_scope = normalize_session_scope(session_scope)
 
         # Inherit role/exec_mode/tier/domains defaults from matched WorkerProfileConfig when not explicitly passed.
@@ -1305,6 +1387,45 @@ class FulcrumKernel:
         )
         if role_plan["blocked"]:
             raise PermissionError(role_plan["error"])
+
+        # Apply optional `execution.model_routing` (role x tier -> agent/model/effort) only when caller/profile left fields unset.
+        routed = resolve_model_routing(
+            getattr(exec_cfg, "model_routing", None) if exec_cfg else None,
+            worker_role=role_plan["worker_role"],
+            tier=role_plan["tier"],
+        )
+
+        default_agent = (
+            exec_cfg.default_agent
+            if exec_cfg and exec_cfg.default_agent
+            else normalize_agent_id(str(self.config.runtime.get("provider") or "claude-code"))
+        )
+        raw_agent = (
+            (agent or "").strip()
+            or (prof_match.agent if prof_match and prof_match.agent else "")
+            or (normalize_agent_id(seat_match.runtime_provider) if seat_match and seat_match.runtime_provider else "")
+            or routed.get("agent", "")
+            or default_agent
+            or "claude"
+        )
+        adapter = registry.get(raw_agent)
+        if adapter is None:
+            raise ValueError(f"Unknown agent CLI: {raw_agent}")
+        if not registry.is_enabled(adapter.id, self.config):
+            raise ValueError(f"Agent CLI '{adapter.id}' is disabled in configuration")
+
+        agent_cfg = (getattr(self.config, "agents", None) or {}).get(adapter.id)
+        eff_model = (
+            (model or "").strip()
+            or (prof_match.model if prof_match else "")
+            or routed.get("model", "")
+            or (agent_cfg.default_model if agent_cfg else "")
+        )
+        eff_effort = (
+            (effort or "").strip().lower()
+            or (prof_match.effort if prof_match else "")
+            or routed.get("effort", "")
+        )
 
         eff_perm = "read_only" if role_plan["force_read_only"] else base_perm
         clean_base_ref = sanitize_base_ref(base_ref, strict=True)
@@ -2057,13 +2178,41 @@ class FulcrumKernel:
         checks_block = format_required_checks_prompt_block(spec.get("required_checks"))
         if checks_block:
             eff_prompt = f"{eff_prompt}{checks_block}"
+
+        # Triad advisory audit trace (non-blocking) + auto-inject latest verified SHA evidence into downstream CR.
+        stem = normalize_triad_stem(rec.task_id or rec.title)
+        if stem and rec.worker_role:
+            with self._dispatch_lock:
+                seen_roles = self._triad_history.setdefault(stem, set())
+                if (
+                    getattr(self.config.execution, "triad_advisory", True)
+                    and rec.session_scope == "owner"
+                    and rec.worker_role == "coding"
+                    and rec.tier == "t2"
+                    and "architect" not in seen_roles
+                ):
+                    try:
+                        self.decisions.log_l1(
+                            title=f"triad_advisory ({stem})",
+                            action=f"T2 coding `{rec.task_id}` dispatched without prior architect step",
+                            reason="Advisory triad guidance (non-blocking): T2 code changes benefit from Architect -> Coding -> CR",
+                            seat_id=seat.id,
+                        )
+                    except Exception:
+                        pass
+                seen_roles.add(rec.worker_role)
+                auto_ev = self._verified_evidence_by_stem.get(stem, "") if rec.worker_role in REVIEW_ROLES else ""
+        else:
+            auto_ev = ""
+
         if rec.worker_role in REVIEW_ROLES:
+            eff_verify_ev = str(spec.get("verification_evidence") or "").strip() or auto_ev
             review_block = format_review_task_data_block(
                 cr_round=rec.cr_round,
                 cr_scope=rec.cr_scope,
                 base_ref=str(spec.get("base_ref") or ""),
                 prior_review_summary=str(spec.get("prior_review_summary") or ""),
-                verification_evidence=str(spec.get("verification_evidence") or ""),
+                verification_evidence=eff_verify_ev,
             )
             if review_block:
                 eff_prompt = f"{eff_prompt}{review_block}"
@@ -2326,6 +2475,8 @@ class FulcrumKernel:
             )
             if memo_text:
                 memo_scope_label = eff_leader_key if (eff_leader_key and eff_leader_key != "owner:main") else scope_key
+                if eff_scope == "owner" and self.projector.enabled:
+                    self.projector.project_document_async("HANDOFF_MEMO.md", memo_text)
                 carryover = format_handoff_injection(memo_text, scope_key=memo_scope_label)
         elif pending_hot_compact:
             carryover = f"{HOT_COMPACT_PROMPT}\n\n" + (carryover or "")
@@ -2601,6 +2752,8 @@ class FulcrumKernel:
                             scope_key=scope_key,
                             session_scope=eff_scope,
                         )
+                        if eff_scope == "owner" and self.projector.enabled and memo_text:
+                            self.projector.project_document_async("HANDOFF_MEMO.md", memo_text)
                         carryover = format_handoff_injection(memo_text, scope_key=scope_key)
                 elif rec.last_result_preview:
                     carryover = (
@@ -2902,6 +3055,10 @@ class FulcrumKernel:
                     session.last_step = ev.summary[:100]
                     session.updated_at = ev.timestamp
                     last_checkpoint = now
+            if ev.kind == "system" and isinstance(ev.detail, dict) and ev.detail.get("compact_boundary"):
+                with self._dispatch_lock:
+                    if self.is_session_active(session):
+                        session.ctx_tokens = max(0, int(ev.detail.get("post_tokens") or 0))
             if ev.kind == "tool_result" and session.source_adapter == "kernel":
                 ev.detail["workspace"] = work_dir
                 if session.worktrees and ev.detail.get("command"):
@@ -3124,15 +3281,18 @@ class FulcrumKernel:
                         pass
 
             try:
-                all_ok, results = run_required_checks(
+                auto_presets = bool(getattr(self.config.execution, "auto_check_presets", False))
+                evidence = run_verification_suite(
                     clean_checks,
                     work_dir,
+                    auto_presets=auto_presets,
                     timeout_sec=eff_check_timeout,
                     extra_secrets=collect_runtime_secrets(self.config),
                     cancel_event=cancel_ev,
                     on_proc_start=_on_check_proc_start,
                     on_proc_end=_on_check_proc_end,
                 )
+                all_ok, results = evidence.all_passed, evidence.results
                 if cancel_ev.is_set():
                     return
                 if done_session.source_adapter == "kernel" and done_session.channel_id:
@@ -3150,6 +3310,8 @@ class FulcrumKernel:
                                     "success": res.passed,
                                     "timed_out": res.timed_out,
                                     "workspace": work_dir,
+                                    "commit": evidence.commit_sha,
+                                    "worktree_clean": evidence.worktree_clean,
                                 },
                             ),
                             goal_id=done_session.channel_id,
@@ -3157,8 +3319,12 @@ class FulcrumKernel:
                 with self._dispatch_lock:
                     if self._closing or not self.is_session_active(done_session):
                         return
+                stem_key = normalize_triad_stem(done_session.task_id or done_session.title)
+                if stem_key:
+                    with self._dispatch_lock:
+                        self._verified_evidence_by_stem[stem_key] = format_required_checks_evidence(evidence)
                 if all_ok:
-                    checks_md = format_checks_report(results)
+                    checks_md = format_checks_report(results, evidence=evidence)
                     enriched = f"{final_text}\n\n{checks_md}" if final_text else checks_md
                     _complete_final(done_session, enriched, False)
                     return
@@ -3191,7 +3357,13 @@ class FulcrumKernel:
                         )
                     return
 
-                _trip_checks_circuit_breaker(done_session, results)
+                if bool(getattr(self.config.execution, "check_fail_auto_l2", True)):
+                    _trip_checks_circuit_breaker(done_session, results)
+                else:
+                    # Invariant I-10: return precise failure summary to originating Leader for self-healing first.
+                    checks_md = format_checks_report(results, evidence=evidence)
+                    enriched = f"{final_text}\n\n{checks_md}" if final_text else checks_md
+                    _complete_final(done_session, enriched, True)
             except Exception as exc:
                 _complete_final(done_session, str(exc), True)
             finally:
@@ -3304,6 +3476,16 @@ class FulcrumKernel:
             )
             done_session.updated_at = time.time()
             self.store.upsert_session(done_session)
+            if not seat.is_chief:
+                try:
+                    icon = "❌" if is_error else "✅"
+                    self.store.append_team_event(
+                        f"{icon} [{done_session.worker_role or done_session.exec_mode or 'worker'}] {done_session.title or done_session.task_id} -> {done_session.status}",
+                        slot=done_session.instance_id or seat.id,
+                        task_id=done_session.task_id,
+                    )
+                except Exception:
+                    pass
 
             done_detail: Dict[str, Any] = {
                 "turn_count": done_session.turn_count,
@@ -3449,7 +3631,10 @@ class FulcrumKernel:
                 if blackboard:
                     prompt = f"{blackboard}\n\n{prompt}"
             elif seat.is_chief and session.conversational:
-                prompt += self._format_chief_live_digest()
+                prompt += self._format_chief_live_digest(
+                    session_id=session.session_id,
+                    turn_count=int(session.turn_count or 0),
+                )
                 if owner_request:
                     prompt += "\nCurrent configuration (reference data): " + json.dumps(
                         public_value("", config_document(self.config)), ensure_ascii=False)

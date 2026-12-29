@@ -751,6 +751,8 @@ class ConfigService:
             self._close_seat_sessions(stale_seats)
             k.config.__dict__.update(cfg.__dict__)
             k._config_version = getattr(k, "_config_version", 0) + 1
+            if hasattr(k, "projector"):
+                k.projector.configure(getattr(cfg.execution, "projection_dir", "") or "")
             self._sync_worker_pool(cfg)
             k.worktrees = WorktreeManager(cfg.workspace_root, cfg.worktrees_root)
             self._close_seat_sessions(removed)

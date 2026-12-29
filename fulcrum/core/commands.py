@@ -23,6 +23,8 @@ _OWNER_ONLY_QUERY_COMMANDS = frozenset({
     "/board",
     "/team",
     "/done",
+    "/waves",
+    "/events",
     "/workers",
     "/fleet",
     "/eng",
@@ -44,6 +46,35 @@ _MUTATING_SLASH_COMMANDS = frozenset({
     "/clear",
     "/reset",
 })
+
+
+def format_waves_markdown(kernel: Any, *, include_done: bool = False, limit: int = 20) -> str:
+    waves = kernel.store.list_project_waves(include_done=include_done, limit=limit)
+    lines = ["**多仓项目波次台账 (`/waves`)**"]
+    if not waves:
+        lines.append("\n（当前无活跃项目波次；可用 `fulcrum waves upsert` 记录跨仓推进波次）")
+        return "\n".join(lines)
+    for w in waves:
+        repo_part = f" · `{w['repo']}`" if w.get("repo") else ""
+        br_part = f" · `{w['branch']}`" if w.get("branch") else ""
+        pr_part = f" · {w['pr_url']}" if w.get("pr_url") else ""
+        lines.append(
+            f"- **`{w['project_id']}/{w['wave_id']}`** [`{w['status']}`]{repo_part}{br_part} — {w.get('title') or '-'}{pr_part}"
+        )
+    return "\n".join(lines)
+
+
+def format_events_markdown(kernel: Any, *, limit: int = 20) -> str:
+    events = kernel.store.list_team_events(limit=limit)
+    lines = ["**近期团队事件时间线 (`/events` · 7 天保留)**"]
+    if not events:
+        lines.append("\n（暂无团队事件记录）")
+        return "\n".join(lines)
+    for ev in events:
+        ts_s = datetime.datetime.fromtimestamp(float(ev.get("ts") or 0)).strftime("%m-%d %H:%M")
+        slot_part = f" [`{ev['slot']}`]" if ev.get("slot") else ""
+        lines.append(f"- `{ts_s}`{slot_part} {ev.get('summary') or ''}")
+    return "\n".join(lines)
 
 
 def format_goals_markdown(kernel: Any, limit: int = 10) -> str:
@@ -552,6 +583,10 @@ def try_handle_slash_command(
         reply = format_team_markdown(kernel)
     elif cmd == "/done":
         reply = format_done_markdown(kernel)
+    elif cmd == "/waves":
+        reply = format_waves_markdown(kernel, include_done=(rest.lower() in ("all", "--all")))
+    elif cmd == "/events":
+        reply = format_events_markdown(kernel)
     elif cmd in ("/workers", "/fleet", "/eng"):
         reply = format_fleet_markdown(kernel)
     elif cmd == "/agents":

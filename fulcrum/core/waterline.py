@@ -8,7 +8,7 @@ import os
 import re
 import tempfile
 import time
-from typing import Any, Dict, Iterable, List, Optional, Sequence, TYPE_CHECKING
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, TYPE_CHECKING
 
 from fulcrum.core.guardrails import collect_runtime_secrets, normalize_session_scope, redact_secrets
 
@@ -217,6 +217,14 @@ def extract_usage_from_event(event: Any) -> Optional[UsageStats]:
     """Extracts normalized token usage from a raw CLI JSON event or StreamEvent dict."""
     if not isinstance(event, dict):
         return None
+
+    # Claude `system/compact_boundary` post-compaction exact token watermark
+    if event.get("type") == "system" and event.get("subtype") == "compact_boundary":
+        from fulcrum.core.session_guard import extract_compact_boundary_post_tokens
+
+        post_tok = extract_compact_boundary_post_tokens(event)
+        if post_tok is not None:
+            return UsageStats(input_tokens=post_tok, ctx_tokens=post_tok, estimated=False)
 
     # Direct usage dict on event (Claude `result`, Codex `turn.completed`, Gemini `result`)
     for key in ("usage", "usageMetadata", "stats"):
@@ -621,3 +629,118 @@ def format_handoff_injection(memo_text: str, *, scope_key: str = "") -> str:
         return ""
     header = f"[HANDOFF_MEMO scope={scope_key} — quoted prior session context]" if scope_key else "[HANDOFF_MEMO — quoted prior session context]"
     return f"{header}\n{body}\n\n"
+
+
+def fold_handoff_memo_by_priority(memo_text: str, *, max_chars: int = 2400) -> str:
+    """
+    Folds a Markdown HANDOFF_MEMO by section priority when exceeding `max_chars`,
+    preserving core objectives/constraints/pending items first and trimming lower-priority background last.
+    """
+    raw = str(memo_text or "").strip()
+    if not raw or max_chars <= 0 or len(raw) <= max_chars:
+        return raw
+
+    sections: List[Tuple[str, str]] = []
+    cur_head = "__preamble__"
+    cur_lines: List[str] = []
+    for line in raw.splitlines():
+        if line.startswith("## "):
+            sections.append((cur_head, "\n".join(cur_lines).strip()))
+            cur_head = line.strip()
+            cur_lines = [line]
+        else:
+            cur_lines.append(line)
+    sections.append((cur_head, "\n".join(cur_lines).strip()))
+
+    def _priority(heading: str) -> int:
+        low = heading.lower()
+        if heading == "__preamble__":
+            return 0
+        if any(k in low for k in ("pending", "blocker", "decision", "待决", "阻塞", "约束", "constraint")):
+            return 1
+        if any(k in low for k in ("objective", "goal", "progress", "目标", "进展")):
+            return 2
+        if any(k in low for k in ("fact", "file", "verified", "事实", "路径", "结论")):
+            return 3
+        return 4
+
+    ranked = sorted(enumerate(sections), key=lambda item: (_priority(item[1][0]), item[0]))
+    kept_indices: Dict[int, str] = {}
+    used = 0
+    for idx, (_head, body) in ranked:
+        if not body:
+            continue
+        sep = 2 if kept_indices else 0
+        if used + sep + len(body) <= max_chars:
+            kept_indices[idx] = body
+            used += sep + len(body)
+        else:
+            remaining = max_chars - used - sep - 20
+            if remaining >= 80:
+                kept_indices[idx] = body[:remaining].rstrip() + "\n...(folded)"
+                used = max_chars
+            break
+    ordered_chunks = [kept_indices[i] for i in sorted(kept_indices)]
+    return "\n\n".join(ordered_chunks).strip()
+
+
+def build_dual_layer_handoff(
+    store: "StateStore",
+    config: "FulcrumConfig",
+    *,
+    narrative_memo: str = "",
+    scope_key: str = "",
+    session_scope: str = "owner",
+    narrative_max_chars: int = 2000,
+) -> str:
+    """
+    Dual-Layer Handoff Builder:
+      - Layer 1 (Zero-Truncation Live Machine Truth from SQLite): pending #N L2 decisions,
+        active goals/workers, open project_waves, and active TopicCoordinator locks.
+      - Layer 2 (Priority-Folded Narrative Context): redacted `HANDOFF_MEMO.md` folded cleanly by section priority.
+    Strictly enforces `external_readonly` privacy isolation (never emits owner Layer 1 machine truth).
+    """
+    eff_scope = normalize_session_scope(session_scope)
+    secrets = collect_runtime_secrets(config) if config is not None else ()
+    parts: List[str] = []
+
+    if eff_scope == "owner":
+        l1_lines: List[str] = ["## Layer 1 · 实时机器态权威真源（SQLite 零截断）"]
+        pending_decs = store.list_decisions(status="pending", limit=15)
+        if pending_decs:
+            l1_lines.append(f"- **待拍板 L2 (`{len(pending_decs)}`)**：")
+            for d in pending_decs:
+                tag = f"#{d.short_no}" if d.short_no > 0 else d.decision_id
+                l1_lines.append(f"  - `{tag}` [{d.scope}] {d.title}: {(d.question or '')[:120]}")
+        active_goals = [
+            g for g in store.list_goals(limit=20)
+            if g.get("status") in ("queued", "running", "working", "waiting")
+        ]
+        if active_goals:
+            l1_lines.append(f"- **在途委托 (`{len(active_goals)}`)**：")
+            for g in active_goals[:8]:
+                l1_lines.append(f"  - `{g['id']}` [{g['status']}] {str(g.get('brief') or '')[:100]}")
+        if hasattr(store, "list_project_waves"):
+            open_waves = store.list_project_waves(include_done=False, limit=12)
+            if open_waves:
+                l1_lines.append(f"- **未完结项目波次 (`{len(open_waves)}`)**：")
+                for w in open_waves:
+                    l1_lines.append(
+                        f"  - `{w['project_id']}/{w['wave_id']}` ({w['repo']}) [{w['status']}] {w['title'][:80]}"
+                    )
+        if len(l1_lines) > 1:
+            parts.append("\n".join(l1_lines))
+
+    safe_narrative = redact_secrets(str(narrative_memo or "").strip(), secrets)
+    folded = fold_handoff_memo_by_priority(safe_narrative, max_chars=narrative_max_chars)
+    if folded:
+        parts.append("## Layer 2 · 叙事交接背景（HANDOFF_MEMO）\n" + folded)
+
+    if not parts:
+        return ""
+    header = (
+        f"[DUAL_LAYER_HANDOFF scope={scope_key} — Layer 1 machine truth overrides Layer 2 narrative]"
+        if scope_key
+        else "[DUAL_LAYER_HANDOFF — Layer 1 machine truth overrides Layer 2 narrative]"
+    )
+    return f"{header}\n" + "\n\n".join(parts) + "\n\n"

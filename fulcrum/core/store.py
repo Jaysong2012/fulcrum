@@ -212,6 +212,30 @@ CREATE TABLE IF NOT EXISTS leaders (
     created_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_leaders_status_active ON leaders(status, last_active_at DESC);
+
+CREATE TABLE IF NOT EXISTS project_waves (
+    project_id TEXT NOT NULL,
+    wave_id TEXT NOT NULL,
+    repo TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'planned',
+    branch TEXT NOT NULL DEFAULT '',
+    pr_url TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (project_id, wave_id, repo)
+);
+CREATE INDEX IF NOT EXISTS idx_project_waves_status ON project_waves(status, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS team_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    slot TEXT NOT NULL DEFAULT '',
+    task_id TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_team_events_ts ON team_events(ts DESC, id DESC);
 """
 
 
@@ -219,6 +243,9 @@ class StateStore:
     """Thread-safe SQLite WAL repository backing the entire Fulcrum Kernel."""
 
     def __init__(self, db_path: str) -> None:
+        from fulcrum.core.artifact_gc import guard_prod_data_dir
+
+        guard_prod_data_dir(db_path, dry_run=False)
         self.db_path = db_path
         os.makedirs(os.path.dirname(os.path.abspath(db_path)), mode=0o700, exist_ok=True)
         self._lock = threading.RLock()
@@ -1755,3 +1782,150 @@ class StateStore:
             "l2_total": dec_total,
             "l2_decisions": [self._row_to_decision(r) for r in dec_rows],
         }
+
+    # ── Multi-Repo Project Waves Ledger & 7-Day Team Events Timeline ─────────
+
+    def upsert_project_wave(
+        self,
+        *,
+        project_id: str,
+        wave_id: str,
+        repo: str = "",
+        title: str = "",
+        status: str = "in_progress",
+        branch: str = "",
+        pr_url: str = "",
+        note: str = "",
+    ) -> Dict[str, Any]:
+        pid = str(project_id or "").strip()
+        wid = str(wave_id or "").strip()
+        rep = str(repo or "").strip()
+        if not pid or not wid:
+            raise ValueError("project_id and wave_id are required")
+        st = str(status or "in_progress").strip().lower()
+        if st not in ("planned", "in_progress", "blocked", "done", "cancelled"):
+            raise ValueError(f"Invalid wave status: {status!r}")
+        now = time.time()
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO project_waves (
+                    project_id, wave_id, repo, title, status, branch, pr_url, note, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(project_id, wave_id, repo) DO UPDATE SET
+                    title=CASE WHEN excluded.title != '' THEN excluded.title ELSE project_waves.title END,
+                    status=excluded.status,
+                    branch=CASE WHEN excluded.branch != '' THEN excluded.branch ELSE project_waves.branch END,
+                    pr_url=CASE WHEN excluded.pr_url != '' THEN excluded.pr_url ELSE project_waves.pr_url END,
+                    note=CASE WHEN excluded.note != '' THEN excluded.note ELSE project_waves.note END,
+                    updated_at=excluded.updated_at
+                """,
+                (pid, wid, rep, str(title or "").strip(), st, str(branch or "").strip(), str(pr_url or "").strip(), str(note or "").strip(), now, now),
+            )
+            row = self._conn.execute(
+                "SELECT * FROM project_waves WHERE project_id=? AND wave_id=? AND repo=?",
+                (pid, wid, rep),
+            ).fetchone()
+        return dict(row) if row else {}
+
+    def list_project_waves(
+        self,
+        *,
+        project_id: Optional[str] = None,
+        status: Optional[str] = None,
+        include_done: bool = False,
+        limit: int = 50,
+    ) -> List[Dict[str, Any]]:
+        clauses: List[str] = []
+        params: List[Any] = []
+        if project_id:
+            clauses.append("project_id = ?")
+            params.append(str(project_id).strip())
+        if status:
+            clauses.append("status = ?")
+            params.append(str(status).strip().lower())
+        elif not include_done:
+            clauses.append("status NOT IN ('done', 'cancelled')")
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        lim = max(1, min(500, int(limit)))
+        params.append(lim)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM project_waves {where} ORDER BY updated_at DESC LIMIT ?",
+                tuple(params),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def mark_project_wave_done(
+        self,
+        project_id: str,
+        wave_id: str,
+        *,
+        repo: Optional[str] = None,
+        note: str = "",
+    ) -> int:
+        pid = str(project_id or "").strip()
+        wid = str(wave_id or "").strip()
+        if not pid or not wid:
+            raise ValueError("project_id and wave_id are required")
+        now = time.time()
+        with self._lock, self._conn:
+            if repo is not None:
+                cur = self._conn.execute(
+                    "UPDATE project_waves SET status='done', note=CASE WHEN ?!='' THEN ? ELSE note END, updated_at=? "
+                    "WHERE project_id=? AND wave_id=? AND repo=?",
+                    (note, note, now, pid, wid, str(repo).strip()),
+                )
+            else:
+                cur = self._conn.execute(
+                    "UPDATE project_waves SET status='done', note=CASE WHEN ?!='' THEN ? ELSE note END, updated_at=? "
+                    "WHERE project_id=? AND wave_id=?",
+                    (note, note, now, pid, wid),
+                )
+            return int(cur.rowcount)
+
+    def append_team_event(self, summary: str, *, slot: str = "", task_id: str = "", ts: Optional[float] = None) -> int:
+        clean = str(summary or "").strip()
+        if not clean:
+            return 0
+        now = time.time() if ts is None else float(ts)
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "INSERT INTO team_events (ts, slot, task_id, summary) VALUES (?, ?, ?, ?)",
+                (now, str(slot or "").strip(), str(task_id or "").strip(), clean[:600]),
+            )
+            return int(cur.lastrowid or 0)
+
+    def list_team_events(
+        self,
+        *,
+        limit: int = 30,
+        since_epoch: Optional[float] = None,
+        slot: Optional[str] = None,
+        task_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        clauses: List[str] = []
+        params: List[Any] = []
+        if since_epoch is not None:
+            clauses.append("ts >= ?")
+            params.append(float(since_epoch))
+        if slot:
+            clauses.append("slot = ?")
+            params.append(str(slot).strip())
+        if task_id:
+            clauses.append("task_id = ?")
+            params.append(str(task_id).strip())
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        params.append(max(1, min(500, int(limit))))
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT id, ts, slot, task_id, summary FROM team_events {where} ORDER BY ts DESC, id DESC LIMIT ?",
+                tuple(params),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def prune_team_events(self, *, retention_days: float = 7.0, now: Optional[float] = None) -> int:
+        cutoff = (time.time() if now is None else float(now)) - max(0.0, float(retention_days)) * 86400.0
+        with self._lock, self._conn:
+            cur = self._conn.execute("DELETE FROM team_events WHERE ts < ?", (cutoff,))
+            return int(cur.rowcount)
