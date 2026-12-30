@@ -83,28 +83,167 @@
   function renderInline(str) {
     const tokens = [];
     let html = escapeHtml(str).replace(/`([^`\n]+)`/g, (_, code) => {
-      const idx = tokens.push(`<code>${code}</code>`) - 1;
+      const idx = tokens.push(`<code class="md-inline-code">${code}</code>`) - 1;
       return `\u0000CODE${idx}\u0000`;
     });
     html = html
       .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>')
-      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+      .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
+      .replace(/~~([^~\n]+)~~/g, "<del>$1</del>")
+      .replace(/(^|[^*\w])\*([^*\n]+)\*(?!\w)/g, "$1<em>$2</em>");
     return html.replace(/\u0000CODE(\d+)\u0000/g, (_, i) => tokens[Number(i)]);
+  }
+
+  function _isTableSeparator(line) {
+    return /^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$/.test(line);
+  }
+
+  function _splitTableRow(line) {
+    const trimmed = line.trim().replace(/^\|/, "").replace(/\|$/, "");
+    return trimmed.split("|").map((c) => c.trim());
+  }
+
+  function renderMarkdownBlocks(chunk) {
+    const lines = String(chunk || "").replace(/\r\n/g, "\n").split("\n");
+    const out = [];
+    let i = 0;
+    const isBlockStart = (ln) =>
+      /^\s*#{1,6}\s+/.test(ln) ||
+      /^\s*(?:[-*_]){3,}\s*$/.test(ln) ||
+      /^\s*>\s?/.test(ln) ||
+      /^\s*[-*+]\s+/.test(ln) ||
+      /^\s*\d+\.\s+/.test(ln);
+
+    while (i < lines.length) {
+      const line = lines[i];
+      if (!line.trim()) {
+        i++;
+        continue;
+      }
+
+      // Headings (# .. ####)
+      const hMatch = line.match(/^\s*(#{1,6})\s+(.+?)\s*#*$/);
+      if (hMatch) {
+        const level = Math.min(4, hMatch[1].length);
+        out.push(`<h${level} class="md-h md-h${level}">${renderInline(hMatch[2])}</h${level}>`);
+        i++;
+        continue;
+      }
+
+      // Horizontal rule
+      if (/^\s*(?:[-*_]){3,}\s*$/.test(line)) {
+        out.push('<hr class="md-hr" />');
+        i++;
+        continue;
+      }
+
+      // GFM Pipe Table
+      if (line.includes("|") && i + 1 < lines.length && _isTableSeparator(lines[i + 1])) {
+        const headers = _splitTableRow(line);
+        i += 2;
+        const rows = [];
+        while (i < lines.length && lines[i].trim() && lines[i].includes("|")) {
+          rows.push(_splitTableRow(lines[i]));
+          i++;
+        }
+        const thead = `<thead><tr>${headers.map((h) => `<th>${renderInline(h)}</th>`).join("")}</tr></thead>`;
+        const tbody = `<tbody>${rows.map((r) => `<tr>${headers.map((_, idx) => `<td>${renderInline(r[idx] || "")}</td>`).join("")}</tr>`).join("")}</tbody>`;
+        out.push(`<div class="md-table-wrap"><table class="md-table">${thead}${tbody}</table></div>`);
+        continue;
+      }
+
+      // Blockquote
+      if (/^\s*>\s?/.test(line)) {
+        const bqLines = [];
+        while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
+          bqLines.push(lines[i].replace(/^\s*>\s?/, ""));
+          i++;
+        }
+        out.push(`<blockquote class="md-quote">${bqLines.map((l) => renderInline(l)).join("<br>")}</blockquote>`);
+        continue;
+      }
+
+      // Unordered or Ordered list (with 2-level nested indent support)
+      const ulStart = line.match(/^(\s*)[-*+]\s+(.*)$/);
+      const olStart = !ulStart ? line.match(/^(\s*)\d+\.\s+(.*)$/) : null;
+      if (ulStart || olStart) {
+        const tag = ulStart ? "ul" : "ol";
+        const baseIndent = (ulStart || olStart)[1].length;
+        const items = [];
+        while (i < lines.length) {
+          const ln = lines[i];
+          const mItem = tag === "ul" ? ln.match(/^(\s*)[-*+]\s+(.*)$/) : ln.match(/^(\s*)\d+\.\s+(.*)$/);
+          const mNested = !mItem ? ln.match(/^(\s{2,})[-*+]\s+(.*)$/) : null;
+          if (mItem) {
+            const ind = mItem[1].length;
+            if (ind > baseIndent + 1 && items.length) {
+              items[items.length - 1].sub.push(mItem[2]);
+            } else {
+              items.push({ text: mItem[2], sub: [] });
+            }
+            i++;
+          } else if (mNested && items.length) {
+            items[items.length - 1].sub.push(mNested[2]);
+            i++;
+          } else if (!ln.trim()) {
+            i++;
+            break;
+          } else {
+            break;
+          }
+        }
+        const lis = items.map((it) => {
+          const subHtml = it.sub.length
+            ? `<ul class="md-list md-sublist">${it.sub.map((s) => `<li>${renderInline(s)}</li>`).join("")}</ul>`
+            : "";
+          return `<li>${renderInline(it.text)}${subHtml}</li>`;
+        });
+        out.push(`<${tag} class="md-list">${lis.join("")}</${tag}>`);
+        continue;
+      }
+
+      // Regular paragraph
+      const pLines = [];
+      while (i < lines.length && lines[i].trim() && !isBlockStart(lines[i])) {
+        if (lines[i].includes("|") && i + 1 < lines.length && _isTableSeparator(lines[i + 1])) break;
+        pLines.push(lines[i]);
+        i++;
+      }
+      out.push(`<p class="md-p">${pLines.map((l) => renderInline(l)).join("<br>")}</p>`);
+    }
+    return out.join("");
   }
 
   function renderRichText(str) {
     const text = String(str || "");
     const parts = [];
-    const fence = /```[^\n]*\r?\n([\s\S]*?)```/g;
+    const fence = /```([A-Za-z0-9_+-]*)[ \t]*\r?\n([\s\S]*?)```/g;
     let last = 0;
     let match;
     while ((match = fence.exec(text)) !== null) {
-      if (match.index > last) parts.push(renderInline(text.slice(last, match.index)));
-      parts.push(`<pre class="code-block"><code>${escapeHtml(match[1].replace(/\r?\n$/, ""))}</code></pre>`);
+      if (match.index > last) parts.push(renderMarkdownBlocks(text.slice(last, match.index)));
+      const lang = (match[1] || "").trim();
+      const langBadge = lang ? `<div class="code-lang">${escapeHtml(lang)}</div>` : "";
+      parts.push(`<div class="code-wrap">${langBadge}<pre class="code-block"><code>${escapeHtml(match[2].replace(/\r?\n$/, ""))}</code></pre></div>`);
       last = fence.lastIndex;
     }
-    if (last < text.length) parts.push(renderInline(text.slice(last)));
-    return parts.join("");
+    if (last < text.length) parts.push(renderMarkdownBlocks(text.slice(last)));
+    return `<div class="md-body">${parts.join("")}</div>`;
+  }
+
+  // Theme management (refined warm light default + neutral obsidian dark toggle)
+  function applyTheme(theme) {
+    const t = theme === "dark" ? "dark" : "light";
+    document.documentElement.dataset.theme = t;
+    localStorage.setItem("fulcrum_theme", t);
+    const btn = $("btn-theme-toggle");
+    if (btn) btn.textContent = t === "dark" ? "☀️ 浅色" : "🌙 深色";
+  }
+  applyTheme(localStorage.getItem("fulcrum_theme") || "light");
+  if ($("btn-theme-toggle")) {
+    $("btn-theme-toggle").onclick = () => {
+      applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
+    };
   }
 
   function fmtTime(ts) {
@@ -760,7 +899,7 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
             <span>
               <code>${escapeHtml(lk)}</code>
               · <strong>${escapeHtml(node.label || lk)}</strong>
-              ${node.is_resident ? '<span class="pill" style="color:#fde68a;">常驻</span>' : ""}
+              ${node.is_resident ? '<span class="pill mode-badge-write">常驻</span>' : ""}
               <span class="pill">${escapeHtml(node.scope || "owner")}</span>
             </span>
             <span class="btn-row" style="align-items:center;">
@@ -804,7 +943,7 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
           <div class="muted">${escapeHtml(statusText)}</div>
           <div class="muted">路径 <code>${escapeHtml(ag.resolved_bin || ag.configured_bin || ag.id)}</code></div>
           <div class="muted">默认模型 <code>${escapeHtml(ag.default_model || "(CLI 默认)")}</code> · 协议 <code>${escapeHtml((ag.gateway_protocols || []).join(",") || "native")}</code></div>
-          ${p && !p.ok && p.detail ? `<div class="muted" style="color:#fca5a5;">${escapeHtml(p.detail)}</div>` : ""}
+          ${p && !p.ok && p.detail ? `<div class="muted" style="color:var(--red-text);">${escapeHtml(p.detail)}</div>` : ""}
           <div class="cap-tags">${caps}</div>
         </article>`;
     }).join("") || '<p class="muted">暂无已注册 Agent CLI。</p>';
@@ -886,7 +1025,7 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
           <div class="card-title">
             <span>${modePill} ${rolePill}<code>${escapeHtml(inst.instance_id)}</code> · <strong>${escapeHtml(inst.title || inst.seat_name || inst.agent_id)}</strong></span>
             <span>
-              ${inst.keep_open ? '<span class="pill" style="color:#fde68a;">keep_open</span> ' : ""}
+              ${inst.keep_open ? '<span class="pill mode-badge-write">keep_open</span> ' : ""}
               <span class="pill">${escapeHtml(instanceStates[st] || st)} (${escapeHtml(st)})</span>
             </span>
           </div>

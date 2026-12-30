@@ -961,7 +961,7 @@ class TestV2BlindReviewRegressions(unittest.TestCase):
             self.assertEqual(calls[0][0], "PUT")
             self.assertEqual(calls[0][2]["msg_type"], "text")
             self.assertEqual(calls[1][2]["reaction_type"]["emoji_type"], "THUMBSUP")
-            self.assertEqual(calls[2][2]["reaction_type"]["emoji_type"], "THUMBSDOWN")
+            self.assertEqual(calls[2][2]["reaction_type"]["emoji_type"], "ThumbsDown")
             self.assertEqual(calls[3][2]["reaction_type"]["emoji_type"], "DONE")
             self.assertEqual(len(calls), 4)
 

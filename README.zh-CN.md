@@ -14,6 +14,18 @@ Fulcrum 是**三层分立的单工作站超级 Agent 工作台内核**：**Layer
 [![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-blue.svg)](pyproject.toml)
 [![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Linux%20%7C%20WSL2-brightgreen.svg)](docs/QUICKSTART.zh-CN.md)
 
+![Fulcrum 三层态势驾驶舱](docs/assets/cockpit-instances.png)
+
+<details>
+<summary>📸 更多控制台截图（助理对话 · 异构 Worker 与三权分立 · L2 决策收件箱 · 自动化与黑板）</summary>
+
+![助理对话与 0-Token 态势板](docs/assets/cockpit-chat.png)
+![异构动态 Worker 与角色裁决流](docs/assets/cockpit-workers.png)
+![L2 例外驱动决策收件箱](docs/assets/cockpit-decisions.png)
+![自动化、四态事项与 Topic 协调锁](docs/assets/cockpit-ops.png)
+
+</details>
+
 ## 快速开始（[👉 3 分钟朋友上手速查卡](docs/QUICKSTART.zh-CN.md)）
 
 > **支持平台**：**macOS / Linux / Windows WSL2**（暂不支持原生 Windows）。核心内核仅依赖 Python 3.9+ 标准库，直接提供 Web 驾驶舱与终端 `fulcrum chat`，无需前端构建。
