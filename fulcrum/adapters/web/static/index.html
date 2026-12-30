@@ -20,14 +20,17 @@
       </div>
 
       <nav class="nav-list" aria-label="主导航">
-        <button class="nav-item active" data-view="chat">助理对话</button>
-        <button class="nav-item" data-view="goals">执行记录 <span class="badge badge-warn hidden" id="badge-goals"></span></button>
-        <button class="nav-item" data-view="instances">动态实例 <span class="badge badge-warn hidden" id="badge-instances"></span></button>
-        <button class="nav-item" data-view="decisions">决策与授权 <span class="badge badge-warn hidden" id="badge-decisions"></span></button>
-        <button class="nav-item" data-view="ops">自动化与黑板</button>
-        <button class="nav-item" data-view="setup">设置 <span class="badge badge-err hidden" id="badge-setup">!</span></button>
+        <button class="nav-item active" data-view="chat"><span class="nav-ico">💬</span><span class="nav-title">助理对话</span></button>
+        <button class="nav-item" data-view="goals"><span class="nav-ico">📑</span><span class="nav-title">执行记录</span> <span class="badge badge-warn hidden" id="badge-goals"></span></button>
+        <button class="nav-item" data-view="instances"><span class="nav-ico">🧭</span><span class="nav-title">动态实例</span> <span class="badge badge-warn hidden" id="badge-instances"></span></button>
+        <button class="nav-item" data-view="decisions"><span class="nav-ico">⚖️</span><span class="nav-title">决策与授权</span> <span class="badge badge-warn hidden" id="badge-decisions"></span></button>
+        <button class="nav-item" data-view="ops"><span class="nav-ico">⚡</span><span class="nav-title">自动化与黑板</span></button>
+        <button class="nav-item" data-view="setup"><span class="nav-ico">⚙️</span><span class="nav-title">设置</span> <span class="badge badge-err hidden" id="badge-setup">!</span></button>
       </nav>
-      <div class="sidebar-footer"><button class="btn-ghost" id="btn-auth-token">连接凭据</button></div>
+      <div class="sidebar-footer">
+        <button class="btn-ghost" id="btn-theme-toggle" type="button" title="切换浅色 / 深色主题">🌙 深色</button>
+        <button class="btn-ghost" id="btn-auth-token" type="button">连接凭据</button>
+      </div>
     </aside>
 
     <main class="workspace">

@@ -14,6 +14,18 @@ Pair a private WeChat or Feishu conversation to delegate work, answer decisions 
 [![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-blue.svg)](pyproject.toml)
 [![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Linux%20%7C%20WSL2-brightgreen.svg)](docs/QUICKSTART.zh-CN.md)
 
+![Fulcrum 3-Layer Super Agent Workbench Cockpit](docs/assets/cockpit-instances.png)
+
+<details>
+<summary>📸 More Cockpit Screenshots (Multi-Topic Chat · Heterogeneous Triad Workers · L2 Decision Inbox · Automations & Blackboard)</summary>
+
+![Chat & 0-Token /board](docs/assets/cockpit-chat.png)
+![Heterogeneous Role-Based Workers](docs/assets/cockpit-workers.png)
+![L2 Decision Inbox](docs/assets/cockpit-decisions.png)
+![Automations, 4-State Items & Topic Locks](docs/assets/cockpit-ops.png)
+
+</details>
+
 ## Quick start ([3-Minute Chinese Quickstart](docs/QUICKSTART.zh-CN.md))
 
 > **Supported Platforms:** **macOS**, **Linux**, and **Windows WSL2** (native Windows is not supported). Fulcrum relies only on the Python 3.9+ standard library and serves its Web Cockpit and terminal `fulcrum chat` without any frontend build step.
