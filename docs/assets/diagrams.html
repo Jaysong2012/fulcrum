@@ -1,0 +1,393 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>Fulcrum 超级 Agent 工作台架构配图</title>
+<style>
+  :root {
+    --ink: #141a33;
+    --ink-2: #333c57;
+    --line: #8c96b2;
+    --bg: #fafaf7;
+    --core: #2b5ca0; --core-bg: #e8f1ff;
+    --a2: #9c6310; --a2-bg: #fff4d6;
+    --a3: #6242a3; --a3-bg: #f0eafe;
+    --ok: #2b7848; --ok-bg: #e8f7ee;
+    --red: #b04337; --red-bg: #fdecea;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: #e9e9e4;
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    padding: 40px 24px;
+    display: flex; flex-direction: column; align-items: center; gap: 40px;
+  }
+  .sheet {
+    background: var(--bg);
+    border-radius: 20px;
+    padding: 24px 28px;
+    box-shadow: 0 4px 24px rgba(20,26,51,.08);
+    display: inline-block;
+  }
+</style>
+</head>
+<body>
+
+<div class="sheet"><svg id="svg-fulcrum-arch" width="960" height="752" viewBox="0 0 960 752" xmlns="http://www.w3.org/2000/svg"></svg></div>
+<div class="sheet"><svg id="svg-fulcrum-pipeline" width="960" height="552" viewBox="0 0 960 552" xmlns="http://www.w3.org/2000/svg"></svg></div>
+
+<script>
+const NS = 'http://www.w3.org/2000/svg';
+const FONT = '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif';
+const MONO = 'Menlo, Consolas, "SF Mono", monospace';
+const C = {
+  bg: '#fafaf7', white: '#ffffff',
+  ink: '#141a33', ink2: '#333c57', muted: '#48506e', line: '#7d88a8',
+  core: '#2b5ca0', coreBg: '#e8f1ff', coreSoft: '#f3f7fc',
+  a2: '#9c6310', a2Bg: '#fff4d6', a2Soft: '#fffaf0',
+  a3: '#6242a3', a3Bg: '#f0eafe', a3Soft: '#f7f4fe',
+  ok: '#2b7848', okBg: '#e8f7ee', okSoft: '#f2fbf6',
+  red: '#b04337', redBg: '#fdecea', redSoft: '#fef6f5',
+};
+
+function el(tag, attrs, parent) {
+  const n = document.createElementNS(NS, tag);
+  for (const k in attrs) n.setAttribute(k, attrs[k]);
+  parent.appendChild(n);
+  return n;
+}
+
+function initSvg(id) {
+  const svg = document.getElementById(id);
+  const w = +svg.getAttribute('width'), h = +svg.getAttribute('height');
+  const styleEl = el('style', {}, svg);
+  styleEl.textContent = `text { font-family: ${FONT}; } .mono { font-family: ${MONO}; }`;
+  svg.setAttribute('style', `font-family:${FONT};background:${C.bg};text-rendering:geometricPrecision`);
+  el('rect', { x: 0, y: 0, width: w, height: h, fill: C.bg }, svg);
+  return svg;
+}
+
+function text(parent, x, y, str, attrs) {
+  const t = el('text', Object.assign({ x, y, 'font-family': FONT, 'font-weight': 500 }, attrs || {}), parent);
+  t.textContent = str;
+  return t;
+}
+
+function header(svg, tag, title, sub) {
+  text(svg, 28, 30, tag, { 'font-size': 11.5, 'font-weight': 700, fill: C.core, 'letter-spacing': '.14em' });
+  text(svg, 28, 58, title, { 'font-size': 21, 'font-weight': 700, fill: C.ink });
+  text(svg, 28, 82, sub, { 'font-size': 12.6, 'font-weight': 500, fill: C.ink2 });
+}
+
+function footerBar(svg, y, str, color, bg) {
+  el('rect', { x: 28, y, width: 904, height: 44, rx: 12, fill: bg || C.coreBg, stroke: color || C.core, 'stroke-width': 1.4, 'stroke-opacity': .6 }, svg);
+  text(svg, 480, y + 27, str, { 'font-size': 12.2, 'font-weight': 700, fill: color || C.core, 'text-anchor': 'middle' });
+}
+
+function card(svg, x, y, w, h, color, bg, opts) {
+  const o = opts || {};
+  const a = {
+    x, y, width: w, height: h, rx: o.rx != null ? o.rx : 13,
+    fill: bg || C.white, stroke: color || C.line,
+    'stroke-width': o.sw != null ? o.sw : 1.5,
+    'stroke-opacity': o.so != null ? o.so : .75,
+  };
+  if (o.dashed) a['stroke-dasharray'] = '6 4';
+  return el('rect', a, svg);
+}
+
+function pill(svg, x, y, w, h, str, color, bg, fs, bold) {
+  el('rect', { x, y, width: w, height: h, rx: h / 2, fill: bg, stroke: color, 'stroke-width': 1.2, 'stroke-opacity': .65 }, svg);
+  text(svg, x + w / 2, y + h / 2 + (fs || 10.6) * 0.36, str, {
+    'font-size': fs || 10.6, fill: color, 'text-anchor': 'middle', 'font-weight': bold ? 700 : 600
+  });
+}
+
+function miniBox(svg, x, y, w, h, title, sub, color, bg, titleFs, subFs) {
+  card(svg, x, y, w, h, color, bg || C.white, { rx: 9, sw: 1.3, so: .62 });
+  const lines = Array.isArray(sub) ? sub : (sub ? [sub] : []);
+  if (lines.length === 0) {
+    text(svg, x + w / 2, y + h / 2 + 4, title, { 'font-size': titleFs || 12, 'font-weight': 700, fill: color, 'text-anchor': 'middle' });
+  } else if (lines.length === 1) {
+    const cy = y + h / 2;
+    text(svg, x + w / 2, cy - 5, title, { 'font-size': titleFs || 12, 'font-weight': 700, fill: color, 'text-anchor': 'middle' });
+    text(svg, x + w / 2, cy + 14, lines[0], { 'font-size': subFs || 10.6, 'font-weight': 500, fill: C.ink2, 'text-anchor': 'middle' });
+  } else {
+    const cy = y + h / 2;
+    text(svg, x + w / 2, cy - 13, title, { 'font-size': titleFs || 11.8, 'font-weight': 700, fill: color, 'text-anchor': 'middle' });
+    text(svg, x + w / 2, cy + 5, lines[0], { 'font-size': subFs || 10.4, 'font-weight': 500, fill: C.ink2, 'text-anchor': 'middle' });
+    text(svg, x + w / 2, cy + 21, lines[1], { 'font-size': subFs || 10.4, 'font-weight': 500, fill: C.ink2, 'text-anchor': 'middle' });
+  }
+}
+
+function arrowHead(svg, x1, y1, x2, y2, color, size) {
+  const ang = Math.atan2(y2 - y1, x2 - x1), L = size || 8;
+  el('polygon', {
+    points: `${x2},${y2} ${x2 - L * Math.cos(ang - .42)},${y2 - L * Math.sin(ang - .42)} ${x2 - L * Math.cos(ang + .42)},${y2 - L * Math.sin(ang + .42)}`,
+    fill: color || C.line, 'fill-opacity': .95
+  }, svg);
+}
+
+function arrow(svg, x1, y1, x2, y2, color, width, dashed, both) {
+  const attrs = { x1, y1, x2, y2, stroke: color || C.line, 'stroke-width': width || 1.7, 'stroke-opacity': .9 };
+  if (dashed) attrs['stroke-dasharray'] = '5 4';
+  el('line', attrs, svg);
+  arrowHead(svg, x1, y1, x2, y2, color, 8);
+  if (both) arrowHead(svg, x2, y2, x1, y1, color, 8);
+}
+
+function labelBadge(svg, cx, cy, str, color, bg, fs, strokeColor) {
+  const f = fs || 10.6;
+  let units = 0;
+  for (const ch of str) units += ch.charCodeAt(0) > 255 ? 1.0 : 0.57;
+  const w = Math.ceil(units * f + 20);
+  const h = f + 11;
+  el('rect', {
+    x: cx - w / 2, y: cy - h / 2, width: w, height: h, rx: 6,
+    fill: bg || C.white, stroke: strokeColor || color || C.line,
+    'stroke-width': 1.1, 'stroke-opacity': .55
+  }, svg);
+  text(svg, cx, cy + f * 0.36, str, { 'font-size': f, 'font-weight': 600, fill: color || C.ink, 'text-anchor': 'middle' });
+}
+
+// =========================================================================
+// 图 1：Fulcrum 三层分立架构全景
+// =========================================================================
+(function () {
+  const s = initSvg('svg-fulcrum-arch');
+  header(
+    s,
+    'FULCRUM · THREE-LAYER WORKBENCH ARCHITECTURE',
+    '三层分立架构：通道快速面、多 Leader 编排池与动态 Worker 执行池',
+    '纯 Python 3.9+ 标准库 + 单文件 SQLite WAL，直接复用本机 Claude Code / Codex 登录态，控制面与执行面物理隔离'
+  );
+
+  // --- Layer 1 ---
+  card(s, 28, 94, 904, 122, C.core, C.coreSoft, { rx: 14, sw: 1.6 });
+  pill(s, 42, 104, 86, 22, 'LAYER 1', C.core, C.coreBg, 10.5, true);
+  text(s, 140, 120, '全渠道消息入口 & 0-Token 快速面', { 'font-size': 14.5, 'font-weight': 700, fill: C.ink });
+  text(s, 405, 120, '所有入口共享同一个本地内核与 SQLite WAL 状态库', { 'font-size': 11.4, 'font-weight': 500, fill: C.ink2 });
+
+  // 4 channels
+  miniBox(s, 42, 136, 132, 70, 'Web 6 视图驾驶舱', ['127.0.0.1:7788', 'SSE 实时推送'], C.core, C.white, 11.6, 10.2);
+  miniBox(s, 184, 136, 132, 70, '终端 fulcrum chat', ['交互 REPL / 管道', '自动附着或嵌入式'], C.core, C.white, 11.6, 10.2);
+  miniBox(s, 326, 136, 140, 70, '飞书机器人', ['团队多人分级授权', '群 @提及 / 表情回执'], C.core, C.white, 11.6, 10.2);
+  miniBox(s, 476, 136, 116, 70, '微信私聊', ['扫码绑定负责人', '随时随地收发'], C.core, C.white, 11.6, 10.2);
+
+  // 0-token fast lane
+  card(s, 608, 134, 310, 74, C.ok, C.okSoft, { rx: 10, sw: 1.4 });
+  text(s, 622, 154, '0-Token 快速面（直读 SQLite，不唤醒模型）', { 'font-size': 11.6, 'font-weight': 700, fill: C.ok });
+  text(s, 622, 174, '• /board（10ms） /team（1ms） /done /waves', { 'font-size': 10.6, 'font-weight': 600, fill: C.ink2 });
+  text(s, 622, 193, '• #1 1 手机秒批 L2（0.52s） · 撤回消息一键急停', { 'font-size': 10.6, 'font-weight': 600, fill: C.ink2 });
+
+  // Arrows L1 <-> L2
+  arrow(s, 290, 216, 290, 250, C.core, 1.8);
+  labelBadge(s, 290, 233, '按 (adapter, channel, leader_key) 独立排队', C.core, C.white, 10.4);
+  arrow(s, 670, 250, 670, 216, C.ok, 1.8);
+  labelBadge(s, 670, 233, 'SSE 流式更新 / 活进度卡原地编辑 / OnIt 回执', C.ok, C.white, 10.4);
+
+  // --- Layer 2 ---
+  card(s, 28, 252, 904, 144, C.a2, C.a2Soft, { rx: 14, sw: 1.6 });
+  pill(s, 42, 262, 86, 22, 'LAYER 2', C.a2, C.a2Bg, 10.5, true);
+  text(s, 140, 278, '多实例 LeaderPool 编排面', { 'font-size': 14.5, 'font-weight': 700, fill: C.ink });
+  text(s, 336, 278, '主话题、并行分支与外部团队只读会话物理分片，互不阻塞', { 'font-size': 11.4, 'font-weight': 500, fill: C.ink2 });
+
+  miniBox(s, 42, 293, 278, 60, 'owner:main（常驻主控）', ['全局统筹与日常对话 · 独立 HANDOFF_MEMO', 'ctx_tokens 三态水位（热压缩 / 0-Token 冷换班）'], C.a2, C.white, 12, 10.2);
+  miniBox(s, 336, 293, 286, 60, 'owner:topic:* / owner:ch:*', ['多话题并行分片（如 auth-v2 / billing）', '闲置温回收 + SQLite --resume 按需续接'], C.a2, C.white, 12, 10.2);
+  miniBox(s, 638, 293, 280, 60, 'ext:feishu:*（团队只读分片）', ['校验 tenant_key 同租户隔离 · 禁改代码与配置', '禁批 L2 / 禁读主人私密 /board 与 /done'], C.a3, C.a3Soft, 12, 10.2);
+
+  // Bottom bar inside Layer 2
+  card(s, 42, 361, 876, 26, C.a2, C.white, { rx: 7, sw: 1.1, so: .5 });
+  text(s, 480, 378, 'max_active_leaders 并发信号量   |   GroupContextWindow 同群公开脱敏滑窗   |   TopicCoordinator 读复用与写独占锁', {
+    'font-size': 10.8, 'font-weight': 600, fill: C.ink2, 'text-anchor': 'middle'
+  });
+
+  // Arrows L2 <-> L3
+  arrow(s, 290, 396, 290, 444, C.a2, 1.8);
+  labelBadge(s, 290, 424, 'DispatchSpec（role / tier / exec_mode / required_checks）', C.a2, C.white, 10.4);
+  arrow(s, 670, 444, 670, 396, C.a3, 1.8);
+  labelBadge(s, 670, 424, '精确回传 caller_leader_key + 40 位 SHA 证据链', C.a3, C.white, 10.4);
+
+  // --- Layer 3 ---
+  card(s, 28, 446, 904, 232, C.a3, C.a3Soft, { rx: 14, sw: 1.6 });
+  pill(s, 42, 457, 86, 23, 'LAYER 3', C.a3, C.a3Bg, 10.5, true);
+  text(s, 140, 473, '读写分级动态 WorkerPool、机器验收与三层安全护栏', { 'font-size': 14.5, 'font-weight': 700, fill: C.ink });
+  text(s, 515, 473, '写操作严格隔离，危险动作在运行时硬截停', { 'font-size': 11.4, 'font-weight': 500, fill: C.ink2 });
+
+  // Row 1 inside Layer 3: 3 execution pillars
+  miniBox(s, 42, 490, 280, 74, '读写双闸门 + Detached 托管', ['总并发上限 + 写配额双阈值排队', '独立子进程监督器：主进程重启自动重连补采'], C.a3, C.white, 12, 10.2);
+  miniBox(s, 338, 490, 284, 74, '异构 CLI 适配器 SPI', ['内置 Claude Code + OpenAI Codex', '自动探活复用本机登录态 · 支持 model_routing'], C.a3, C.white, 12, 10.2);
+  miniBox(s, 638, 490, 280, 74, 'Git Worktree 隔离 + 机器验收', ['写任务独立分支与工作树 + 5 重门禁 GC', 'required_checks 洁净环境验收与 2 轮自修'], C.ok, C.white, 12, 10.2);
+
+  // Row 2 inside Layer 3: L1 / L2 / L3 Governance
+  card(s, 42, 576, 280, 88, C.ok, C.okSoft, { rx: 10, sw: 1.3 });
+  text(s, 56, 598, 'L1 · 低风险静默闭环', { 'font-size': 12.2, 'font-weight': 700, fill: C.ok });
+  text(s, 56, 619, '事实清晰且符合用户标准直接办结', { 'font-size': 10.6, 'font-weight': 500, fill: C.ink2 });
+  text(s, 56, 638, '只读调研、常规测试与安全重构免打扰', { 'font-size': 10.6, 'font-weight': 500, fill: C.ink2 });
+  text(s, 56, 656, '全过程落盘 SQLite，随时 /done 复盘', { 'font-size': 10.4, 'font-weight': 500, fill: C.muted });
+
+  card(s, 338, 576, 284, 88, C.a2, C.a2Soft, { rx: 10, sw: 1.3 });
+  text(s, 352, 598, 'L2 · 例外驱动五段决策卡', { 'font-size': 12.2, 'font-weight': 700, fill: C.a2 });
+  text(s, 352, 619, 'goal / task / tool 三级 Scope 非阻塞挂起', { 'font-size': 10.6, 'font-weight': 500, fill: C.ink2 });
+  text(s, 352, 638, '自包含前因、选项影响与默认推荐', { 'font-size': 10.6, 'font-weight': 500, fill: C.ink2 });
+  text(s, 352, 656, '手机回 #1 1 即刻放行，external_readonly 禁批', { 'font-size': 10.4, 'font-weight': 500, fill: C.muted });
+
+  card(s, 638, 576, 280, 88, C.red, C.redSoft, { rx: 10, sw: 1.3 });
+  text(s, 652, 598, 'L3 · 硬护栏不可绕过截停', { 'font-size': 12.2, 'font-weight': 700, fill: C.red });
+  text(s, 652, 619, 'Claude 走同步 PreToolUse Hook 拦截', { 'font-size': 10.6, 'font-weight': 500, fill: C.ink2 });
+  text(s, 652, 638, 'Codex 走流式事件监控 + 进程组强杀', { 'font-size': 10.6, 'font-weight': 500, fill: C.ink2 });
+  text(s, 652, 656, '禁止换工具、换 CLI 或用签批绕过禁令', { 'font-size': 10.4, 'font-weight': 500, fill: C.muted });
+
+  // Footer
+  footerBar(
+    s, 692,
+    '7×24 主力机韧性底座：macOS DarkWake 休眠门禁 · .jsonl 0-进展原子回滚 · 网关 404 隔离与 403 冷却 · launchd / systemd 常驻',
+    C.core, C.coreBg
+  );
+})();
+
+// =========================================================================
+// 图 2：工程三权分立与 40 位 SHA 机器证据链闭环
+// =========================================================================
+(function () {
+  const s = initSvg('svg-fulcrum-pipeline');
+  header(
+    s,
+    'SEPARATION OF POWERS · MACHINE EVIDENCE CHAIN',
+    '架构、编码与交叉审查分立：用 40 位 SHA 证据链替代模型自证',
+    '每个角色运行在独立上下文与权限域，验收结论来自洁净环境退出码与 Git HEAD 快照，超轮次自动熔断转 L2'
+  );
+
+  // 4 horizontal stages
+  const y0 = 108, h0 = 216, w0 = 204, gap = 29;
+  const xs = [28, 28 + w0 + gap, 28 + (w0 + gap) * 2, 28 + (w0 + gap) * 3];
+
+  // Stage 1: Architect
+  card(s, xs[0], y0, w0, h0, C.core, C.white, { rx: 13, sw: 1.6 });
+  el('rect', { x: xs[0], y: y0, width: w0, height: 38, rx: 12, fill: C.coreBg }, s);
+  el('rect', { x: xs[0], y: y0 + 26, width: w0, height: 12, fill: C.coreBg }, s);
+  text(s, xs[0] + w0 / 2, y0 + 24, '1. Architect（只读）', { 'font-size': 13, 'font-weight': 700, fill: C.core, 'text-anchor': 'middle' });
+  pill(s, xs[0] + 44, y0 + 49, 116, 22, '推荐 Claude Opus', C.core, C.coreSoft, 10.2, false);
+  text(s, xs[0] + 14, y0 + 94, '• 0 号实证门禁：先查源码', { 'font-size': 11, 'font-weight': 600, fill: C.ink });
+  text(s, xs[0] + 22, y0 + 112, '再给方案，可证伪前提', { 'font-size': 10.6, 'font-weight': 500, fill: C.ink2 });
+  text(s, xs[0] + 14, y0 + 138, '• 输出唯一推荐设计', { 'font-size': 11, 'font-weight': 600, fill: C.ink });
+  text(s, xs[0] + 22, y0 + 156, '附影响范围与风险边界', { 'font-size': 10.6, 'font-weight': 500, fill: C.ink2 });
+  card(s, xs[0] + 12, y0 + 174, w0 - 24, 30, C.core, C.coreSoft, { rx: 7, sw: 1.1 });
+  text(s, xs[0] + w0 / 2, y0 + 193, 'READY_FOR_CODING', { 'font-size': 10.2, 'font-weight': 700, fill: C.core, 'text-anchor': 'middle', class: 'mono' });
+
+  // Stage 2: Coding
+  card(s, xs[1], y0, w0, h0, C.a2, C.white, { rx: 13, sw: 1.6 });
+  el('rect', { x: xs[1], y: y0, width: w0, height: 38, rx: 12, fill: C.a2Bg }, s);
+  el('rect', { x: xs[1], y: y0 + 26, width: w0, height: 12, fill: C.a2Bg }, s);
+  text(s, xs[1] + w0 / 2, y0 + 24, '2. Coding（写模式）', { 'font-size': 13, 'font-weight': 700, fill: C.a2, 'text-anchor': 'middle' });
+  pill(s, xs[1] + 34, y0 + 49, 136, 22, '隔离 Git Worktree', C.a2, C.a2Soft, 10.2, false);
+  text(s, xs[1] + 14, y0 + 94, '• 反熵增契约 + 7 项自检', { 'font-size': 11, 'font-weight': 600, fill: C.ink });
+  text(s, xs[1] + 22, y0 + 112, '避免脏树与分支碰撞', { 'font-size': 10.6, 'font-weight': 500, fill: C.ink2 });
+  text(s, xs[1] + 14, y0 + 138, '• Stop Rule 反向质疑', { 'font-size': 11, 'font-weight': 600, fill: C.ink });
+  text(s, xs[1] + 22, y0 + 156, '设计冲突立即停下上报', { 'font-size': 10.6, 'font-weight': 500, fill: C.ink2 });
+  card(s, xs[1] + 12, y0 + 174, w0 - 24, 30, C.a2, C.a2Soft, { rx: 7, sw: 1.1 });
+  text(s, xs[1] + w0 / 2, y0 + 193, 'Commit on Worktree', { 'font-size': 10.2, 'font-weight': 700, fill: C.a2, 'text-anchor': 'middle', class: 'mono' });
+
+  // Stage 3: required_checks
+  card(s, xs[2], y0, w0, h0, C.ok, C.white, { rx: 13, sw: 1.6 });
+  el('rect', { x: xs[2], y: y0, width: w0, height: 38, rx: 12, fill: C.okBg }, s);
+  el('rect', { x: xs[2], y: y0 + 26, width: w0, height: 12, fill: C.okBg }, s);
+  text(s, xs[2] + w0 / 2, y0 + 24, '3. 机器验收门禁', { 'font-size': 13, 'font-weight': 700, fill: C.ok, 'text-anchor': 'middle' });
+  pill(s, xs[2] + 34, y0 + 49, 136, 22, '洁净环境 · 零凭据', C.ok, C.okSoft, 10.2, false);
+  text(s, xs[2] + 14, y0 + 94, '• 执行 required_checks', { 'font-size': 11, 'font-weight': 600, fill: C.ink });
+  text(s, xs[2] + 22, y0 + 112, '单元测试 + 内存语法检查', { 'font-size': 10.6, 'font-weight': 500, fill: C.ink2 });
+  text(s, xs[2] + 14, y0 + 138, '• Fail-Closed 快照锁证', { 'font-size': 11, 'font-weight': 600, fill: C.ink });
+  text(s, xs[2] + 22, y0 + 156, '校验工作区干净无残余', { 'font-size': 10.6, 'font-weight': 500, fill: C.ink2 });
+  card(s, xs[2] + 12, y0 + 174, w0 - 24, 30, C.ok, C.okSoft, { rx: 7, sw: 1.1 });
+  text(s, xs[2] + w0 / 2, y0 + 193, '40-SHA + clean=true', { 'font-size': 10.2, 'font-weight': 700, fill: C.ok, 'text-anchor': 'middle', class: 'mono' });
+
+  // Stage 4: Review
+  card(s, xs[3], y0, w0, h0, C.a3, C.white, { rx: 13, sw: 1.6 });
+  el('rect', { x: xs[3], y: y0, width: w0, height: 38, rx: 12, fill: C.a3Bg }, s);
+  el('rect', { x: xs[3], y: y0 + 26, width: w0, height: 12, fill: C.a3Bg }, s);
+  text(s, xs[3] + w0 / 2, y0 + 24, '4. Review（只读）', { 'font-size': 13, 'font-weight': 700, fill: C.a3, 'text-anchor': 'middle' });
+  pill(s, xs[3] + 28, y0 + 49, 148, 22, '推荐 Codex 交叉审查', C.a3, C.a3Soft, 10.2, false);
+  text(s, xs[3] + 14, y0 + 94, '• 首轮五刀全量正交审', { 'font-size': 11, 'font-weight': 600, fill: C.ink });
+  text(s, xs[3] + 22, y0 + 112, '次轮自动增量 diff 复审', { 'font-size': 10.6, 'font-weight': 500, fill: C.ink2 });
+  text(s, xs[3] + 14, y0 + 138, '• 校验上游 SHA 证据', { 'font-size': 11, 'font-weight': 600, fill: C.ink });
+  text(s, xs[3] + 22, y0 + 156, '阻断模型口头糊弄过关', { 'font-size': 10.6, 'font-weight': 500, fill: C.ink2 });
+  card(s, xs[3] + 12, y0 + 174, w0 - 24, 30, C.a3, C.a3Soft, { rx: 7, sw: 1.1 });
+  text(s, xs[3] + w0 / 2, y0 + 193, 'LGTM / REQUEST_CHANGES', { 'font-size': 9.8, 'font-weight': 700, fill: C.a3, 'text-anchor': 'middle', class: 'mono' });
+
+  // Horizontal arrows between stages
+  const my = y0 + 114;
+  arrow(s, xs[0] + w0 + 3, my, xs[1] - 3, my, C.core, 2);
+  arrow(s, xs[1] + w0 + 3, my, xs[2] - 3, my, C.a2, 2);
+  arrow(s, xs[2] + w0 + 3, my, xs[3] - 3, my, C.ok, 2);
+
+  // Two feedback / circuit breaker loops below
+  const fy = 356, fh = 114;
+
+  // Left feedback box: check repair loop
+  card(s, 28, fy, 438, fh, C.red, C.redSoft, { rx: 12, sw: 1.5 });
+  pill(s, 44, fy + 14, 152, 23, '验收失败自修环（≤2 轮）', C.red, C.redBg, 10.5, true);
+  text(s, 206, fy + 30, '不变量 I-10 · check_fail_auto_l2', { 'font-size': 10.8, 'font-weight': 600, fill: C.red, class: 'mono' });
+  text(s, 44, fy + 58, '• 失败时抽取 Traceback / 断言失败摘要，精确打回原 Coding 会话自修', { 'font-size': 11.2, 'font-weight': 500, fill: C.ink });
+  text(s, 44, fy + 79, '• 超过 2 轮仍未通过，强制熔断挂起，生成任务级 L2 Gate 交由人拍板', { 'font-size': 11.2, 'font-weight': 500, fill: C.ink2 });
+  text(s, 44, fy + 100, '• 彻底阻止「测试挂了改测试」或无限空转烧 Token', { 'font-size': 10.6, 'font-weight': 600, fill: C.red });
+
+  // Connector from Stage 3 down-left via orthogonal elbow into Left red feedback box & back to Stage 2
+  el('path', {
+    d: `M ${xs[2] + 60} ${y0 + h0} L ${xs[2] + 60} ${y0 + h0 + 16} L 420 ${y0 + h0 + 16} L 420 ${fy - 2}`,
+    fill: 'none', stroke: C.red, 'stroke-width': 1.7, 'stroke-dasharray': '5 4', 'stroke-opacity': .92
+  }, s);
+  arrowHead(s, 420, y0 + h0 + 16, 420, fy - 2, C.red, 8);
+  labelBadge(s, 492, y0 + h0 + 16, '验收失败打回', C.red, C.white, 9.8);
+  arrow(s, xs[1] + w0 / 2, fy, xs[1] + w0 / 2, y0 + h0 + 2, C.a2, 1.7, true);
+  labelBadge(s, xs[1] + w0 / 2, y0 + h0 + 16, '同会话自修', C.a2, C.white, 9.8);
+
+  // Right feedback box: CR circuit breaker
+  card(s, 494, fy, 438, fh, C.a3, C.a3Soft, { rx: 12, sw: 1.5 });
+  pill(s, 510, fy + 14, 186, 23, 'CR 分级熔断（T0/T1=2，T2=3）', C.a3, C.a3Bg, 10.5, true);
+  text(s, 706, fy + 30, '--cr-scope incremental', { 'font-size': 10.8, 'font-weight': 600, fill: C.a3, class: 'mono' });
+  text(s, 510, fy + 58, '• REQUEST_CHANGES 触发针对性修复，复审自动切换增量 diff 范围', { 'font-size': 11.2, 'font-weight': 500, fill: C.ink });
+  text(s, 510, fy + 79, '• 触及分层轮次上限直接熔断升级为人工复核，禁止模型来回扯皮', { 'font-size': 11.2, 'font-weight': 500, fill: C.ink2 });
+  text(s, 510, fy + 100, '• 跨模型异构审查（Claude 写 + Codex 审）显著降低同源盲区', { 'font-size': 10.6, 'font-weight': 600, fill: C.a3 });
+
+  // Connector from Stage 4 down to Right feedback box
+  arrow(s, xs[3] + w0 / 2, y0 + h0, xs[3] + w0 / 2, fy - 2, C.a3, 1.7, true);
+  labelBadge(s, xs[3] + w0 / 2, y0 + h0 + 16, 'REQUEST_CHANGES', C.a3, C.white, 9.6);
+
+  // Footer
+  footerBar(
+    s, 488,
+    '最终交付包同时包含可复算的 40 位 Commit SHA、洁净验收退出码与独立模型审查裁决，工作区状态零模糊',
+    C.ok, C.okBg
+  );
+})();
+
+window.renderPNGBase64 = function (svgId, scale = 3) {
+  return new Promise((resolve, reject) => {
+    const orig = document.getElementById(svgId);
+    const clone = orig.cloneNode(true);
+    const vw = orig.viewBox.baseVal.width;
+    const vh = orig.viewBox.baseVal.height;
+    clone.setAttribute('width', String(vw * scale));
+    clone.setAttribute('height', String(vh * scale));
+    const xml = new XMLSerializer().serializeToString(clone);
+    const url = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(xml);
+    const img = new Image();
+    img.onload = () => {
+      const canvas = document.createElement('canvas');
+      canvas.width = vw * scale;
+      canvas.height = vh * scale;
+      const ctx = canvas.getContext('2d', { alpha: false });
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.fillStyle = '#fafaf7';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      resolve(canvas.toDataURL('image/png'));
+    };
+    img.onerror = reject;
+    img.src = url;
+  });
+};
+</script>
+</body>
+</html>
