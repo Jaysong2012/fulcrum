@@ -977,6 +977,7 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                     agents=body.get("agents"),
                     profiles=body.get("profiles"),
                     execution=body.get("execution"),
+                    feishu=body.get("feishu"),
                     chief=body.get("chief"),
                     chief_name=body.get("chief_name"),
                     create_workspace_dir=bool(body.get("create_workspace_dir", False)),

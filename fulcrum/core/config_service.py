@@ -375,6 +375,7 @@ class ConfigService:
         agents: Optional[Dict[str, Any]] = None,
         profiles: Optional[Dict[str, Any]] = None,
         execution: Optional[Dict[str, Any]] = None,
+        feishu: Optional[Dict[str, Any]] = None,
         chief: Optional[Dict[str, Any]] = None,
         chief_name: Optional[str] = None,
         create_workspace_dir: bool = False,
@@ -711,6 +712,14 @@ class ConfigService:
                         if type(v) is bool or not isinstance(v, (int, float)) or float(v) <= 0:
                             raise ValueError("execution.waterline.hot_rollover_size_mb must be a positive number")
                         cfg.execution.waterline.hot_rollover_size_mb = float(v)
+
+            if feishu is not None:
+                from fulcrum.config import normalize_feishu_adapter_config
+
+                if not isinstance(feishu, dict):
+                    raise ValueError("feishu settings must be an object")
+                merged_fs = {**normalize_feishu_adapter_config(getattr(cfg, "feishu_adapter", None)), **feishu}
+                cfg.feishu_adapter = normalize_feishu_adapter_config(merged_fs)
 
             if cfg.execution.default_agent in cfg.agents and not cfg.agents[cfg.execution.default_agent].enabled:
                 raise ValueError(f"Default agent '{cfg.execution.default_agent}' cannot be disabled")

@@ -1120,6 +1120,12 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
     $("set-warm-sec").value = String(exec.idle_warm_sec ?? s.idle_warm_sec ?? 300);
     $("set-auto-release").checked = exec.auto_release !== false;
     if ($("set-detached-workers")) $("set-detached-workers").checked = exec.detached_workers !== false;
+    if ($("set-multi-identity")) $("set-multi-identity").checked = Boolean(exec.multi_identity_enabled);
+    const fsCfg = s.feishu || {};
+    if ($("set-feishu-team-mode")) $("set-feishu-team-mode").value = fsCfg.team_mode || "owner_only";
+    if ($("set-feishu-group-mention")) $("set-feishu-group-mention").checked = Boolean(fsCfg.allow_group_mention);
+    if ($("set-feishu-owners")) $("set-feishu-owners").value = (fsCfg.owner_open_ids || []).join(", ");
+    if ($("set-feishu-readonly")) $("set-feishu-readonly").value = (fsCfg.readonly_open_ids || []).join(", ");
     $("set-permission-mode").value = s.permission_mode || "full_auto";
     $("set-l3-guardrails").checked = s.l3_guardrails !== false;
     const chief = s.chief || {};
@@ -2030,6 +2036,14 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
   };
   $("btn-refresh-worktrees").onclick = renderWorktrees;
 
+  if ($("set-feishu-team-mode")) {
+    $("set-feishu-team-mode").onchange = (e) => {
+      state.settingsDirty = true;
+      if (e.target.value === "tenant_readonly" && $("set-multi-identity")) {
+        $("set-multi-identity").checked = true;
+      }
+    };
+  }
   $("settings-form").oninput = () => { state.settingsDirty = true; };
   $("settings-form").onsubmit = async (e) => {
     e.preventDefault();
@@ -2069,8 +2083,19 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
               idle_warm_sec: Number($("set-warm-sec").value || 300),
               auto_release: $("set-auto-release").checked,
               detached_workers: $("set-detached-workers") ? $("set-detached-workers").checked : true,
+              multi_identity_enabled: $("set-multi-identity") ? $("set-multi-identity").checked : false,
             };
           })(),
+          feishu: {
+            team_mode: $("set-feishu-team-mode") ? $("set-feishu-team-mode").value : "owner_only",
+            allow_group_mention: $("set-feishu-group-mention") ? $("set-feishu-group-mention").checked : false,
+            owner_open_ids: $("set-feishu-owners")
+              ? $("set-feishu-owners").value.split(/[\s,;]+/).map((s) => s.trim()).filter(Boolean)
+              : [],
+            readonly_open_ids: $("set-feishu-readonly")
+              ? $("set-feishu-readonly").value.split(/[\s,;]+/).map((s) => s.trim()).filter(Boolean)
+              : [],
+          },
           workspace_root: $("set-workspace").value.trim(),
           create_workspace_dir: $("set-create-ws").checked,
         }),
