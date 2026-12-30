@@ -7,13 +7,16 @@
 
 ## 1. 一键安装（3 条命令跑起来）
 
-### 方式 A：`pipx` / `uv` 安装（推荐，无需手管虚拟环境）
+### 方式 A：`uv` / `pipx` 一键安装（推荐，无需手管虚拟环境）
 
 ```sh
-# 安装核心（纯 Python 标准库，零外部依赖）
-pipx install "git+https://github.com/Jaysong2012/fulcrum.git"
+# 使用 uv（推荐，速度最快；如需微信/飞书绑定，安装带 [all] 扩展）
+uv tool install "fulcrum-os[all] @ git+https://github.com/Jaysong2012/fulcrum.git"
 
-# 如需微信扫码 / 飞书机器人绑定，带可选依赖安装：
+# 仅安装纯核心（无外部依赖，直接用 Web + fulcrum chat）：
+uv tool install "git+https://github.com/Jaysong2012/fulcrum.git"
+
+# 如果已安装 pipx，也可以用 pipx：
 pipx install "fulcrum-os[all] @ git+https://github.com/Jaysong2012/fulcrum.git"
 ```
 
@@ -51,7 +54,8 @@ open http://127.0.0.1:7788   # Linux 用 xdg-open 或浏览器打开
    - 打开 `http://127.0.0.1:7788` → **设置 → 模型连接**，填入 Base URL、API Key、模型名并点击 **保存并准备环境**。
    - 支持配置多个备用网关，主网关限流/429 时自动冷却并无缝切到备用网关；所有密钥仅以 `0600` 权限保存在本机 `~/.fulcrum/config.json`。
 3. **手机绑定与飞书团队多人授权（可选，强烈推荐）**
-   - 在 **设置 → 微信 / 飞书** 点一次绑定：飞书支持设备授权一键配对，微信支持扫码配对；默认仅接收你本人私聊。
+   - 在 **设置 → 微信 / 飞书** 点一次绑定：飞书个人机器人首次绑定会弹出 **2 次二维码**（第 1 次注册机器人应用，第 2 次二次确认你的账号与团队 `tenant_key` 身份，属正常安全校验）；微信支持扫码配对；默认仅接收你本人私聊。
+   - 飞书发消息后会立刻在你的消息上贴一个 `👀` 表情回执，表示内核已收到并正在思考/执行。
    - 如需在**新建的飞书团队里让团队所有成员都能私聊机器人**，在 **设置 → 高级设置** 中开启 `execution.multi_identity_enabled`，并将 `adapters.feishu.team_mode` 设为：
      - `tenant_readonly`：同飞书团队（同一 `tenant_key`）全员私聊自动路由到独立只读 Leader 分片（`ext:feishu:*`），可问答/查仓/看脱敏公共黑板，但严禁改码、改配置或批 L2；
      - `allowlist`：按 `owner_open_ids`（额外信任负责人，各享独立 `owner:topic:feishu-*` 分片）与 `readonly_open_ids`（只读成员）精确分级授权；

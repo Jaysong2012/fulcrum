@@ -208,6 +208,7 @@ class FulcrumKernel:
         self._progress_msg_to_instance: Dict[str, str] = {}
         self._progress_cards: Dict[str, Dict[str, Any]] = {}
         self._digest_fingerprints: Dict[str, str] = {}
+        self._config_fingerprints: Dict[str, str] = {}
         self._triad_history: Dict[str, set[str]] = {}
         self._verified_evidence_by_stem: Dict[str, str] = {}
         self._last_gc_run_at: float = 0.0
@@ -1157,7 +1158,14 @@ class FulcrumKernel:
                 self.store.discard_chats([msg.message_id])
                 return {"ok": False, "error": "preflight_not_ready", "missing": pf["missing"]}
 
-        return self.submit_to_seat(**chat)
+        res = self.submit_to_seat(**chat)
+        if res.get("ok") and msg.source in self._adapters and msg.source in self._deliveries:
+            adapter = self._adapters[msg.source]
+            if msg.source not in ("web", "cli", "internal", "kernel"):
+                self._deliveries[msg.source].submit(
+                    adapter.react_message, msg.channel_id, msg.message_id, "👀", telemetry=True
+                )
+        return res
 
     def _try_handle_slash_command(
         self, msg: InboundMessage, seat: AgentSeatConfig, text: str
@@ -3636,8 +3644,14 @@ class FulcrumKernel:
                     turn_count=int(session.turn_count or 0),
                 )
                 if owner_request:
-                    prompt += "\nCurrent configuration (reference data): " + json.dumps(
-                        public_value("", config_document(self.config)), ensure_ascii=False)
+                    cfg_json = json.dumps(public_value("", config_document(self.config)), ensure_ascii=False)
+                    cfg_fp = hashlib.sha1(cfg_json.encode("utf-8")).hexdigest()[:16]
+                    prev_cfg_fp = self._config_fingerprints.get(session.session_id)
+                    if len(self._config_fingerprints) > 256 and session.session_id not in self._config_fingerprints:
+                        self._config_fingerprints.pop(next(iter(self._config_fingerprints)))
+                    self._config_fingerprints[session.session_id] = cfg_fp
+                    if int(session.turn_count or 0) == 0 or prev_cfg_fp != cfg_fp:
+                        prompt += "\nCurrent configuration (reference data): " + cfg_json
             with self._launch_locks[session.execution_slot]:
                 with self._dispatch_lock:
                     if self._worktree_being_removed(work_dir):

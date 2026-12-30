@@ -466,6 +466,10 @@ class FeishuAdapter(MobileChannel):
             if len(self._inbound_remote_index) > 512:
                 self._inbound_remote_index.pop(next(iter(self._inbound_remote_index)), None)
 
+    def _on_inbound_registered(self, local_message_id, remote_message_id):
+        if local_message_id and remote_message_id:
+            self._on_message_sent(local_message_id, str(remote_message_id))
+
     def _on_message_sent(self, local_message_id, remote_message_id):
         with self.changed:
             self._remote_message_ids[local_message_id] = remote_message_id

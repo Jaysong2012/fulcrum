@@ -195,6 +195,9 @@ class MobileChannel(ChannelAdapter):
     def _route_matches(self, account, channel_id):
         return bool(account and channel_id == account.get("route"))
 
+    def _on_inbound_registered(self, local_message_id, remote_message_id):
+        """Optional hook called immediately before routing an inbound message to the kernel."""
+
     def deliver_inbound(
         self,
         account,
@@ -215,6 +218,7 @@ class MobileChannel(ChannelAdapter):
         eff_channel = str(channel_id or account["route"])
         key = json.dumps([self.name, account["app_id"], eff_sender, str(message_id)])
         local_mid = self.name + "-" + hashlib.sha256(key.encode()).hexdigest()
+        self._on_inbound_registered(local_mid, str(message_id))
         result = self.on_message(InboundMessage(
             source=self.name,
             channel_id=eff_channel,
