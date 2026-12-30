@@ -468,6 +468,49 @@ class TestFeishuTeamMultiMember(unittest.TestCase):
         finally:
             kernel2.stop()
 
+    def test_instant_eyes_receipt_on_feishu_inbound_and_config_dedup_on_turn2(self) -> None:
+        kernel, _, _, rt = self._boot(
+            feishu_cfg={"team_mode": "owner_only"},
+            multi_identity=False,
+        )
+        try:
+            self.inbound_q.put(
+                {
+                    "id": "om_inbound_turn1",
+                    "app_id": "cli_team",
+                    "tenant_key": "tenant_acme",
+                    "chat_type": "p2p",
+                    "sender_type": "user",
+                    "message_type": "text",
+                    "sender": "ou_owner",
+                    "chat": "oc_owner",
+                    "text": "hello turn 1",
+                }
+            )
+            self._wait_until(lambda: len(self.sent_calls) >= 1 and len(self.react_calls) >= 1)
+            self.assertIn("/im/v1/messages/om_inbound_turn1/reactions", self.react_calls[0]["path"])
+            self.assertEqual(self.react_calls[0]["body"]["reaction_type"]["emoji_type"], "EYES")
+            self.assertIn("Current configuration (reference data):", rt.turns[0]["prompt"])
+
+            # Turn 2 on same session with unchanged config MUST NOT re-send full 3KB config JSON
+            self.inbound_q.put(
+                {
+                    "id": "om_inbound_turn2",
+                    "app_id": "cli_team",
+                    "tenant_key": "tenant_acme",
+                    "chat_type": "p2p",
+                    "sender_type": "user",
+                    "message_type": "text",
+                    "sender": "ou_owner",
+                    "chat": "oc_owner",
+                    "text": "follow up turn 2",
+                }
+            )
+            self._wait_until(lambda: len(self.sent_calls) >= 2)
+            self.assertNotIn("Current configuration (reference data):", rt.turns[1]["prompt"])
+        finally:
+            kernel.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

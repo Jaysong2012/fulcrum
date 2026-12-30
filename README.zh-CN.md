@@ -18,11 +18,14 @@ Fulcrum 是**三层分立的单工作站超级 Agent 工作台内核**：**Layer
 
 > **支持平台**：**macOS / Linux / Windows WSL2**（暂不支持原生 Windows）。核心内核仅依赖 Python 3.9+ 标准库，直接提供 Web 驾驶舱与终端 `fulcrum chat`，无需前端构建。
 
-### 方式一：一键安装并后台常驻（推荐）
+### 方式一：一键安装并后台常驻（推荐，`uv` 或 `pipx`）
 
 ```sh
-# 使用 pipx（如需微信 / 飞书绑定，把包名替换为 "fulcrum-os[all] @ git+..."）
-pipx install "git+https://github.com/Jaysong2012/fulcrum.git"
+# 使用 uv（推荐，如需微信/飞书绑定带上 [all]；纯核心可去掉 [all]）
+uv tool install "fulcrum-os[all] @ git+https://github.com/Jaysong2012/fulcrum.git"
+
+# 或使用 pipx：
+# pipx install "fulcrum-os[all] @ git+https://github.com/Jaysong2012/fulcrum.git"
 
 # 安装并启动开机自动运行的系统后台服务（macOS launchd / Linux systemd --user）
 fulcrum service install

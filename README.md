@@ -18,11 +18,14 @@ Pair a private WeChat or Feishu conversation to delegate work, answer decisions 
 
 > **Supported Platforms:** **macOS**, **Linux**, and **Windows WSL2** (native Windows is not supported). Fulcrum relies only on the Python 3.9+ standard library and serves its Web Cockpit and terminal `fulcrum chat` without any frontend build step.
 
-### Option A: Install & run as an always-on background service (recommended)
+### Option A: Install & run as an always-on background service (recommended, `uv` or `pipx`)
 
 ```sh
-# Install via pipx (use "fulcrum-os[all] @ git+..." to include optional WeChat/Feishu adapters)
-pipx install "git+https://github.com/Jaysong2012/fulcrum.git"
+# Using uv (recommended; drop [all] for stdlib-only Web + CLI without WeChat/Feishu)
+uv tool install "fulcrum-os[all] @ git+https://github.com/Jaysong2012/fulcrum.git"
+
+# Or using pipx:
+# pipx install "fulcrum-os[all] @ git+https://github.com/Jaysong2012/fulcrum.git"
 
 # Install and start OS-native login daemon (macOS launchd / Linux systemd --user)
 fulcrum service install

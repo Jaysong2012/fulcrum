@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fulcrum-os"
-version = "0.7.0"
+version = "0.7.1"
 description = "Fulcrum — A 3-layer personal Super Agent Workbench kernel orchestrating local coding CLIs (Claude Code, Codex, Gemini) across Web, Terminal CLI, WeChat, and Feishu."
 readme = "README.md"
 license = { file = "LICENSE" }
