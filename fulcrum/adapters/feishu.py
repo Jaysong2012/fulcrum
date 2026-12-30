@@ -3,6 +3,7 @@
 import hashlib
 import hmac
 import json
+import logging
 import os
 import queue
 import re
@@ -22,14 +23,14 @@ _SAFE_CHAT_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _MENTION_PLACEHOLDER_RE = re.compile(r"@_user_\d+\s*")
 _FEISHU_EMOJI_MAP = {
     "👍": "THUMBSUP",
-    "👎": "THUMBSDOWN",
+    "👎": "ThumbsDown",
     "⚡": "DONE",
     "✅": "DONE",
     "🎉": "PARTY",
     "❤️": "HEART",
     "❤": "HEART",
-    "🔥": "FIRE",
-    "👀": "EYES",
+    "🔥": "Fire",
+    "👀": "OnIt",
     "🙏": "THANKS",
     "👌": "OK",
 }
@@ -499,7 +500,7 @@ class FeishuAdapter(MobileChannel):
             return ""
         if raw in _FEISHU_EMOJI_MAP:
             return _FEISHU_EMOJI_MAP[raw]
-        if re.fullmatch(r"[A-Z0-9_]{1,40}", raw):
+        if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,39}", raw):
             return raw
         return "DONE"
 
@@ -573,7 +574,8 @@ class FeishuAdapter(MobileChannel):
                 token,
             )
             return True
-        except Exception:
+        except Exception as exc:
+            logging.warning("Feishu react_message failed (%s: %s)", emoji_type, exc)
             return False
 
 
