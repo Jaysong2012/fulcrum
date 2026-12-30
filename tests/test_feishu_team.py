@@ -489,7 +489,10 @@ class TestFeishuTeamMultiMember(unittest.TestCase):
             )
             self._wait_until(lambda: len(self.sent_calls) >= 1 and len(self.react_calls) >= 1)
             self.assertIn("/im/v1/messages/om_inbound_turn1/reactions", self.react_calls[0]["path"])
-            self.assertEqual(self.react_calls[0]["body"]["reaction_type"]["emoji_type"], "EYES")
+            self.assertEqual(self.react_calls[0]["body"]["reaction_type"]["emoji_type"], "OnIt")
+            self.assertEqual(FeishuAdapter._normalize_feishu_emoji("👎"), "ThumbsDown")
+            self.assertEqual(FeishuAdapter._normalize_feishu_emoji("🔥"), "Fire")
+            self.assertEqual(FeishuAdapter._normalize_feishu_emoji("Typing"), "Typing")
             self.assertIn("Current configuration (reference data):", rt.turns[0]["prompt"])
 
             # Turn 2 on same session with unchanged config MUST NOT re-send full 3KB config JSON
