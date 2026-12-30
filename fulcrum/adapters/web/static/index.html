@@ -555,6 +555,30 @@
                 <input id="set-detached-workers" type="checkbox" checked />
                 <span>启用 Detached 独立子进程托管（重启自动重连）</span>
               </label>
+              <label class="checkbox-row span-2">
+                <input id="set-multi-identity" type="checkbox" />
+                <span>启用多身份外部只读隔离（execution.multi_identity_enabled，飞书团队只读成员需开启）</span>
+              </label>
+              <label>
+                <span>飞书团队私聊授权模式（adapters.feishu.team_mode）</span>
+                <select id="set-feishu-team-mode">
+                  <option value="owner_only">owner_only（仅绑定负责人 1 人，默认）</option>
+                  <option value="tenant_readonly">tenant_readonly（同飞书团队全员私聊 → 独立只读 Leader）</option>
+                  <option value="allowlist">allowlist（仅白名单成员，按分级分配 Leader）</option>
+                </select>
+              </label>
+              <label class="checkbox-row">
+                <input id="set-feishu-group-mention" type="checkbox" />
+                <span>允许同团队飞书群聊 @机器人 触发（含脱敏群公开滑窗）</span>
+              </label>
+              <label>
+                <span>飞书额外信任负责人 open_id（逗号分隔，各享独立 owner 分片）</span>
+                <input id="set-feishu-owners" type="text" placeholder="例如：ou_xxx1, ou_xxx2" />
+              </label>
+              <label>
+                <span>飞书只读成员白名单 open_id（逗号分隔，分配 ext 只读分片）</span>
+                <input id="set-feishu-readonly" type="text" placeholder="例如：ou_member1, ou_member2" />
+              </label>
               <label>
                 <span>默认执行权限模式</span>
                 <select id="set-permission-mode">

@@ -192,21 +192,51 @@ class MobileChannel(ChannelAdapter):
         self.notice = ""
         self.changed.notify_all()
 
-    def deliver_inbound(self, account, message_id, text, *, reply_to=""):
+    def _route_matches(self, account, channel_id):
+        return bool(account and channel_id == account.get("route"))
+
+    def deliver_inbound(
+        self,
+        account,
+        message_id,
+        text,
+        *,
+        reply_to="",
+        channel_id="",
+        sender_id="",
+        sender_name="负责人",
+        is_owner=True,
+        session_scope="owner",
+        metadata=None,
+    ):
         if not message_id or not isinstance(text, str) or not text.strip():
-            return
-        key = json.dumps([self.name, account["app_id"], account["owner"], str(message_id)])
+            return ""
+        eff_sender = str(sender_id or account["owner"])
+        eff_channel = str(channel_id or account["route"])
+        key = json.dumps([self.name, account["app_id"], eff_sender, str(message_id)])
+        local_mid = self.name + "-" + hashlib.sha256(key.encode()).hexdigest()
         result = self.on_message(InboundMessage(
-            source=self.name, channel_id=account["route"], sender_id=account["owner"],
-            sender_name="负责人", is_owner=True, target_seat=self.kernel.config.chief.id,
-            message_id=self.name + "-" + hashlib.sha256(key.encode()).hexdigest(), text=text,
+            source=self.name,
+            channel_id=eff_channel,
+            sender_id=eff_sender,
+            sender_name=str(sender_name or ("负责人" if is_owner else eff_sender)),
+            is_owner=bool(is_owner),
+            session_scope=str(session_scope or ("owner" if is_owner else "external_readonly")),
+            target_seat=self.kernel.config.chief.id,
+            message_id=local_mid,
+            text=text,
             reply_to=str(reply_to or ""),
+            metadata=dict(metadata) if isinstance(metadata, dict) else {},
         ))
         if result.get("error") in ("kernel_stopping", "reloading_configuration") or self.kernel.reload_requested.is_set():
             raise RuntimeError("kernel restarting")
+        return local_mid
 
     def _on_message_sent(self, local_message_id, remote_message_id):
         """Optional hook called when the first chunk of an outbound message gets a platform receipt ID."""
+
+    def _send_chunk(self, account, msg, chunk, part_id):
+        return self.send_text(account, chunk, part_id)
 
     def send_message(self, msg):
         with self.changed:
@@ -215,14 +245,14 @@ class MobileChannel(ChannelAdapter):
                 raise RuntimeError("channel not running")
             if self.binding_unreadable:
                 raise ChannelError("等待恢复本地绑定记录。")
-            if not account or not account.get("owner") or msg.channel_id != account["route"]:
-                # Unlinking revokes this route, including its pending deliveries.
+            if not account or not account.get("owner") or not self._route_matches(account, msg.channel_id):
+                # Unlinking revokes this route (and any derived team sub-routes), including pending deliveries.
                 return
         for i in range(0, len(msg.text), 1800):
             with self.changed:
                 if self.account is not account:
                     return
             part_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{msg.message_id}/{i}"))
-            remote_id = self.send_text(account, msg.text[i:i + 1800], part_id)
+            remote_id = self._send_chunk(account, msg, msg.text[i:i + 1800], part_id)
             if i == 0 and remote_id:
                 self._on_message_sent(msg.message_id, str(remote_id))

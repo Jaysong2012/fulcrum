@@ -594,6 +594,7 @@ class FulcrumConfig:
     gateway_timings: Dict[str, int]
     web_adapter: Dict[str, Any]
     plugins: List[Dict[str, Any]]
+    feishu_adapter: Dict[str, Any] = field(default_factory=dict)
     agents: Dict[str, AgentCliConfig] = field(default_factory=dict)
     execution: ExecutionConfig = field(default_factory=ExecutionConfig)
     profiles: Dict[str, WorkerProfileConfig] = field(default_factory=dict)
@@ -648,6 +649,45 @@ class FulcrumConfig:
             if seat.id.lower() == key:
                 return seat
         return None
+
+
+VALID_FEISHU_TEAM_MODES = ("owner_only", "tenant_readonly", "allowlist")
+
+
+def normalize_feishu_adapter_config(raw: Any) -> Dict[str, Any]:
+    """Validates and normalizes `adapters.feishu` team authorization policy (defaults fail-closed to owner_only)."""
+    data = raw if isinstance(raw, dict) else {}
+    mode = str(data.get("team_mode") or "owner_only").strip().lower()
+    if mode not in VALID_FEISHU_TEAM_MODES:
+        raise ValueError(
+            f"Invalid adapters.feishu.team_mode: {mode!r} (expected one of {', '.join(VALID_FEISHU_TEAM_MODES)})"
+        )
+
+    def _clean_ids(val: Any, field_name: str) -> List[str]:
+        if val is None or val == "":
+            return []
+        if isinstance(val, str):
+            items = [p.strip() for p in re.split(r"[\s,;]+", val) if p.strip()]
+        elif isinstance(val, list) and all(isinstance(x, str) for x in val):
+            items = [x.strip() for x in val if x.strip()]
+        else:
+            raise ValueError(f"adapters.feishu.{field_name} must be a list of open_id strings")
+        out: List[str] = []
+        seen = set()
+        for item in items:
+            if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", item):
+                raise ValueError(f"Invalid open_id in adapters.feishu.{field_name}: {item!r}")
+            if item not in seen:
+                seen.add(item)
+                out.append(item)
+        return out
+
+    return {
+        "team_mode": mode,
+        "owner_open_ids": _clean_ids(data.get("owner_open_ids"), "owner_open_ids"),
+        "readonly_open_ids": _clean_ids(data.get("readonly_open_ids"), "readonly_open_ids"),
+        "allow_group_mention": bool(data.get("allow_group_mention", False)),
+    }
 
 
 def local_web_host(value: str) -> str:
@@ -1153,6 +1193,7 @@ def config_from_dict(path: str, user_raw: Dict[str, Any], *, prepare_dirs: bool 
 
     adapters_raw = expanded.get("adapters") or {}
     web_adapter = dict(adapters_raw.get("web") or {})
+    feishu_adapter = normalize_feishu_adapter_config(adapters_raw.get("feishu"))
     plugins = [p for p in (adapters_raw.get("plugins") or []) if isinstance(p, dict)]
 
     runtime_dict = dict(expanded.get("runtime") or {})
@@ -1202,6 +1243,7 @@ def config_from_dict(path: str, user_raw: Dict[str, Any], *, prepare_dirs: bool 
         gateway_pool=gateway_pool,
         gateway_timings=gateway_timings,
         web_adapter=web_adapter,
+        feishu_adapter=feishu_adapter,
         plugins=plugins,
         agents=agents,
         execution=execution,
@@ -1243,6 +1285,18 @@ def persist_config(config: FulcrumConfig) -> None:
     gw_section.pop("backup", None)
     gw_section["pool"] = [g.to_raw_dict() for g in config.gateway_pool]
     gw_section.update(config.gateway_timings)
+
+    adapters_section = payload.setdefault("adapters", {})
+    fs_cfg = normalize_feishu_adapter_config(getattr(config, "feishu_adapter", None))
+    if (
+        fs_cfg["team_mode"] != "owner_only"
+        or fs_cfg["owner_open_ids"]
+        or fs_cfg["readonly_open_ids"]
+        or fs_cfg["allow_group_mention"]
+    ):
+        adapters_section["feishu"] = fs_cfg
+    elif "feishu" in adapters_section:
+        adapters_section["feishu"] = fs_cfg
 
     config.stored_raw = payload
     write_json_secure(config.config_path, payload)
@@ -1372,5 +1426,6 @@ def run_preflight_checks(config: FulcrumConfig, seat: Optional[AgentSeatConfig] 
             "agents": {aid: ac.to_dict() for aid, ac in config.agents.items()},
             "execution": config.execution.to_dict(),
             "profiles": {pid: pc.to_dict() for pid, pc in config.profiles.items()},
+            "feishu": normalize_feishu_adapter_config(getattr(config, "feishu_adapter", None)),
         },
     }
