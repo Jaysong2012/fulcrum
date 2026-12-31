@@ -746,13 +746,13 @@ def browse_local_directories(
 
     if (raw_path or "").strip():
         candidate = os.path.abspath(os.path.expanduser(raw_path.strip()))
+        cand_real = os.path.realpath(candidate)
+        if any(_is_ancestor_of(bad, cand_real) for bad in forbidden_sub) or check_protected_file_path(cand_real, protected_paths):
+            raise ValueError(f"禁止浏览受保护目录：{raw_path.strip()}")
         if not os.path.isdir(candidate):
             notice = f"目录不存在：{raw_path.strip()}，已回到默认目录"
             target = os.path.abspath(os.path.expanduser(fallback_root)) if fallback_root else home_real
         else:
-            cand_real = os.path.realpath(candidate)
-            if any(_is_ancestor_of(bad, cand_real) for bad in forbidden_sub) or check_protected_file_path(cand_real, protected_paths):
-                raise ValueError(f"禁止浏览受保护目录：{raw_path.strip()}")
             target = candidate
     else:
         target = os.path.abspath(os.path.expanduser(fallback_root)) if fallback_root else home_real
