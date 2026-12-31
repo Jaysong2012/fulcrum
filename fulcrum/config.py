@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit
 
+from fulcrum.core.projects import ProjectConfig, ProjectWorkspaceConfig, parse_projects_dict
 from fulcrum.core.waterline import TokenWaterlineConfig
 
 DEFAULT_PERMISSION_MODE = "full_auto"
@@ -601,6 +602,7 @@ class FulcrumConfig:
     execution: ExecutionConfig = field(default_factory=ExecutionConfig)
     profiles: Dict[str, WorkerProfileConfig] = field(default_factory=dict)
     prompts: PromptsConfig = field(default_factory=PromptsConfig)
+    projects: Dict[str, ProjectConfig] = field(default_factory=dict)
     solo_mode: bool = False
 
     @property
@@ -1233,6 +1235,12 @@ def config_from_dict(path: str, user_raw: Dict[str, Any], *, prepare_dirs: bool 
             prof.tier = validated["tier"]
             prof.domains = validated["domains"]
 
+    projects_cfg = parse_projects_dict(
+        expanded.get("projects"),
+        data_dir=data_dir,
+        strict_paths=False,
+    )
+
     return FulcrumConfig(
         config_path=path,
         raw=expanded,
@@ -1255,6 +1263,7 @@ def config_from_dict(path: str, user_raw: Dict[str, Any], *, prepare_dirs: bool 
         execution=execution,
         profiles=profiles,
         prompts=prompts_cfg,
+        projects=projects_cfg,
     )
 
 
@@ -1283,6 +1292,10 @@ def persist_config(config: FulcrumConfig) -> None:
     if config.execution:
         payload["execution"] = config.execution.to_dict()
     payload["profiles"] = {pid: pc.to_dict() for pid, pc in (config.profiles or {}).items()}
+    if config.projects:
+        payload["projects"] = {pid: pc.to_dict() for pid, pc in config.projects.items()}
+    else:
+        payload.pop("projects", None)
     if config.prompts and not config.prompts.is_empty():
         payload["prompts"] = config.prompts.to_dict()
 

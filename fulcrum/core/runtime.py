@@ -273,6 +273,8 @@ class _LiveHandle:
         self.failover_retried = False
         self.system_prompt = ""
         self.work_dir = ""
+        self.extra_dirs: List[str] = []
+        self.writable_extra_dirs: List[str] = []
         self.on_event: Optional[Callable[[StreamEvent], None]] = None
         self.on_complete: Optional[Callable[[SessionRecord, str, bool], None]] = None
 
@@ -451,8 +453,12 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
         work_dir: str,
         on_event: Callable[[StreamEvent], None],
         on_complete: Callable[[SessionRecord, str, bool], None],
+        extra_dirs: Optional[List[str]] = None,
+        writable_extra_dirs: Optional[List[str]] = None,
     ) -> str:
         slot = session.execution_slot
+        req_extra_dirs = list(extra_dirs or [])
+        req_writable_dirs = list(writable_extra_dirs or [])
         handles_to_stop: List[_LiveHandle] = []
         reused_mode = ""
         with self._lock:
@@ -475,7 +481,9 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
                         break
             if existing and existing.proc and existing.proc.poll() is None:
                 if (existing.session.task_id == session.task_id and existing.session.session_id == session.session_id
-                        and existing.work_dir == work_dir and existing.system_prompt == system_prompt):
+                        and existing.work_dir == work_dir and existing.system_prompt == system_prompt
+                        and existing.extra_dirs == req_extra_dirs
+                        and existing.writable_extra_dirs == req_writable_dirs):
                     with existing.lock:
                         was_idle = existing.inflight_turns == 0
                         if was_idle:
@@ -524,6 +532,8 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
             failover_retried=False,
             on_event=on_event,
             on_complete=on_complete,
+            extra_dirs=req_extra_dirs,
+            writable_extra_dirs=req_writable_dirs,
         )
         return mode
 
@@ -552,6 +562,8 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
         on_event: Callable[[StreamEvent], None],
         on_complete: Callable[[SessionRecord, str, bool], None],
         previous_handle: Optional[_LiveHandle] = None,
+        extra_dirs: Optional[List[str]] = None,
+        writable_extra_dirs: Optional[List[str]] = None,
     ) -> None:
         norm_scope = normalize_session_scope(getattr(session, "session_scope", "owner"))
         is_ext_ro = norm_scope == "external_readonly"
@@ -592,7 +604,11 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
                 extra_args=list(agent_cfg.extra_args) if agent_cfg else [],
                 settings_path=settings_path,
                 cwd=cwd,
-                extra_dirs=[self.config.reports_dir] if (seat.is_chief and not is_ext_ro) else [],
+                extra_dirs=(
+                    ([self.config.reports_dir] if (seat.is_chief and not is_ext_ro) else [])
+                    + list(extra_dirs or [])
+                ),
+                writable_extra_dirs=list(writable_extra_dirs or []),
                 enable_permission_prompt_stdio=bool(self.tool_permissions) and not is_ext_ro,
                 gateway_env=proc_env,
                 gateway_slot=gw_slot,
@@ -621,6 +637,8 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
         handle.system_prompt = system_prompt
         handle.work_dir = work_dir
         handle.cwd = cwd
+        handle.extra_dirs = list(extra_dirs or [])
+        handle.writable_extra_dirs = list(writable_extra_dirs or [])
         handle.on_event = on_event
         handle.on_complete = on_complete
 
@@ -857,6 +875,7 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
                                         tname, inp, protected_paths, cwd=h.cwd,
                                         readable_reports="" if is_ext_ro else (self.config.reports_dir if h.seat.is_chief else ""),
                                         session_scope=h_scope, read_only=is_ext_ro,
+                                        readonly_dirs=h.extra_dirs,
                                     )
                                     if hit:
                                         # This stream contains the proposed call. Claude's synchronous
@@ -1077,7 +1096,8 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
             self._launch_handle(
                 seat=h.seat, session=h.session, prompt=prompt, system_prompt=h.system_prompt,
                 work_dir=h.work_dir, run_dir=h.run_dir, use_resume=use_resume,
-                failover_retried=failover_retried, on_event=h.on_event, on_complete=h.on_complete, previous_handle=h,
+                failover_retried=failover_retried, on_event=h.on_event, on_complete=h.on_complete,
+                previous_handle=h, extra_dirs=h.extra_dirs, writable_extra_dirs=h.writable_extra_dirs,
             )
         except Exception as exc:
             h.session.status = "failed"
@@ -1248,10 +1268,23 @@ class CodexRuntime(BaseAgentRuntime):
         work_dir: str,
         on_event: Callable[[StreamEvent], None],
         on_complete: Callable[[SessionRecord, str, bool], None],
+        extra_dirs: Optional[List[str]] = None,
+        writable_extra_dirs: Optional[List[str]] = None,
     ) -> str:
         run_dir = os.path.join(self.config.tasks_dir, session.task_id)
         os.makedirs(run_dir, mode=0o700, exist_ok=True)
-        job = (seat, session, prompt, system_prompt, work_dir, run_dir, on_event, on_complete)
+        job = (
+            seat,
+            session,
+            prompt,
+            system_prompt,
+            work_dir,
+            run_dir,
+            on_event,
+            on_complete,
+            list(extra_dirs or []),
+            list(writable_extra_dirs or []),
+        )
         with self._lock:
             slot = session.execution_slot
             self._seat_by_slot[slot] = seat.id
@@ -1283,12 +1316,17 @@ class CodexRuntime(BaseAgentRuntime):
 
     def _drain_seat_loop(self, seat_id: str, job: Tuple[Any, ...]) -> None:
         while True:
-            seat, session, prompt, system_prompt, work_dir, run_dir, on_event, on_complete = job
+            seat, session, prompt, system_prompt, work_dir, run_dir, on_event, on_complete = job[:8]
+            extra_dirs = list(job[8]) if len(job) > 8 else []
+            writable_extra_dirs = list(job[9]) if len(job) > 9 else []
             try:
                 with self._lock:
                     self._in_turn[seat_id] = True
-                self._run_turn(seat, session, prompt, system_prompt, work_dir, run_dir,
-                               bool(session.initialized and session.session_id), False, on_event, on_complete)
+                self._run_turn(
+                    seat, session, prompt, system_prompt, work_dir, run_dir,
+                    bool(session.initialized and session.session_id), False, on_event, on_complete,
+                    extra_dirs=extra_dirs, writable_extra_dirs=writable_extra_dirs,
+                )
             except Exception as exc:
                 with self._lock:
                     self._in_turn.pop(seat_id, None)
@@ -1331,6 +1369,9 @@ class CodexRuntime(BaseAgentRuntime):
         failover_retried: bool,
         on_event: Callable[[StreamEvent], None],
         on_complete: Callable[[SessionRecord, str, bool], None],
+        *,
+        extra_dirs: Optional[List[str]] = None,
+        writable_extra_dirs: Optional[List[str]] = None,
     ) -> None:
         norm_scope = normalize_session_scope(getattr(session, "session_scope", "owner"))
         is_ext_ro = norm_scope == "external_readonly"
@@ -1359,6 +1400,8 @@ class CodexRuntime(BaseAgentRuntime):
                 use_resume=use_resume,
                 binary=codex_bin,
                 extra_args=list(agent_cfg.extra_args) if agent_cfg else [],
+                extra_dirs=list(extra_dirs or []),
+                writable_extra_dirs=list(writable_extra_dirs or []),
                 include_charter=include_charter,
                 gateway_env=proc_env,
                 gateway_slot=gw_slot,
@@ -1498,6 +1541,7 @@ class CodexRuntime(BaseAgentRuntime):
                                     itype, item, protected_paths=protected_paths, cwd=work_dir,
                                     readable_reports="" if is_ext_ro else (self.config.reports_dir if seat.is_chief else ""),
                                     session_scope=norm_scope, read_only=is_ext_ro,
+                                    readonly_dirs=extra_dirs or (),
                                 )
                                 if hit:
                                     l3_blocked = hit
@@ -1671,8 +1715,11 @@ class CodexRuntime(BaseAgentRuntime):
                     if used_tool:
                         retry_prompt = ("The gateway interrupted this turn. Check the results of previous tool calls "
                                         "before continuing the original request. Avoid repeating completed steps.\n" + prompt)
-                    self._run_turn(seat, session, retry_prompt, system_prompt, work_dir, run_dir,
-                                   session.initialized, True, on_event, on_complete)
+                    self._run_turn(
+                        seat, session, retry_prompt, system_prompt, work_dir, run_dir,
+                        session.initialized, True, on_event, on_complete,
+                        extra_dirs=extra_dirs, writable_extra_dirs=writable_extra_dirs,
+                    )
                     return
 
         if is_err:
@@ -1750,12 +1797,16 @@ class _PoolHandle:
         is_chief: bool = False,
         seat_name: str = "",
         session: Optional[SessionRecord] = None,
+        extra_dirs: Optional[List[str]] = None,
+        writable_extra_dirs: Optional[List[str]] = None,
     ) -> None:
         self.instance = instance
         self.adapter = adapter
         self.run_dir = run_dir
         self.extra_args = list(extra_args or [])
         self.extra_env = dict(extra_env or {})
+        self.extra_dirs = list(extra_dirs or [])
+        self.writable_extra_dirs = list(writable_extra_dirs or [])
         self.preferred_gateway = preferred_gateway
         self.is_chief = is_chief
         self.seat_name = seat_name or instance.profile_id or instance.agent_id
@@ -2205,6 +2256,8 @@ class WorkerPool:
         seat_name: str = "",
         session: Optional[SessionRecord] = None,
         initial_turn_count: int = 0,
+        extra_dirs: Optional[List[str]] = None,
+        writable_extra_dirs: Optional[List[str]] = None,
         on_event: Optional[Callable[[StreamEvent], None]] = None,
         on_complete: Optional[Callable[[WorkerInstance, TurnOutcome], None]] = None,
     ) -> WorkerInstance:
@@ -2279,6 +2332,8 @@ class WorkerPool:
             is_chief=is_chief,
             seat_name=seat_name or (profile.name if profile and profile.name else ""),
             session=session,
+            extra_dirs=extra_dirs,
+            writable_extra_dirs=writable_extra_dirs,
         )
 
         while True:
@@ -2920,7 +2975,11 @@ class WorkerPool:
             extra_args=list(h.extra_args),
             extra_env=merged_extra_env,
             settings_path=settings_path,
-            extra_dirs=[self.config.reports_dir] if (h.is_chief and adapter.id == "claude" and not is_ext_ro) else [],
+            extra_dirs=(
+                ([self.config.reports_dir] if (h.is_chief and adapter.id == "claude" and not is_ext_ro) else [])
+                + list(h.extra_dirs or [])
+            ),
+            writable_extra_dirs=list(h.writable_extra_dirs or []),
             enable_permission_prompt_stdio=bool(
                 self.tool_permissions and adapter.capabilities.supports_permission_prompt_stdio and not is_ext_ro
             ),
@@ -4518,6 +4577,8 @@ class CompositeRuntime(BaseAgentRuntime):
         work_dir: str,
         on_event: Callable[[StreamEvent], None],
         on_complete: Callable[[SessionRecord, str, bool], None],
+        extra_dirs: Optional[List[str]] = None,
+        writable_extra_dirs: Optional[List[str]] = None,
     ) -> str:
         legacy_rt = self._for_seat(seat)
         if legacy_rt is not None:
@@ -4529,6 +4590,8 @@ class CompositeRuntime(BaseAgentRuntime):
                 work_dir=work_dir,
                 on_event=on_event,
                 on_complete=on_complete,
+                extra_dirs=extra_dirs,
+                writable_extra_dirs=writable_extra_dirs,
             )
 
         # Route any third-party registered CLI adapter (e.g. gemini / mock adapter) via WorkerPool
@@ -4591,6 +4654,8 @@ class CompositeRuntime(BaseAgentRuntime):
             seat_name=seat.name,
             session=session,
             initial_turn_count=max(int(session.turn_count or 0), 1 if (session.initialized and session.session_id) else 0),
+            extra_dirs=extra_dirs,
+            writable_extra_dirs=writable_extra_dirs,
             on_event=bridge_event,
             on_complete=bridge_complete,
         )

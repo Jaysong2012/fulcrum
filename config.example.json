@@ -1,6 +1,7 @@
 {
   "node_name": "local-workstation",
   "workspace_root": "~/workspace",
+  "projects": {},
   "agents": {
     "claude": {
       "enabled": true,

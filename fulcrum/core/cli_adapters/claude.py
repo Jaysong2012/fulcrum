@@ -267,9 +267,13 @@ class ClaudeCodeAdapter(AgentCliAdapter):
         if spec.system_prompt is not None:
             cmd.extend(["--append-system-prompt", spec.system_prompt])
         cmd.extend(["--add-dir", spec.work_dir])
-        for extra_dir in spec.extra_dirs:
+        seen_dirs = {os.path.realpath(spec.work_dir)}
+        for extra_dir in [*(spec.extra_dirs or []), *(spec.writable_extra_dirs or [])]:
             if extra_dir:
-                cmd.extend(["--add-dir", extra_dir])
+                rp = os.path.realpath(extra_dir)
+                if rp not in seen_dirs:
+                    seen_dirs.add(rp)
+                    cmd.extend(["--add-dir", extra_dir])
         cmd.extend(self.permission_flags(perm_mode))
         if spec.enable_permission_prompt_stdio and perm_mode in ("safe", "managed"):
             cmd.extend(["--permission-prompt-tool", "stdio"])

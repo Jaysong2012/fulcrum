@@ -34,6 +34,7 @@ _ANSI_MAGENTA = "\033[35m"
 
 _REPL_HELP_TEXT = """可用本地终端指令：
   /help               显示本帮助
+  /project [id|main]  切换专属项目工作空间（owner:project:<id>）或回到全局 owner:main
   /topic [slug|main]  切换 Layer 2 话题分片（owner:topic:<slug>）或回到 owner:main
   /channel [id]       查看或切换当前对话频道（如 /channel web:chief 与 Web 控制台同步）
   /history [N]        查看当前频道最近 N 条历史消息（默认 10）
@@ -43,7 +44,7 @@ _REPL_HELP_TEXT = """可用本地终端指令：
   中断当前轮次        执行中按 Ctrl+C 请求停止当前轮次并返回提示符
 
 可用内核 0-Token 指令（直接发送即可，不消耗模型 Token）：
-  /board · /team · /done · /status · /workers · /agents · /topics · /items
+  /board · /team · /done · /projects · /watch · /steer · /status · /workers · /agents · /topics · /items
   /goals · /goal <目标> [| 范围] · /todo · #N <选项|拒绝> · /approve <id> · /reject <id>
   /inject <instance_id> <指令> · /gateway [auto|<id>] · /stop · /new"""
 
@@ -715,6 +716,7 @@ class DaemonChatTransport:
         channel_id: str,
         text: str,
         topic_slug: str,
+        project_id: str = "",
         message_id: str,
     ) -> Dict[str, Any]:
         payload: Dict[str, Any] = {
@@ -726,10 +728,12 @@ class DaemonChatTransport:
         }
         if topic_slug:
             payload["topic_slug"] = topic_slug
+        if project_id:
+            payload["project_id"] = project_id
         return self._http_json("POST", "/api/chat", payload, timeout=30.0)
 
     def stop_turn(self, *, seat_id: str, leader_key: str) -> Dict[str, Any]:
-        if leader_key.startswith(("owner:topic:", "owner:ch:")):
+        if leader_key.startswith(("owner:topic:", "owner:project:", "owner:ch:")):
             return self._http_json("POST", "/api/leaders/stop", {"leader_key": leader_key}, timeout=10.0)
         return self._http_json("POST", f"/api/seats/{urllib.parse.quote(seat_id, safe='')}/stop", {}, timeout=10.0)
 
@@ -807,6 +811,7 @@ class StandaloneChatTransport:
         channel_id: str,
         text: str,
         topic_slug: str,
+        project_id: str = "",
         message_id: str,
     ) -> Dict[str, Any]:
         if not self.adapter:
@@ -814,6 +819,8 @@ class StandaloneChatTransport:
         meta: Dict[str, Any] = {}
         if topic_slug:
             meta["topic_slug"] = topic_slug
+        if project_id:
+            meta["project_id"] = project_id
         msg = InboundMessage(
             source=self.adapter.name,
             channel_id=channel_id,
@@ -835,7 +842,7 @@ class StandaloneChatTransport:
     def stop_turn(self, *, seat_id: str, leader_key: str) -> Dict[str, Any]:
         if not self.kernel:
             return {"ok": False, "error": "kernel_not_started"}
-        if leader_key.startswith(("owner:topic:", "owner:ch:")):
+        if leader_key.startswith(("owner:topic:", "owner:project:", "owner:ch:")):
             return self.kernel.stop_leader(leader_key)
         stopped = self.kernel.stop_seat(seat_id)
         return {"ok": True, "seat_id": seat_id, "stopped": stopped}
@@ -874,6 +881,7 @@ class ChatSession:
         *,
         seat_id: str = "",
         topic_slug: str = "",
+        project_id: str = "",
         channel_id: str = "",
         attach: bool = False,
         standalone: bool = False,
@@ -892,6 +900,17 @@ class ChatSession:
         self.cfg = cfg
         self.seat_id = str(seat_id or cfg.chief.id).strip() or cfg.chief.id
         self.topic_slug = str(topic_slug or "").strip()
+        raw_proj = str(project_id or "").strip()
+        if raw_proj:
+            from fulcrum.core.projects import normalize_project_id
+
+            norm_pid = normalize_project_id(raw_proj)
+            proj_obj = (getattr(cfg, "projects", {}) or {}).get(norm_pid)
+            if proj_obj is None or not proj_obj.enabled:
+                raise ValueError(f"未找到已启用的项目 `{norm_pid}`。请先通过 `fulcrum project list` 查看或 `fulcrum project add` 注册。")
+            self.project_id = norm_pid
+        else:
+            self.project_id = ""
         self._explicit_channel = bool(str(channel_id or "").strip())
         self.channel_id = str(channel_id or "").strip() or self._default_channel_id()
         self.attach = bool(attach)
@@ -912,6 +931,8 @@ class ChatSession:
         self.transport: Optional[Any] = None
 
     def _default_channel_id(self) -> str:
+        if self.project_id:
+            return f"web:{self.seat_id}:project:{self.project_id}"
         if self.topic_slug:
             return f"cli:{self.seat_id}:{self.topic_slug}"
         return f"cli:{self.seat_id}"
@@ -926,6 +947,7 @@ class ChatSession:
             self.channel_id,
             session_scope="owner",
             topic_slug=self.topic_slug,
+            project_id=self.project_id,
             leader_per_channel=bool(getattr(self.cfg.execution, "leader_per_channel", False)),
         )
         return route.leader_key
@@ -973,6 +995,7 @@ class ChatSession:
                 channel_id=self.channel_id,
                 text=text,
                 topic_slug=self.topic_slug,
+                project_id=self.project_id,
                 message_id=mid,
             )
         except Exception as exc:
@@ -1061,6 +1084,38 @@ class ChatSession:
         if cmd in ("/help", ":help"):
             self.renderer.write_line(_REPL_HELP_TEXT)
             return True, False
+        if cmd == "/project":
+            if not arg:
+                self.renderer.write_line(
+                    f"当前项目分片：`{self.project_id or '(global)'}` · leader=`{self.current_leader_key}` · channel=`{self.channel_id}`"
+                )
+            elif arg.lower() in ("main", "off", "none", "-", "clear", "global"):
+                self.project_id = ""
+                if not self._explicit_channel:
+                    self.channel_id = self._default_channel_id()
+                self.renderer.write_line(
+                    f"已切回全局主控：`{self.current_leader_key}`（channel=`{self.channel_id}`）"
+                )
+            else:
+                from fulcrum.core.projects import normalize_project_id
+
+                try:
+                    norm_pid = normalize_project_id(arg)
+                except ValueError as exc:
+                    self.renderer.write_line(f"无效项目 ID：{exc}", to_err=True)
+                    return True, False
+                proj_obj = (getattr(self.cfg, "projects", {}) or {}).get(norm_pid)
+                if proj_obj is None or not proj_obj.enabled:
+                    self.renderer.write_line(f"未找到已启用的项目 `{norm_pid}`（可发 `/projects` 查看）。", to_err=True)
+                    return True, False
+                self.project_id = norm_pid
+                self.topic_slug = ""
+                if not self._explicit_channel:
+                    self.channel_id = self._default_channel_id()
+                self.renderer.write_line(
+                    f"已切换项目工作空间：`📁 {norm_pid}` · leader=`{self.current_leader_key}`（channel=`{self.channel_id}`）"
+                )
+            return True, False
         if cmd == "/topic":
             if not arg:
                 self.renderer.write_line(
@@ -1075,6 +1130,7 @@ class ChatSession:
                 )
             else:
                 self.topic_slug = arg
+                self.project_id = ""
                 if not self._explicit_channel:
                     self.channel_id = self._default_channel_id()
                 self.renderer.write_line(

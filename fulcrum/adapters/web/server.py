@@ -342,25 +342,59 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
             else:
                 self._send_json(k.workbench_done())
             return
+        if path == "/api/fs/browse":
+            if req_scope == "external_readonly":
+                self._send_json({"error": "readonly_scope_forbidden"}, HTTPStatus.FORBIDDEN)
+                return
+            from fulcrum.core.guardrails import collect_protected_paths
+            from fulcrum.core.projects import browse_local_directories
+
+            raw_p = (qs.get("path") or [""])[0].strip()
+            try:
+                listing = browse_local_directories(
+                    raw_p,
+                    fallback_root=k.config.workspace_root,
+                    data_dir=k.config.data_dir,
+                    protected_paths=collect_protected_paths(k.config),
+                )
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                return
+            self._send_json(listing)
+            return
+        if path == "/api/projects":
+            if req_scope == "external_readonly":
+                self._send_json({"error": "readonly_scope_forbidden"}, HTTPStatus.FORBIDDEN)
+                return
+            inspect_git = (qs.get("inspect_git") or ["1"])[0].lower() not in ("0", "false", "no")
+            self._send_json({"projects": k.list_projects(inspect_git=inspect_git, session_scope=req_scope)})
+            return
         if path == "/api/instances":
             include_released = (qs.get("include_released") or ["1"])[0].lower() in ("1", "true", "yes")
             agent_id = (qs.get("agent") or [""])[0].strip()
             status = (qs.get("status") or [""])[0].strip()
+            project_id = (qs.get("project") or qs.get("project_id") or [""])[0].strip()
             try:
                 limit = min(200, max(1, int((qs.get("limit") or ["50"])[0])))
             except ValueError:
                 self._send_json({"error": "Invalid limit"}, HTTPStatus.BAD_REQUEST)
                 return
+            try:
+                insts = k.list_instances(
+                    include_released=include_released,
+                    agent_id=agent_id,
+                    status=status,
+                    project_id=project_id,
+                    limit=limit,
+                )
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                return
             with k._dispatch_lock:
                 queued_n = len(k._pending_dispatches)
             self._send_json(
                 {
-                    "instances": k.list_instances(
-                        include_released=include_released,
-                        agent_id=agent_id,
-                        status=status,
-                        limit=limit,
-                    ),
+                    "instances": insts,
                     "active_worker_count": k.active_worker_count(),
                     "max_concurrent_workers": k.max_concurrent_workers(),
                     "active_write_worker_count": k.active_write_worker_count(),
@@ -566,9 +600,25 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                 raw_topic = str(body.get("topic_slug") or "").strip()
                 if raw_topic and req_scope == "owner":
                     msg_meta["topic_slug"] = raw_topic
+                raw_proj = str(body.get("project_id") or body.get("project") or "").strip()
+                norm_proj = ""
+                if raw_proj and req_scope == "owner":
+                    from fulcrum.core.projects import normalize_project_id
+
+                    try:
+                        norm_proj = normalize_project_id(raw_proj)
+                    except ValueError as exc:
+                        self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                        return
+                    proj_obj = (getattr(k.config, "projects", {}) or {}).get(norm_proj)
+                    if proj_obj is None or not proj_obj.enabled:
+                        self._send_json({"error": f"Unknown or disabled project: {norm_proj}"}, HTTPStatus.NOT_FOUND)
+                        return
+                    msg_meta["project_id"] = norm_proj
+                default_ch = f"web:{seat_id}:project:{norm_proj}" if (norm_proj and req_scope == "owner") else f"web:{seat_id}"
                 msg = InboundMessage(
                     source=self.adapter.name,
-                    channel_id=str(body.get("channel_id") or f"web:{seat_id}"),
+                    channel_id=str(body.get("channel_id") or default_ch),
                     target_seat=seat_id,
                     text=text,
                     sender_id="owner" if req_scope == "owner" else str(body.get("sender_id") or "external"),
@@ -709,6 +759,16 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                 else:
                     raise ValueError("domains must be a list of strings or a comma-separated string")
                 raw_cr_round = 1 if body.get("cr_round") is None else body.get("cr_round")
+                raw_proj_id = _opt_str("project_id") or _opt_str("project")
+                raw_linked = body.get("linked_projects")
+                if raw_linked is None:
+                    linked_projs: List[str] = []
+                elif isinstance(raw_linked, str):
+                    linked_projs = [p.strip() for p in raw_linked.split(",") if p.strip()]
+                elif isinstance(raw_linked, list) and all(isinstance(p, str) for p in raw_linked):
+                    linked_projs = [p.strip() for p in raw_linked if p.strip()]
+                else:
+                    raise ValueError("linked_projects must be a list of strings or a comma-separated string")
                 res = k.dispatch_worker_task(
                     worker=raw_worker or "auto",
                     title=title,
@@ -746,15 +806,21 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                     base_ref=_opt_str("base_ref"),
                     prior_review_summary=_opt_str("prior_review_summary"),
                     verification_evidence=_opt_str("verification_evidence"),
-                    required_checks=checks_list,
+                    required_checks=checks_list if "required_checks" in body else None,
+                    project_id=raw_proj_id,
+                    linked_projects=linked_projs,
                     allow_zero_static_workers=not bool(getattr(k.config, "solo_mode", False)),
                 )
                 if not res.get("ok") and res.get("error") in (
                     "readonly_scope_cannot_write",
+                    "readonly_scope_forbidden",
                     "forged_caller_leader_key",
                     "multi_identity_disabled",
                 ):
                     self._send_json(res, HTTPStatus.FORBIDDEN)
+                    return
+                if not res.get("ok") and res.get("error") == "project_readonly":
+                    self._send_json(res, HTTPStatus.CONFLICT)
                     return
                 self._send_json(res)
                 return
@@ -1205,6 +1271,69 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "updated": updated})
                 return
 
+            if path == "/api/fs/pick-directory":
+                from fulcrum.core.projects import pick_native_directory
+
+                prompt_txt = str(body.get("prompt") or "选择项目目录").strip()[:80]
+                init_dir = str(body.get("initial_dir") or "").strip()
+                res = pick_native_directory(prompt=prompt_txt, initial_dir=init_dir)
+                self._send_json(res)
+                return
+
+            if path == "/api/projects":
+                pid = str(body.get("id") or body.get("project_id") or "").strip()
+                raw_p = str(body.get("path") or "").strip()
+                if not pid and raw_p:
+                    proj = k.config_service.register_project_from_path(
+                        raw_p,
+                        session_scope=post_scope,
+                        access=str(body.get("access") or "read_write"),
+                    )
+                    self._send_json({"ok": True, "project": proj}, HTTPStatus.CREATED)
+                    return
+                if not pid:
+                    pid = str(body.get("name") or "").strip()
+                if not pid:
+                    self._send_json({"error": "Project path or id is required"}, HTTPStatus.BAD_REQUEST)
+                    return
+                proj = k.config_service.upsert_project(
+                    pid,
+                    body,
+                    session_scope=post_scope,
+                    require_dirs_exist=bool(body.get("require_dirs_exist", True)),
+                )
+                self._send_json({"ok": True, "project": proj}, HTTPStatus.CREATED)
+                return
+
+            if resource == "projects" and action is None:
+                proj = k.config_service.upsert_project(
+                    item_id,
+                    body,
+                    session_scope=post_scope,
+                    require_dirs_exist=bool(body.get("require_dirs_exist", True)),
+                )
+                self._send_json({"ok": True, "project": proj})
+                return
+
+            if resource == "projects" and action == "workspaces":
+                proj = k.config_service.add_project_workspace(
+                    item_id,
+                    body,
+                    session_scope=post_scope,
+                    require_exists=bool(body.get("require_exists", True)),
+                )
+                self._send_json({"ok": True, "project": proj})
+                return
+
+            if resource == "projects" and action == "toggle-workspace":
+                proj = k.config_service.toggle_project_workspace_access(
+                    item_id,
+                    str(body.get("target") or body.get("path") or ""),
+                    session_scope=post_scope,
+                )
+                self._send_json({"ok": True, "project": proj})
+                return
+
             if path == "/api/gc":
                 res = k.run_gc(
                     worktrees=bool(body.get("worktrees", True)),
@@ -1252,6 +1381,15 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
             return
         k = self.adapter.kernel
         try:
+            if resource == "projects" and action is None:
+                res = k.config_service.delete_project(item_id, session_scope="owner")
+                self._send_json(res)
+                return
+            if resource == "projects" and action == "workspaces":
+                target = (qs.get("target") or qs.get("path") or qs.get("label") or [""])[0].strip()
+                proj = k.config_service.remove_project_workspace(item_id, target, session_scope="owner")
+                self._send_json({"ok": True, "project": proj})
+                return
             if resource == "gateways" and action is None:
                 gid = item_id
                 k.delete_gateway(gid)

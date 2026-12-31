@@ -28,6 +28,13 @@
         <button class="nav-item" data-view="ops"><span class="nav-ico">⚡</span><span class="nav-title">自动化与黑板</span></button>
         <button class="nav-item" data-view="setup"><span class="nav-ico">⚙️</span><span class="nav-title">设置</span> <span class="badge badge-err hidden" id="badge-setup">!</span></button>
       </nav>
+      <div class="sidebar-projects" aria-label="项目工作空间">
+        <div class="sidebar-projects-head">
+          <span>📁 项目</span>
+          <button type="button" class="btn-icon" id="btn-project-new" title="新建项目工作区">＋</button>
+        </div>
+        <div id="sidebar-projects-list" class="sidebar-projects-list"></div>
+      </div>
       <div class="sidebar-footer">
         <button class="btn-ghost" id="btn-theme-toggle" type="button" title="切换浅色 / 深色主题">🌙 深色</button>
         <button class="btn-ghost" id="btn-auth-token" type="button">连接凭据</button>
@@ -156,6 +163,14 @@
           <details class="card form-card" id="manual-dispatch-panel" style="margin-bottom: 14px;">
             <summary style="cursor:pointer; font-weight:650;">🚀 手动动态派发任务</summary>
             <form id="dispatch-form" class="grid-form">
+              <label>
+                <span>目标项目 project（可选，自动挂载多目录与隔离 Worktree）</span>
+                <select id="disp-project"><option value="">全局工作区（不限定项目）</option></select>
+              </label>
+              <label>
+                <span>关联其他项目 linked_projects（可选，逗号分隔，同改多仓）</span>
+                <input id="disp-linked-projects" type="text" placeholder="例如：doppel, shared-lib" />
+              </label>
               <label>
                 <span>目标 Agent CLI</span>
                 <select id="disp-agent"></select>
@@ -372,6 +387,158 @@
           </div>
         </div>
       </section>
+
+      <!-- Dedicated Project Workspace View (Orca-style per-project workspace) -->
+      <section id="view-project" class="view">
+        <div class="project-workspace-shell">
+          <div class="project-hero-card">
+            <div class="project-hero-top">
+              <div>
+                <div class="project-hero-title-row">
+                  <span style="font-size:18px;">📁</span>
+                  <h2 id="proj-title" style="margin:0; font-size:17px;">未选择项目</h2>
+                  <code id="proj-id-pill" class="obs-worker-id">-</code>
+                  <span class="pill role-badge" id="proj-leader-pill">owner:project:-</span>
+                </div>
+                <p id="proj-desc" class="muted" style="margin-top:4px;"></p>
+              </div>
+              <div class="btn-row">
+                <button type="button" class="btn-sm" id="btn-proj-add-ws">＋ 添加目录</button>
+                <button type="button" class="btn-sm" id="btn-proj-edit">✏️ 编辑项目</button>
+                <button type="button" class="btn-sm btn-danger" id="btn-proj-delete">🗑️ 移除</button>
+              </div>
+            </div>
+            <div id="proj-ws-strip" class="project-ws-strip"></div>
+            <div id="proj-meta-notes" class="muted" style="font-size:12px; margin-top:6px;"></div>
+            <div class="project-subtabs" id="project-subtabs">
+              <button type="button" class="obs-tab active" data-proj-tab="chat">💬 项目对话</button>
+              <button type="button" class="obs-tab" data-proj-tab="workers">🤖 本项目 Worker <span id="proj-workers-count"></span></button>
+              <button type="button" class="obs-tab" data-proj-tab="dispatch">🚀 向本项目派发</button>
+            </div>
+          </div>
+
+          <div id="proj-pane-chat" class="project-pane active">
+            <div id="proj-chat-messages" class="chat-messages" role="log" aria-label="项目专属对话"></div>
+            <div class="composer-area">
+              <form id="proj-chat-form" class="chat-composer">
+                <textarea id="proj-chat-input" rows="2" placeholder="围绕当前项目直接下达目标或对话（自动聚焦本项目的全部工作区与规范）…"></textarea>
+                <button type="submit" id="proj-chat-send" class="btn-primary">发送</button>
+              </form>
+              <div id="proj-chat-status" class="muted" role="status"></div>
+            </div>
+          </div>
+
+          <div id="proj-pane-workers" class="project-pane hidden">
+            <div class="panel-pad goal-panel">
+              <div id="proj-workers-list" class="card-stack"></div>
+            </div>
+          </div>
+
+          <div id="proj-pane-dispatch" class="project-pane hidden">
+            <div class="panel-pad goal-panel">
+              <form id="proj-dispatch-form" class="card grid-form">
+                <label>
+                  <span>Agent CLI</span>
+                  <select id="pdisp-agent">
+                    <option value="">沿用项目 / 全局默认</option>
+                    <option value="claude">claude</option>
+                    <option value="codex">codex</option>
+                  </select>
+                </label>
+                <label>
+                  <span>角色 worker_role</span>
+                  <select id="pdisp-role">
+                    <option value="coding">coding（编码 · 各可写 Git 仓自动隔离 Worktree）</option>
+                    <option value="architect">architect（架构设计 · 只读）</option>
+                    <option value="review">review（交叉代码审查 · 只读）</option>
+                    <option value="research">research（只读调研）</option>
+                  </select>
+                </label>
+                <div class="span-2">
+                  <div class="muted" style="margin-bottom:5px;">关联其他项目（可选：允许单 Worker 同时修改多个关联项目，每个可写 Git 仓库各自建隔离 Worktree）</div>
+                  <div id="pdisp-linked-boxes" class="proj-linked-boxes"></div>
+                </div>
+                <label class="span-2">
+                  <span>任务标题 *</span>
+                  <input id="pdisp-title" type="text" required placeholder="例如：联动修改后端接口与客户端 SDK" />
+                </label>
+                <label class="span-2">
+                  <span>任务指令 Prompt *</span>
+                  <textarea id="pdisp-prompt" rows="4" required placeholder="描述要在本项目（及勾选的关联项目）中完成的工作…"></textarea>
+                </label>
+                <div class="span-2 form-actions">
+                  <button type="submit" class="btn-primary" id="btn-pdisp-submit">🚀 派发到本项目</button>
+                  <span id="pdisp-status" class="form-status" role="status"></span>
+                </div>
+              </form>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <dialog id="folder-browser-dialog" aria-labelledby="folder-browser-title">
+        <div class="fb-head">
+          <h2 id="folder-browser-title" style="margin:0; font-size:15px;">选择本地目录</h2>
+          <button type="button" class="btn-sm" id="btn-fb-up">⬆ 上一级</button>
+        </div>
+        <div class="fb-path-row">
+          <input id="fb-path-input" type="text" placeholder="输入或粘贴本地目录路径，回车跳转…" />
+          <button type="button" class="btn-sm" id="btn-fb-go">打开</button>
+        </div>
+        <div id="fb-list" class="fb-list"></div>
+        <div class="form-actions" style="margin-top:10px; justify-content:space-between;">
+          <span id="fb-status" class="form-status" role="status"></span>
+          <div class="btn-row">
+            <button type="button" class="btn-sm" id="btn-fb-cancel">取消</button>
+            <button type="button" class="btn-primary" id="btn-fb-choose">✓ 选择当前目录</button>
+          </div>
+        </div>
+      </dialog>
+
+      <dialog id="project-editor-dialog" aria-labelledby="project-editor-title">
+        <h2 id="project-editor-title">编辑项目设置</h2>
+        <form id="project-editor-form" class="grid-form" style="min-width:min(480px, 85vw);">
+          <input id="pe-id" type="hidden" />
+          <label class="span-2">
+            <span>显示名称</span>
+            <input id="pe-name" type="text" placeholder="例如：Fulcrum 工作台" />
+          </label>
+          <label class="span-2">
+            <span>一句话简介（方便 Chief 全局识别）</span>
+            <input id="pe-desc" type="text" placeholder="可选：简述项目用途" />
+          </label>
+          <label class="span-2">
+            <span>项目约定 / 注意事项（可选）</span>
+            <textarea id="pe-notes" rows="2" placeholder="可选：例如不引入第三方依赖、关键测试命令等"></textarea>
+          </label>
+          <details class="span-2" style="margin-top:2px;">
+            <summary class="muted" style="cursor:pointer;">高级选项（默认引擎 / 验收命令 / 领域，均可选）</summary>
+            <div class="grid-form" style="margin-top:8px;">
+              <label>
+                <span>默认 Agent CLI</span>
+                <select id="pe-agent">
+                  <option value="">沿用全局默认</option>
+                  <option value="claude">claude</option>
+                  <option value="codex">codex</option>
+                </select>
+              </label>
+              <label>
+                <span>默认领域（逗号分隔）</span>
+                <input id="pe-domains" type="text" placeholder="例如：python, security" />
+              </label>
+              <label class="span-2">
+                <span>默认验收命令（每行一条）</span>
+                <textarea id="pe-checks" rows="2" placeholder="例如：python3 -m unittest discover -s tests"></textarea>
+              </label>
+            </div>
+          </details>
+          <div class="span-2 form-actions">
+            <button type="submit" class="btn-primary" id="btn-pe-save">保存</button>
+            <button type="button" class="btn-sm" id="btn-pe-cancel">取消</button>
+            <span id="pe-status" class="form-status" role="status"></span>
+          </div>
+        </form>
+      </dialog>
 
       <!-- Decisions View -->
       <section id="view-decisions" class="view">

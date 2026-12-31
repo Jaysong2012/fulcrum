@@ -17,6 +17,12 @@
     preflight: { ready: true, missing: [], checks: [], settings: {} },
     fleet: { node_name: "", seats: [], agents: [], instances: [], leaders: [], profiles: {}, execution: {}, gateway: { pool: [] }, pending_decisions_count: 0 },
     agents: [],
+    projects: [],
+    activeProjectId: "",
+    activeProjectTab: "chat",
+    projectEditMode: "",
+    projectSending: false,
+    projectLiveSteps: {},
     instances: [],
     leaders: [],
     maxActiveLeaders: 6,
@@ -361,7 +367,35 @@
     document.querySelectorAll("[data-view]").forEach((el) => {
       el.classList.toggle("active", state.view === el.dataset.view);
     });
+    renderSidebarProjects();
     renderSetupBanner();
+  }
+
+  function renderSidebarProjects() {
+    const listEl = $("sidebar-projects-list");
+    if (!listEl) return;
+    const projs = Array.isArray(state.projects) ? state.projects : [];
+    const dispSel = $("disp-project");
+    if (dispSel) {
+      const prev = dispSel.value;
+      dispSel.replaceChildren(
+        new Option("全局工作区（不限定项目）", ""),
+        ...projs.filter((p) => p.enabled !== false).map((p) => new Option(`📁 ${p.name || p.id} (${p.id})`, p.id))
+      );
+      if ([...dispSel.options].some((o) => o.value === prev)) dispSel.value = prev;
+    }
+    if (!projs.length) {
+      listEl.innerHTML = '<div class="sidebar-proj-empty">暂无项目，点右上 ＋ 添加</div>';
+      return;
+    }
+    listEl.innerHTML = projs.map((p) => {
+      const isAct = state.view === "project" && state.activeProjectId === p.id;
+      const wCount = state.instances.filter(
+        (x) => !x.is_planner && ["starting", "running"].includes(x.status) && (x.project_id === p.id || (x.linked_projects || []).includes(p.id))
+      ).length;
+      const badge = wCount > 0 ? `<span class="badge badge-warn">${wCount}</span>` : "";
+      return `<button type="button" class="nav-item ${isAct ? "active" : ""}" data-open-project="${escapeHtml(p.id)}" title="${escapeHtml(p.primary_path || p.id)}"><span class="nav-ico">📁</span><span class="nav-title">${escapeHtml(p.name || p.id)}</span> ${badge}</button>`;
+    }).join("");
   }
 
   function renderTopbar() {
@@ -394,6 +428,10 @@
       $("view-subtitle").textContent = stuckN > 0
         ? `运行中 ${runningN} · ⚠️ 疑似卡住 ${stuckN}`
         : `运行中 ${runningN} · 实时流式观测与现场直接指导`;
+    } else if (state.view === "project") {
+      const proj = (state.projects || []).find((p) => p.id === state.activeProjectId);
+      $("view-title").textContent = proj ? `📁 ${proj.name || proj.id}` : "项目工作空间";
+      $("view-subtitle").textContent = proj ? `owner:project:${proj.id} · ${(proj.workspaces || []).length} 个关联目录` : "";
     } else if (state.view === "decisions") {
       $("view-title").textContent = "决策与授权";
       $("view-subtitle").textContent = "";
@@ -621,14 +659,17 @@
     if (!btn || btn.disabled) return;
     const id = btn.dataset.resolveId;
     const choice = btn.dataset.resolveChoice;
-    const message = (state.messagesBySeat[activeChatChannel()] || []).find(m => m.metadata?.decision_id === id);
+    const projCh = state.activeProjectId ? projectChatChannel(state.activeProjectId) : "";
+    const message =
+      (state.messagesBySeat[activeChatChannel()] || []).find((m) => m.metadata?.decision_id === id) ||
+      (projCh ? (state.messagesBySeat[projCh] || []).find((m) => m.metadata?.decision_id === id) : null);
     const item = state.decisions.find(d => d.decision_id === id) || message?.decision;
     if (!item) return;
     let resolution = item.recommend;
     if (choice === "reject") resolution = "用户拒绝了此请求。";
     if (choice === "alt") resolution = item.alternatives;
     if (choice === "custom") {
-      if (btn.closest(".msg")) {
+      if (btn.closest("#chat-messages")) {
         replyDecision = id;
         $("chat-status").textContent = "回复 · " + item.question;
         $("cancel-reply").classList.remove("hidden");
@@ -655,6 +696,7 @@
     }
   }
   $("chat-messages").onclick = answerDecision;
+  if ($("proj-chat-messages")) $("proj-chat-messages").onclick = answerDecision;
   $("decisions-list").onclick = answerDecision;
 
   function renderAudits() {
@@ -1000,15 +1042,26 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
         </article>`;
     }).join("") || '<p class="muted">暂无已注册 Agent CLI。</p>';
 
+    const enabledAgents = agents.filter((a) => a.enabled);
     const dispAgent = $("disp-agent");
     if (dispAgent) {
       const prev = dispAgent.value;
-      const enabled = agents.filter((a) => a.enabled);
       dispAgent.replaceChildren(
         new Option(`自动 (${state.fleet.execution?.default_agent || "claude"})`, ""),
-        ...enabled.map((a) => new Option(`${a.display_name || a.id} (${a.id})`, a.id))
+        ...enabledAgents.map((a) => new Option(`${a.display_name || a.id} (${a.id})`, a.id))
       );
       if ([...dispAgent.options].some((o) => o.value === prev)) dispAgent.value = prev;
+    }
+    for (const selId of ["pdisp-agent", "pe-agent"]) {
+      const el = $(selId);
+      if (!el) continue;
+      const prev = el.value;
+      const defaultLbl = selId === "pdisp-agent" ? "默认（项目 / 全局）" : "继承全局默认";
+      el.replaceChildren(
+        new Option(defaultLbl, ""),
+        ...enabledAgents.map((a) => new Option(`${a.display_name || a.id} (${a.id})`, a.id))
+      );
+      if ([...el.options].some((o) => o.value === prev)) el.value = prev;
     }
 
     const dispProfile = $("disp-profile");
@@ -1131,6 +1184,10 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
       if (inst.cr_verdict) roleTags.push(inst.cr_verdict);
       if (inst.architect_status) roleTags.push(inst.architect_status);
       const rolePill = roleTags.length ? `<span class="pill role-badge">${escapeHtml(roleTags.join(" · "))}</span> ` : "";
+      const projTags = [];
+      if (inst.project_id) projTags.push(`📁 ${inst.project_id}`);
+      if (Array.isArray(inst.linked_projects) && inst.linked_projects.length) projTags.push(`+${inst.linked_projects.join(",")}`);
+      const projPill = projTags.length ? `<span class="pill proj-badge">${escapeHtml(projTags.join(" "))}</span> ` : "";
       const ownerLk = inst.caller_leader_key || inst.leader_key || "";
       const metaParts = [
         `agent=${inst.agent_id || "?"}`,
@@ -1151,7 +1208,7 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
       return `
         <article class="card ${cls}" data-instance="${escapeHtml(inst.instance_id)}">
           <div class="card-title">
-            <span>${modePill} ${rolePill}<code>${escapeHtml(inst.instance_id)}</code> · <strong>${escapeHtml(inst.title || inst.seat_name || inst.agent_id)}</strong></span>
+            <span>${modePill} ${projPill}${rolePill}<code>${escapeHtml(inst.instance_id)}</code> · <strong>${escapeHtml(inst.title || inst.seat_name || inst.agent_id)}</strong></span>
             <span>
               ${inst.keep_open ? '<span class="pill mode-badge-write">keep_open</span> ' : ""}
               <span class="obs-health-pill health-${escapeHtml(vit.health_state)}">${vit.health_icon} ${escapeHtml(vit.health_label)}</span>
@@ -1233,6 +1290,7 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
           </div>
           <div class="obs-list-meta">
             <span>${escapeHtml(inst.agent_id || "?")}</span>
+            ${inst.project_id ? `<span>· 📁 ${escapeHtml(inst.project_id)}</span>` : ""}
             ${inst.worker_role ? `<span>· ${escapeHtml(inst.worker_role)}</span>` : ""}
             <span data-obs-list-health="${escapeHtml(inst.instance_id)}">· ${escapeHtml(vit.health_label)}</span>
             ${timingBits.length ? `<span data-obs-list-timing="${escapeHtml(inst.instance_id)}">· ${escapeHtml(timingBits.join(" · "))}</span>` : ""}
@@ -1430,6 +1488,7 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
       const isRead = inst.exec_mode === "read";
       const bits = [
         `<span class="pill ${isRead ? "mode-badge-read" : "mode-badge-write"}">${isRead ? "读" : "写"}</span>`,
+        inst.project_id ? `<span class="pill proj-badge">📁 ${escapeHtml(inst.project_id)}${(inst.linked_projects || []).length ? ` +${escapeHtml(inst.linked_projects.join(","))}` : ""}</span>` : "",
         `<span>引擎：<strong>${escapeHtml(inst.agent_id || "?")}</strong>${inst.model ? ` / ${escapeHtml(inst.model)}` : ""}</span>`,
         inst.worker_role ? `<span class="pill role-badge">${escapeHtml(inst.worker_role)}${inst.tier ? ` · ${escapeHtml(String(inst.tier).toUpperCase())}` : ""}</span>` : "",
         inst.caller_leader_key ? `<span>Leader：<code>${escapeHtml(inst.caller_leader_key)}</code></span>` : "",
@@ -1662,6 +1721,310 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
         $("obs-guide-feedback").className = "form-status err";
       }
     }
+  }
+
+  // ── First-Class Project Workspace (Orca-style) ───────────────────────────────
+  function projectChatChannel(pid) {
+    return `web:${state.activeSeatId}:project:${pid}`;
+  }
+
+  async function refreshProjects(inspectGit = true) {
+    try {
+      const data = await api(`/api/projects?inspect_git=${inspectGit ? "1" : "0"}`);
+      state.projects = Array.isArray(data.projects) ? data.projects : [];
+    } catch {
+      state.projects = Array.isArray(state.fleet.projects) ? state.fleet.projects : [];
+    }
+    renderSidebarProjects();
+    if (state.view === "project") renderProjectView();
+  }
+
+  function renderProjectChatLiveStatus() {
+    const el = $("proj-chat-status");
+    if (!el || state.projectSending || !state.activeProjectId) return;
+    const pid = state.activeProjectId;
+    const lk = `owner:project:${pid}`;
+    const leaderRow = (state.leaders || []).find((l) => l.leader_key === lk);
+    const leaderRunning = Boolean(leaderRow && (leaderRow.status === "running" || Number(leaderRow.active_turns || 0) > 0));
+    const projWorkers = (state.instances || []).filter(
+      (x) => !x.is_planner && ["starting", "running"].includes(x.status) && (x.project_id === pid || (x.linked_projects || []).includes(pid))
+    );
+    const parts = [];
+    if (leaderRunning) {
+      const step = state.projectLiveSteps[pid];
+      parts.push(step ? `⏳ 项目助理处理中：${escapeHtml(String(step).slice(0, 72))}` : "⏳ 项目助理思考中…");
+    }
+    if (projWorkers.length) {
+      const top = projWorkers[0];
+      const vit = computeLiveVitals(top);
+      parts.push(
+        `<button type="button" class="link-btn" data-proj-jump-observer="${escapeHtml(top.instance_id)}">${vit.health_icon} ${projWorkers.length} 个项目 Worker 运行中（${escapeHtml(top.title || top.instance_id)}）→ 观测台</button>`
+      );
+    }
+    if (!parts.length) {
+      if (el.dataset.liveStatus === "1") {
+        el.innerHTML = "";
+        delete el.dataset.liveStatus;
+      }
+      return;
+    }
+    el.dataset.liveStatus = "1";
+    el.innerHTML = parts.join(" · ");
+    const jump = el.querySelector("[data-proj-jump-observer]");
+    if (jump) {
+      jump.onclick = () => openWorkerObserver(jump.dataset.projJumpObserver).catch(console.error);
+    }
+  }
+
+  function renderProjectChatMessages() {
+    const el = $("proj-chat-messages");
+    if (!el || !state.activeProjectId) return;
+    const ch = projectChatChannel(state.activeProjectId);
+    const msgs = state.messagesBySeat[ch] || [];
+    if (!msgs.length) {
+      el.innerHTML = `<p class="chat-empty">在项目 <code>${escapeHtml(state.activeProjectId)}</code> 专属空间发消息，助理会自动聚焦该项目关联的所有目录与规范。</p>`;
+      renderProjectChatLiveStatus();
+      return;
+    }
+    const nearEnd = el.scrollHeight - el.scrollTop - el.clientHeight < 70;
+    el.innerHTML = msgs.map((m) => {
+      const decision = decisionForMessage(m);
+      const reactions = Array.isArray(m.metadata?.reactions) ? m.metadata.reactions : [];
+      const rxHtml = reactions.length
+        ? `<div class="msg-reactions muted">${reactions.map((r) => `<span class="pill">${escapeHtml(String(r))}</span>`).join(" ")}</div>`
+        : "";
+      let decHtml = "";
+      if (decision) {
+        decHtml = decision.status === "pending"
+          ? decisionActions(decision)
+          : `<div class="muted">你的答复 · ${escapeHtml(decision.resolution)}</div>`;
+      }
+      return `<article class="msg ${m.direction === "in" ? "in" : "out"}" data-id="${escapeHtml(m.message_id)}"><div>${renderDecisionText(m.text, decision)}</div>${rxHtml}${decHtml}</article>`;
+    }).join("");
+    if (nearEnd) el.scrollTop = el.scrollHeight;
+    renderProjectChatLiveStatus();
+  }
+
+  async function refreshProjectChat(pid) {
+    if (!pid) return;
+    const ch = projectChatChannel(pid);
+    try {
+      const data = await api(`/api/messages?seat_id=${encodeURIComponent(state.activeSeatId)}&channel_id=${encodeURIComponent(ch)}&source=web&limit=80`);
+      state.messagesBySeat[ch] = data.messages || [];
+      if (state.view === "project" && state.activeProjectId === pid) renderProjectChatMessages();
+    } catch {}
+  }
+
+  function renderProjectView() {
+    const pid = state.activeProjectId;
+    const proj = (state.projects || []).find((p) => p.id === pid);
+    if (!proj) {
+      state.activeProjectId = "";
+      if ($("proj-title")) $("proj-title").textContent = "项目不存在或已移除";
+      if ($("proj-ws-strip")) $("proj-ws-strip").innerHTML = "";
+      if (state.view === "project") selectView("chat").catch(console.error);
+      return;
+    }
+    if ($("proj-title")) $("proj-title").textContent = proj.name || proj.id;
+    if ($("proj-id-pill")) $("proj-id-pill").textContent = proj.id;
+    if ($("proj-leader-pill")) $("proj-leader-pill").textContent = `owner:project:${proj.id}`;
+    if ($("proj-desc")) $("proj-desc").textContent = proj.description || "未填写简介";
+
+    const strip = $("proj-ws-strip");
+    if (strip) {
+      const wsList = proj.workspaces || [];
+      strip.innerHTML = wsList.map((ws) => {
+        const gitTag = ws.is_git ? `git:${ws.branch || "HEAD"}` : (ws.exists === false ? "⚠️ 路径不存在" : "dir");
+        const accTag = ws.access === "read_only" ? "只读" : "读写";
+        const canRm = wsList.length > 1;
+        return `
+          <span class="project-ws-chip ${ws.primary ? "is-primary" : ""}">
+            <span>${ws.primary ? "★ " : ""}${escapeHtml(ws.display_label || ws.label || "")}</span>
+            <code>${escapeHtml(ws.resolved_path || ws.path)}</code>
+            <button type="button" class="pill ws-access-btn ${ws.access === "read_only" ? "mode-badge-read" : "mode-badge-write"}" data-proj-toggle-ws="${escapeHtml(ws.path)}" title="点击切换读写 / 只读">${escapeHtml(gitTag)} · ${accTag}</button>
+            ${canRm ? `<button type="button" class="project-ws-rm" data-proj-rm-ws="${escapeHtml(ws.path)}" title="解绑该目录">×</button>` : ""}
+          </span>`;
+      }).join("");
+    }
+    const notesEl = $("proj-meta-notes");
+    if (notesEl) {
+      const bits = [];
+      if (proj.default_agent) bits.push(`默认引擎：${proj.default_agent}`);
+      if ((proj.domains || []).length) bits.push(`领域：${proj.domains.join(", ")}`);
+      if ((proj.default_checks || []).length) bits.push(`默认验收：${proj.default_checks.join(" ; ")}`);
+      if (proj.notes) bits.push(`备注：${proj.notes}`);
+      notesEl.textContent = bits.join(" · ");
+    }
+
+    const tab = state.activeProjectTab || "chat";
+    document.querySelectorAll("[data-proj-tab]").forEach((b) => b.classList.toggle("active", b.dataset.projTab === tab));
+    if ($("proj-pane-chat")) $("proj-pane-chat").classList.toggle("hidden", tab !== "chat");
+    if ($("proj-pane-workers")) $("proj-pane-workers").classList.toggle("hidden", tab !== "workers");
+    if ($("proj-pane-dispatch")) $("proj-pane-dispatch").classList.toggle("hidden", tab !== "dispatch");
+
+    // Project workers list
+    const projWorkers = (state.instances || []).filter(
+      (x) => !x.is_planner && (x.project_id === pid || (x.linked_projects || []).includes(pid))
+    );
+    const activeCount = projWorkers.filter((x) => ["starting", "running"].includes(x.status)).length;
+    if ($("proj-workers-count")) $("proj-workers-count").textContent = activeCount ? `(${activeCount})` : "";
+    const wListEl = $("proj-workers-list");
+    if (wListEl) {
+      if (!projWorkers.length) {
+        wListEl.innerHTML = '<div class="card muted">该项目暂无 Worker 执行记录。可在「项目对话」或「向本项目派发」中启动任务。</div>';
+      } else {
+        wListEl.innerHTML = projWorkers.map((inst) => {
+          const vit = computeLiveVitals(inst);
+          const wtChips = (inst.worktrees || []).map((w) => {
+            const repoLabel = w.repo_path ? String(w.repo_path).split("/").filter(Boolean).pop() : "";
+            const txt = repoLabel && w.branch ? `${repoLabel}: ${w.branch}` : (w.branch || w.worktree_path || "");
+            return `<span class="pill">🌿 ${escapeHtml(txt)}</span>`;
+          }).join(" ");
+          return `
+            <article class="card ${vit.health_state === "suspected_stuck" ? "check-err" : "check-ok"}">
+              <div class="card-title">
+                <span><code>${escapeHtml(inst.instance_id)}</code> · <strong>${escapeHtml(inst.title || inst.seat_name)}</strong></span>
+                <span class="obs-health-pill health-${escapeHtml(vit.health_state)}">${vit.health_icon} ${escapeHtml(vit.health_label)}</span>
+              </div>
+              <div class="muted" style="margin-bottom:6px;">agent=${escapeHtml(inst.agent_id || "?")} · ${escapeHtml(inst.worker_role || inst.exec_mode || "")} ${wtChips}</div>
+              ${inst.last_step ? `<div class="goal-text">${escapeHtml(inst.last_step)}</div>` : ""}
+              <div class="card-actions" style="margin-top:8px;">
+                <button type="button" class="btn-sm btn-primary" data-proj-observe="${escapeHtml(inst.instance_id)}">👁️ 实时观测 &amp; 指导</button>
+              </div>
+            </article>`;
+        }).join("");
+      }
+    }
+
+    // Linked projects checkboxes in project dispatch tab (preserve checked selections across SSE refreshes)
+    const linkedBox = $("pdisp-linked-boxes");
+    if (linkedBox) {
+      const prevChecked = new Set(
+        linkedBox.dataset.forProject === pid
+          ? [...linkedBox.querySelectorAll('input[name="pdisp-linked"]:checked')].map((el) => el.value)
+          : []
+      );
+      linkedBox.dataset.forProject = pid;
+      const others = (state.projects || []).filter((p) => p.id !== pid && p.enabled !== false);
+      if (!others.length) {
+        linkedBox.innerHTML = '<span class="muted">暂无其他可关联项目（可点击侧边栏「📁 项目 ＋」添加更多项目）</span>';
+      } else {
+        linkedBox.innerHTML = others.map((o) => `
+          <label class="proj-linked-chip">
+            <input type="checkbox" name="pdisp-linked" value="${escapeHtml(o.id)}" ${prevChecked.has(o.id) ? "checked" : ""} />
+            <span>📁 ${escapeHtml(o.name || o.id)} <code>(${escapeHtml(o.id)})</code></span>
+          </label>`).join("");
+      }
+    }
+
+    renderProjectChatMessages();
+    renderTopbar();
+  }
+
+  async function openProjectWorkspace(pid) {
+    state.activeProjectId = pid;
+    state.activeProjectTab = "chat";
+    await selectView("project");
+  }
+
+  function openProjectEditor(existingProj) {
+    const dlg = $("project-editor-dialog");
+    if (!dlg || !existingProj) return;
+    state.projectEditMode = existingProj.id;
+    $("project-editor-title").textContent = `编辑项目 · ${existingProj.id}`;
+    $("pe-id").value = existingProj.id;
+    $("pe-name").value = existingProj.name || "";
+    $("pe-agent").value = existingProj.default_agent || "";
+    $("pe-domains").value = (existingProj.domains || []).join(", ");
+    $("pe-desc").value = existingProj.description || "";
+    $("pe-checks").value = (existingProj.default_checks || []).join("\n");
+    $("pe-notes").value = existingProj.notes || "";
+    $("pe-status").textContent = "";
+    dlg.showModal();
+  }
+
+  let _fbCallback = null;
+  let _fbCurPath = "";
+  let _fbParentPath = "";
+
+  async function _loadFolderBrowser(dirPath = "") {
+    const st = $("fb-status");
+    if (st) { st.textContent = ""; st.className = "form-status"; }
+    const data = await api(`/api/fs/browse?path=${encodeURIComponent(dirPath || "")}`);
+    _fbCurPath = data.path || "";
+    _fbParentPath = data.parent || "";
+    if ($("fb-path-input")) $("fb-path-input").value = _fbCurPath;
+    if ($("btn-fb-up")) $("btn-fb-up").disabled = !_fbParentPath;
+    if (st && data.notice) {
+      st.textContent = `ℹ️ ${data.notice}`;
+      st.className = "form-status";
+    }
+    const list = $("fb-list");
+    if (list) {
+      const dirs = data.dirs || [];
+      if (!dirs.length) {
+        list.innerHTML = '<div class="muted" style="padding:12px;">当前目录下没有子文件夹，可直接点击右下角「选择当前目录」。</div>';
+      } else {
+        list.innerHTML = dirs.map((d) => `
+          <button type="button" class="fb-row" data-fb-dir="${escapeHtml(d.path)}">
+            <span>📁 ${escapeHtml(d.name)}</span>
+            ${d.is_git ? '<span class="pill mode-badge-read">git</span>' : ""}
+          </button>`).join("");
+      }
+    }
+  }
+
+  function openFolderBrowser(title, onChosen, initialDir = "") {
+    _fbCallback = onChosen;
+    if ($("folder-browser-title")) $("folder-browser-title").textContent = title;
+    _loadFolderBrowser(initialDir).catch((err) => {
+      if ($("fb-status")) { $("fb-status").textContent = `❌ ${err.message}`; $("fb-status").className = "form-status err"; }
+    });
+    $("folder-browser-dialog").showModal();
+  }
+
+  async function pickDirectoryAndRun(promptTitle, onChosen, initialDir = "") {
+    let picked = null;
+    try {
+      const res = await api("/api/fs/pick-directory", {
+        method: "POST",
+        body: JSON.stringify({ prompt: promptTitle, initial_dir: initialDir }),
+      });
+      if (res.ok && res.path) {
+        picked = res.path;
+      } else if (res.cancelled) {
+        return;
+      }
+    } catch {
+      // Fall back to lightweight folder browser when OS picker unavailable (e.g. headless SSH)
+    }
+    if (picked) {
+      await onChosen(picked);
+      return;
+    }
+    openFolderBrowser(promptTitle, onChosen, initialDir);
+  }
+
+  async function pickAndAddProject() {
+    await pickDirectoryAndRun("选择项目目录", async (chosenPath) => {
+      const res = await api("/api/projects", {
+        method: "POST",
+        body: JSON.stringify({ path: chosenPath }),
+      });
+      await refreshProjects(true);
+      if (res.project?.id) await openProjectWorkspace(res.project.id);
+    });
+  }
+
+  async function pickAndAddWorkspace(pid) {
+    if (!pid) return;
+    await pickDirectoryAndRun("选择要添加到项目的目录", async (chosenPath) => {
+      await api(`/api/projects/${encodeURIComponent(pid)}/workspaces`, {
+        method: "POST",
+        body: JSON.stringify({ path: chosenPath, access: "read_write" }),
+      });
+      await refreshProjects(true);
+    });
   }
 
   async function openWorkerObserver(iid) {
@@ -2169,6 +2532,12 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
         renderObserverDetail();
       }
     }
+    if (viewName === "project") {
+      await Promise.all([refreshProjects(true), refreshInstances()]);
+      if (!state.activeProjectId && state.projects.length) state.activeProjectId = state.projects[0].id;
+      if (state.activeProjectId) await refreshProjectChat(state.activeProjectId);
+      renderProjectView();
+    }
     if (viewName === "decisions") renderDecisions();
     if (viewName === "ops") await refreshOps();
     if (viewName === "audits") renderAudits();
@@ -2194,6 +2563,23 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
     state.preflight = data.preflight || state.preflight;
     state.fleet = data.fleet;
     if (Array.isArray(data.fleet?.agents)) state.agents = data.fleet.agents;
+    if (Array.isArray(data.fleet?.projects)) {
+      const prevById = new Map((state.projects || []).map((p) => [p.id, p]));
+      state.projects = data.fleet.projects.map((p) => {
+        const prev = prevById.get(p.id);
+        if (!prev || !Array.isArray(prev.workspaces) || !Array.isArray(p.workspaces)) return p;
+        const prevWs = new Map(prev.workspaces.map((w) => [w.resolved_path || w.path, w]));
+        return Object.assign({}, p, {
+          workspaces: p.workspaces.map((w) => {
+            if (w.is_git !== undefined) return w;
+            const oldW = prevWs.get(w.resolved_path || w.path);
+            return oldW
+              ? Object.assign({ is_git: oldW.is_git, branch: oldW.branch, exists: oldW.exists }, w)
+              : w;
+          }),
+        });
+      });
+    }
     if (Array.isArray(data.fleet?.instances)) state.instances = data.fleet.instances;
     if (Array.isArray(data.fleet?.leaders)) {
       state.leaders = data.fleet.leaders;
@@ -2203,6 +2589,8 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
     state.activeSeatId = state.preflight.settings.chief.id;
     $("chat-input").disabled = !state.preflight.ready;
     $("chat-send").disabled = !state.preflight.ready || sending;
+    if ($("proj-chat-input")) $("proj-chat-input").disabled = !state.preflight.ready;
+    if ($("proj-chat-send")) $("proj-chat-send").disabled = !state.preflight.ready || state.projectSending;
     if (revision === goalRevision) state.activeGoals = data.fleet.active_goals_count + data.fleet.waiting_goals_count;
     state.decisions = data.decisions || [];
     if (!state.goalsOffset && page === goalsFetch && revision === goalRevision) {
@@ -2253,6 +2641,9 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
       try {
         await loadOverview();
         if (state.view === "chat" && !state.olderPage) await refreshChat();
+        if (state.view === "project" && state.activeProjectId) {
+          await Promise.all([refreshProjects(true), refreshProjectChat(state.activeProjectId)]);
+        }
         if (state.view === "observer" && state.observerSelectedId) {
           await loadObserverInstance(state.observerSelectedId, { incremental: true });
         }
@@ -2274,9 +2665,17 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
         if (state.stream.length > 200) state.stream.shift();
         renderTelemetry();
         if (data.seat_id === state.activeSeatId && !data.task_id?.startsWith("assistant-goal-")) {
-          if (data.kind === "done" || data.kind === "error") state.chiefLiveStep = "";
-          else if (data.summary) state.chiefLiveStep = String(data.summary);
+          if (data.kind === "done" || data.kind === "error") {
+            state.chiefLiveStep = "";
+            if (state.activeProjectId) delete state.projectLiveSteps[state.activeProjectId];
+          } else if (data.summary) {
+            state.chiefLiveStep = String(data.summary);
+            if (state.activeProjectId && state.view === "project") {
+              state.projectLiveSteps[state.activeProjectId] = String(data.summary);
+            }
+          }
           renderChatLiveStatus();
+          if (state.view === "project") renderProjectChatLiveStatus();
         }
         const evIid = String(data.instance_id || "");
         const evTid = String(data.task_id || "");
@@ -2321,19 +2720,25 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
       } else if (topic === "message.inbound" || topic === "message.outbound") {
         const sid = data.seat_id;
         const ch = activeChatChannel();
-        if (sid !== state.activeSeatId || data.channel_id !== ch || (data.target_adapter || data.source) !== "web") return;
-        if (state.olderPage) return;
-        if (!state.messagesBySeat[ch]) state.messagesBySeat[ch] = [];
+        const projCh = state.activeProjectId ? projectChatChannel(state.activeProjectId) : "";
+        const targetCh = data.channel_id;
+        if (sid !== state.activeSeatId || (data.target_adapter || data.source) !== "web") return;
+        if (targetCh !== ch && targetCh !== projCh) return;
+        if (targetCh === ch && state.olderPage) return;
+        if (!state.messagesBySeat[targetCh]) state.messagesBySeat[targetCh] = [];
         const normalized = Object.assign({ direction: topic === "message.inbound" ? "in" : "out" }, data);
-        if (!state.messagesBySeat[ch].some((m) => m.message_id === normalized.message_id)) {
-          state.messagesBySeat[ch].push(normalized);
-          if (state.messagesBySeat[ch].length > 100) {
-            state.messagesBySeat[ch].shift();
-            $("chat-pages").classList.remove("hidden");
-            $("chat-older").classList.remove("hidden");
+        if (!state.messagesBySeat[targetCh].some((m) => m.message_id === normalized.message_id)) {
+          state.messagesBySeat[targetCh].push(normalized);
+          if (state.messagesBySeat[targetCh].length > 100) {
+            state.messagesBySeat[targetCh].shift();
+            if (targetCh === ch) {
+              $("chat-pages").classList.remove("hidden");
+              $("chat-older").classList.remove("hidden");
+            }
           }
         }
-        if (state.view === "chat" && state.activeSeatId === sid) renderMessages();
+        if (state.view === "chat" && targetCh === ch && state.activeSeatId === sid) renderMessages();
+        if (state.view === "project" && targetCh === projCh) renderProjectChatMessages();
       } else if (topic === "message.updated" && data && data.message_id) {
         let hit = false;
         Object.keys(state.messagesBySeat).forEach((sid) => {
@@ -2346,6 +2751,7 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
           }
         });
         if (hit && state.view === "chat") renderMessages();
+        if (hit && state.view === "project") renderProjectChatMessages();
       } else if (topic === "message.reaction" && data && data.message_id && data.emoji) {
         let hit = false;
         Object.keys(state.messagesBySeat).forEach((sid) => {
@@ -2361,7 +2767,15 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
           }
         });
         if (hit && state.view === "chat") renderMessages();
+        if (hit && state.view === "project") renderProjectChatMessages();
       } else if (topic === "leader.updated" && data) {
+        const lIdx = (state.leaders || []).findIndex((l) => l.leader_key === data.leader_key);
+        if (lIdx >= 0) state.leaders[lIdx] = data;
+        else if (data.leader_key) state.leaders.push(data);
+        if (String(data.leader_key || "").startsWith("owner:project:") && data.status !== "running") {
+          delete state.projectLiveSteps[String(data.leader_key).slice("owner:project:".length)];
+        }
+        if (state.view === "project") renderProjectChatLiveStatus();
         if (state.view === "instances") scheduleInstancesRefresh();
         scheduleOverview();
       } else if (topic === "instance.updated" && data) {
@@ -2369,6 +2783,7 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
         if (idx >= 0) state.instances[idx] = data;
         else state.instances.unshift(data);
         if (state.view === "instances") scheduleInstancesRefresh();
+        if (state.view === "project") renderProjectView();
         if (state.view === "chat") renderChatLiveStatus();
         if (state.view === "observer") {
           renderObserverList();
@@ -2413,6 +2828,8 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
         renderSidebar();
         renderTopbar();
         renderChatLiveStatus();
+      } else if (topic === "projects.updated") {
+        refreshProjects(true).catch(console.error);
       } else if (
         topic === "decision.created" ||
         topic === "decision.resolved" ||
@@ -2723,7 +3140,11 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
       .filter(Boolean);
     const rawDomains = $("disp-domains") ? $("disp-domains").value.trim() : "";
     const domains = rawDomains ? rawDomains.split(",").map((s) => s.trim()).filter(Boolean) : [];
-    return {
+    const rawLinked = $("disp-linked-projects") ? $("disp-linked-projects").value.trim() : "";
+    const linked_projects = rawLinked ? rawLinked.split(",").map((s) => s.trim()).filter(Boolean) : [];
+    const payload = {
+      project_id: $("disp-project") ? $("disp-project").value : "",
+      linked_projects,
       agent: $("disp-agent").value,
       profile: $("disp-profile").value,
       worker_role: $("disp-worker-role") ? $("disp-worker-role").value : "",
@@ -2732,7 +3153,6 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
       domains,
       exec_mode: $("disp-exec-mode") ? $("disp-exec-mode").value : "",
       topic_key: $("disp-topic-key") ? $("disp-topic-key").value.trim() : "",
-      required_checks: requiredChecks,
       model: $("disp-model").value.trim(),
       effort: $("disp-effort").value,
       worktree: $("disp-worktree").value,
@@ -2741,6 +3161,8 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
       title: $("disp-title").value.trim(),
       prompt: $("disp-prompt").value.trim(),
     };
+    if (requiredChecks.length) payload.required_checks = requiredChecks;
+    return payload;
   }
   if ($("btn-dispatch-preview")) {
     $("btn-dispatch-preview").onclick = async () => {
@@ -3137,6 +3559,231 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
       $("chat-status").textContent = "连接失败，请检查服务或 SSH 隧道后刷新。";
       console.error("Bootstrap error:", err);
     }
+  }
+
+  // ── Project Sidebar & Workspace Event Bindings ──────────────────────────────
+  if ($("sidebar-projects-list")) {
+    $("sidebar-projects-list").onclick = (e) => {
+      const btn = e.target.closest("button[data-open-project]");
+      if (btn) openProjectWorkspace(btn.dataset.openProject).catch(console.error);
+    };
+  }
+  if ($("btn-project-new")) {
+    $("btn-project-new").onclick = () => {
+      pickAndAddProject().catch((err) => alert(`添加项目失败：${err.message}`));
+    };
+  }
+  if ($("btn-pe-cancel")) $("btn-pe-cancel").onclick = () => $("project-editor-dialog").close();
+  if ($("btn-fb-cancel")) $("btn-fb-cancel").onclick = () => $("folder-browser-dialog").close();
+  if ($("btn-fb-up")) $("btn-fb-up").onclick = () => { if (_fbParentPath) _loadFolderBrowser(_fbParentPath).catch(console.error); };
+  if ($("btn-fb-go")) $("btn-fb-go").onclick = () => _loadFolderBrowser($("fb-path-input").value.trim()).catch(console.error);
+  if ($("fb-path-input")) {
+    $("fb-path-input").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") { e.preventDefault(); _loadFolderBrowser($("fb-path-input").value.trim()).catch(console.error); }
+    });
+  }
+  if ($("fb-list")) {
+    $("fb-list").onclick = (e) => {
+      const btn = e.target.closest("button[data-fb-dir]");
+      if (btn) _loadFolderBrowser(btn.dataset.fbDir).catch(console.error);
+    };
+  }
+  if ($("btn-fb-choose")) {
+    $("btn-fb-choose").onclick = async () => {
+      const chosen = ($("fb-path-input")?.value || _fbCurPath || "").trim();
+      if (!chosen || !_fbCallback) return;
+      try {
+        await _fbCallback(chosen);
+        $("folder-browser-dialog").close();
+      } catch (err) {
+        if ($("fb-status")) { $("fb-status").textContent = `❌ ${err.message}`; $("fb-status").className = "form-status err"; }
+      }
+    };
+  }
+  if ($("btn-proj-edit")) {
+    $("btn-proj-edit").onclick = () => {
+      const p = (state.projects || []).find((x) => x.id === state.activeProjectId);
+      if (p) openProjectEditor(p);
+    };
+  }
+  if ($("btn-proj-add-ws")) {
+    $("btn-proj-add-ws").onclick = () => {
+      pickAndAddWorkspace(state.activeProjectId).catch((err) => alert(`添加目录失败：${err.message}`));
+    };
+  }
+  if ($("btn-proj-delete")) {
+    $("btn-proj-delete").onclick = async () => {
+      const pid = state.activeProjectId;
+      if (!pid || !confirm(`确定从 Fulcrum 移除项目「${pid}」吗？（不会删除本地任何文件）`)) return;
+      try {
+        await api(`/api/projects/${encodeURIComponent(pid)}`, { method: "DELETE" });
+        state.activeProjectId = "";
+        await refreshProjects(true);
+        await selectView("chat");
+      } catch (err) {
+        alert(`移除项目失败：${err.message}`);
+      }
+    };
+  }
+  if ($("proj-ws-strip")) {
+    $("proj-ws-strip").onclick = async (e) => {
+      const toggleBtn = e.target.closest("button[data-proj-toggle-ws]");
+      if (toggleBtn && state.activeProjectId) {
+        try {
+          await api(`/api/projects/${encodeURIComponent(state.activeProjectId)}/toggle-workspace`, {
+            method: "POST",
+            body: JSON.stringify({ target: toggleBtn.dataset.projToggleWs }),
+          });
+          await refreshProjects(true);
+        } catch (err) {
+          alert(`切换权限失败：${err.message}`);
+        }
+        return;
+      }
+      const rmBtn = e.target.closest("button[data-proj-rm-ws]");
+      if (!rmBtn || !state.activeProjectId) return;
+      const target = rmBtn.dataset.projRmWs;
+      try {
+        await api(`/api/projects/${encodeURIComponent(state.activeProjectId)}/workspaces?target=${encodeURIComponent(target)}`, { method: "DELETE" });
+        await refreshProjects(true);
+      } catch (err) {
+        alert(`解绑目录失败：${err.message}`);
+      }
+    };
+  }
+  if ($("project-subtabs")) {
+    $("project-subtabs").onclick = (e) => {
+      const btn = e.target.closest("button[data-proj-tab]");
+      if (!btn) return;
+      state.activeProjectTab = btn.dataset.projTab || "chat";
+      renderProjectView();
+    };
+  }
+  if ($("proj-workers-list")) {
+    $("proj-workers-list").onclick = (e) => {
+      const btn = e.target.closest("button[data-proj-observe]");
+      if (btn) openWorkerObserver(btn.dataset.projObserve).catch(console.error);
+    };
+  }
+  if ($("project-editor-form")) {
+    $("project-editor-form").onsubmit = async (e) => {
+      e.preventDefault();
+      const st = $("pe-status");
+      st.textContent = "保存中…";
+      st.className = "form-status";
+      const pid = state.projectEditMode || $("pe-id").value.trim();
+      const existing = (state.projects || []).find((p) => p.id === pid);
+      if (!existing) return;
+      const payload = {
+        id: pid,
+        name: $("pe-name").value.trim() || pid,
+        description: $("pe-desc").value.trim(),
+        notes: $("pe-notes").value.trim(),
+        default_agent: $("pe-agent").value,
+        domains: $("pe-domains").value.split(",").map((s) => s.trim()).filter(Boolean),
+        default_checks: $("pe-checks").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean),
+        workspaces: (existing.workspaces || []).map((w) => ({
+          path: w.path,
+          label: w.label || "",
+          primary: Boolean(w.primary),
+          access: w.access || "read_write",
+          default_branch: w.default_branch || "",
+        })),
+        enabled: true,
+      };
+      try {
+        await api(`/api/projects/${encodeURIComponent(pid)}`, {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        $("project-editor-dialog").close();
+        await refreshProjects(true);
+      } catch (err) {
+        st.textContent = `❌ ${err.message}`;
+        st.className = "form-status err";
+      }
+    };
+  }
+  if ($("proj-chat-form")) {
+    $("proj-chat-form").onsubmit = async (e) => {
+      e.preventDefault();
+      const pid = state.activeProjectId;
+      const inp = $("proj-chat-input");
+      const text = inp ? inp.value.trim() : "";
+      if (!pid || !text || state.projectSending) return;
+      state.projectSending = true;
+      if ($("proj-chat-send")) $("proj-chat-send").disabled = true;
+      if ($("proj-chat-status")) $("proj-chat-status").textContent = "正在发送到项目专属 Leader…";
+      try {
+        await api("/api/chat", {
+          method: "POST",
+          body: JSON.stringify({
+            seat_id: state.activeSeatId,
+            channel_id: projectChatChannel(pid),
+            project_id: pid,
+            text,
+          }),
+        });
+        inp.value = "";
+        if ($("proj-chat-status")) {
+          $("proj-chat-status").textContent = "⏳ 已发送给项目助理，思考中…";
+          $("proj-chat-status").dataset.liveStatus = "1";
+        }
+      } catch (err) {
+        if ($("proj-chat-status")) {
+          $("proj-chat-status").textContent = `❌ ${err.message}`;
+          delete $("proj-chat-status").dataset.liveStatus;
+        }
+      } finally {
+        state.projectSending = false;
+        if ($("proj-chat-send")) $("proj-chat-send").disabled = !state.preflight.ready;
+      }
+    };
+  }
+  if ($("proj-chat-input")) {
+    $("proj-chat-input").addEventListener("keydown", (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+        e.preventDefault();
+        $("proj-chat-form")?.requestSubmit();
+      }
+    });
+  }
+  if ($("proj-dispatch-form")) {
+    $("proj-dispatch-form").onsubmit = async (e) => {
+      e.preventDefault();
+      const pid = state.activeProjectId;
+      const st = $("pdisp-status");
+      if (!pid) return;
+      const linked = [...document.querySelectorAll('input[name="pdisp-linked"]:checked')].map((el) => el.value);
+      st.textContent = "派发中…";
+      st.className = "form-status";
+      try {
+        const res = await api("/api/dispatch", {
+          method: "POST",
+          body: JSON.stringify({
+            project_id: pid,
+            linked_projects: linked,
+            agent: $("pdisp-agent").value,
+            worker_role: $("pdisp-role").value,
+            title: $("pdisp-title").value.trim(),
+            prompt: $("pdisp-prompt").value.trim(),
+            channel_id: projectChatChannel(pid),
+            callback_chief: false,
+            trigger_message_id: `projdisp_${Date.now()}`,
+          }),
+        });
+        if (!res.ok) throw new Error(res.message || res.error || "派发失败");
+        $("pdisp-title").value = "";
+        $("pdisp-prompt").value = "";
+        st.textContent = `✅ 已派发 Worker ${res.instance_id}`;
+        st.className = "form-status ok";
+        await refreshInstances();
+        await openWorkerObserver(res.instance_id);
+      } catch (err) {
+        st.textContent = `❌ ${err.message}`;
+        st.className = "form-status err";
+      }
+    };
   }
 
   // ── Observer View Event Bindings & 1s Live Ticker ───────────────────────────

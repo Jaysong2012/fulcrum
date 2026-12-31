@@ -63,7 +63,7 @@ open http://127.0.0.1:7788   # Linux 用 xdg-open 或浏览器打开
 
 ---
 
-## 3. 最常用的 6 个日常场景
+## 3. 最常用的 7 个日常场景
 
 ### 场景 1：终端随时对话 + 多话题并行（不互相阻塞）
 
@@ -138,6 +138,21 @@ fulcrum automation add \
   fulcrum worker guide <instance_id> "优先补齐并发单测"   # 直接指导（Codex 运行中加 --interrupt）
   ```
   在飞书/微信里可随时发 `/watch`、`/watch <instance_id>` 与 `/steer <instance_id> [--interrupt] <指导>`（0-Token 直出，不刷屏）。
+
+### 场景 7：Orca 风格一等「项目（Projects）」与多仓联合隔离开发
+
+Fulcrum 保留自己的全局运行目录（`~/.fulcrum` 与 `workspace_root`），同时支持把散落在硬盘各处的多个代码仓库或文档目录注册为一等 **项目（Projects）**（持久化在 `~/.fulcrum/config.json`）：
+
+- **一键选目录，零表单注册**：在 Web 左侧 **「📁 项目」** 栏点击 **`+`**，直接弹出 macOS Finder / Linux 文件夹选择器，选中目标目录即自动识别名称与 Git 分支完成注册；点击目录芯片上的 `[git:master · 读写]` 可一键切换 `读写 / 只读`。
+- **全局可感知 + 每项目独立并发**：在「助理对话」里全局 `owner:main` 天然知道你有哪些项目（也可发 `/projects` 0-Token 速查）；点进左侧任意项目则展开专属 **`owner:project:<id>`** 对话与 Worker 看板，多个项目可同时推进、互不阻塞。
+- **单 Worker 联合改多仓（每仓自动建独立 Worktree）**：在项目空间「🚀 向本项目派发」勾选关联项目，或用 CLI 一次挂接多仓，内核自动为**每个可写 Git 仓库**创建独立隔离 Worktree（绝不直接改动各仓库的 `master`/`main`），并对只读目录施加 L3 写拦截：
+  ```sh
+  fulcrum project add backend ~/code/order-service --desc "订单后端服务"
+  fulcrum project add frontend ~/code/order-web --desc "订单前端"
+  fulcrum chat --project backend                         # 进入 backend 专属并发对话
+  fulcrum worker spawn --project backend --link-project frontend \
+    --role coding --title "联调退款字段" --prompt "在后端新增字段并同步更新前端类型"
+  ```
 
 ---
 

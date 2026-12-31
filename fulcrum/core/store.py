@@ -287,6 +287,8 @@ class StateStore:
             ("architect_status", "TEXT NOT NULL DEFAULT ''"),
             ("workspace", "TEXT NOT NULL DEFAULT ''"),
             ("required_checks_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("project_id", "TEXT NOT NULL DEFAULT ''"),
+            ("linked_projects_json", "TEXT NOT NULL DEFAULT '[]'"),
         )
         for col, ddl in session_additions:
             if col not in session_cols:
@@ -299,6 +301,9 @@ class StateStore:
         )
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_sessions_trigger_message_id ON sessions(trigger_message_id)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sessions_project_id ON sessions(project_id, updated_at DESC)"
         )
 
         decision_cols = {row[1] for row in self._conn.execute("PRAGMA table_info(decisions)").fetchall()}
@@ -422,9 +427,9 @@ class StateStore:
                     ctx_tokens, compact_count, session_scope, leader_key, caller_leader_key,
                     exec_mode, trigger_message_id,
                     worker_role, tier, cr_round, max_cr_rounds, cr_scope, domains_json, cr_verdict, architect_status,
-                    workspace, required_checks_json,
+                    workspace, required_checks_json, project_id, linked_projects_json,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(task_id) DO UPDATE SET
                     seat_id=excluded.seat_id,
                     seat_name=excluded.seat_name,
@@ -465,6 +470,8 @@ class StateStore:
                     architect_status=excluded.architect_status,
                     workspace=excluded.workspace,
                     required_checks_json=excluded.required_checks_json,
+                    project_id=excluded.project_id,
+                    linked_projects_json=excluded.linked_projects_json,
                     updated_at=excluded.updated_at
                 """,
                 (
@@ -508,6 +515,8 @@ class StateStore:
                     rec.architect_status or "",
                     rec.workspace or "",
                     json.dumps(list(rec.required_checks or []), ensure_ascii=False),
+                    rec.project_id or "",
+                    json.dumps(list(rec.linked_projects or []), ensure_ascii=False),
                     rec.created_at,
                     rec.updated_at,
                 ),
@@ -529,6 +538,13 @@ class StateStore:
                 parsed_checks = []
         except (ValueError, TypeError):
             parsed_checks = []
+        raw_linked = row["linked_projects_json"] if "linked_projects_json" in keys else "[]"
+        try:
+            parsed_linked = json.loads(raw_linked or "[]")
+            if not isinstance(parsed_linked, list):
+                parsed_linked = []
+        except (ValueError, TypeError):
+            parsed_linked = []
         return SessionRecord(
             task_id=row["task_id"],
             seat_id=row["seat_id"],
@@ -570,6 +586,8 @@ class StateStore:
             architect_status=(row["architect_status"] or "") if "architect_status" in keys else "",
             workspace=(row["workspace"] or "") if "workspace" in keys else "",
             required_checks=[str(c) for c in parsed_checks if str(c).strip()],
+            project_id=(row["project_id"] or "") if "project_id" in keys else "",
+            linked_projects=[str(p) for p in parsed_linked if str(p).strip()],
             created_at=float(row["created_at"]),
             updated_at=float(row["updated_at"]),
         )
@@ -632,7 +650,14 @@ class StateStore:
             ).fetchall()
             return [self._row_to_session(r) for r in rows]
 
-    def list_sessions(self, seat_id: Optional[str] = None, limit: int = 50, *, include_planners: bool = True) -> List[SessionRecord]:
+    def list_sessions(
+        self,
+        seat_id: Optional[str] = None,
+        limit: int = 50,
+        *,
+        include_planners: bool = True,
+        project_id: Optional[str] = None,
+    ) -> List[SessionRecord]:
         filters, args = [], []
         if seat_id:
             filters.append("seat_id = ?")
@@ -640,6 +665,10 @@ class StateStore:
         if not include_planners:
             # Planner turns have their own execution slot even when they share the chief seat.
             filters.append("NOT (source_adapter = 'kernel' AND task_id = 'assistant-' || channel_id)")
+        if project_id:
+            filters.append("(project_id = ? OR linked_projects_json LIKE ?)")
+            args.append(project_id)
+            args.append(f'%"{project_id}"%')
         where = " WHERE " + " AND ".join(filters) if filters else ""
         with self._lock:
             rows = self._conn.execute(

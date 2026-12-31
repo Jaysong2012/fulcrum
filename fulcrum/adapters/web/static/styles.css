@@ -1272,6 +1272,213 @@ button { font-family: inherit; }
   flex-shrink: 0;
 }
 
+/* ── Orca-Style Sidebar Projects & Dedicated Project Workspace ────────────── */
+.sidebar-projects {
+  flex: 1;
+  min-height: 110px;
+  display: flex;
+  flex-direction: column;
+  padding: 10px 10px 6px;
+  border-top: 1px solid var(--border);
+  margin-top: 6px;
+  overflow: hidden;
+}
+.sidebar-projects-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 2px 6px 6px;
+  font-size: 11.5px;
+  font-weight: 660;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+.btn-icon {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-secondary);
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  font-size: 13px;
+  line-height: 1;
+}
+.btn-icon:hover { background: var(--surface-hover); color: var(--accent); border-color: var(--accent-border); }
+.sidebar-projects-list {
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.sidebar-proj-empty {
+  font-size: 11.5px;
+  color: var(--muted);
+  padding: 6px 8px;
+}
+.project-workspace-shell {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.project-hero-card {
+  padding: 14px 22px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+.project-hero-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.project-hero-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.project-ws-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin-top: 10px;
+}
+.project-ws-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.project-ws-chip.is-primary {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+.project-ws-chip code {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+}
+.project-ws-rm {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 13px;
+}
+.project-ws-rm:hover { color: var(--red); }
+.project-subtabs {
+  display: flex;
+  gap: 6px;
+  margin-top: 10px;
+}
+.project-pane {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.proj-linked-boxes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.grid-form label.proj-linked-chip,
+.proj-linked-chip {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  font-size: 12.5px;
+  color: var(--text);
+  cursor: pointer;
+}
+.proj-badge {
+  background: var(--violet-soft);
+  border-color: rgba(124, 58, 237, 0.28);
+  color: var(--violet-text);
+  font-weight: 600;
+}
+.ws-access-btn {
+  cursor: pointer;
+  appearance: none;
+  font: inherit;
+}
+.ws-access-btn:hover { opacity: 0.85; }
+.fb-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+.fb-path-row {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.fb-path-row input {
+  flex: 1;
+  min-width: 0;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 12px;
+}
+.fb-list {
+  width: min(520px, 84vw);
+  max-height: 300px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-subtle);
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.fb-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  text-align: left;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  padding: 7px 10px;
+  border-radius: 7px;
+  cursor: pointer;
+  font: inherit;
+  font-size: 13px;
+}
+.fb-row:hover { background: var(--surface-hover); }
+
 @media (max-width: 960px) {
   .observer-shell {
     grid-template-columns: 1fr;

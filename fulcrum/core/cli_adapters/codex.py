@@ -212,6 +212,15 @@ class CodexAdapter(AgentCliAdapter):
             cmd.extend(["resume", spec.session_id])
         else:
             cmd.extend(["-C", spec.work_dir])
+            # Codex `--add-dir` grants WRITE access; ONLY pass explicitly writable dirs on non-readonly turns!
+            if perm_mode != "read_only" and norm_scope != "external_readonly" and spec.writable_extra_dirs:
+                seen_dirs = {os.path.realpath(spec.work_dir)}
+                for wdir in spec.writable_extra_dirs:
+                    if wdir:
+                        rp = os.path.realpath(wdir)
+                        if rp not in seen_dirs:
+                            seen_dirs.add(rp)
+                            cmd.extend(["--add-dir", wdir])
 
         cmd.extend(["--json", "--skip-git-repo-check"])
         if effective_model:

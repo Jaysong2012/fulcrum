@@ -25,15 +25,17 @@ Layer 1 · 通道与 0-Token 快速面（adapters/、commands.py、observer.py�
   └─ 0-Token 交互控制：#N 秒批 L2 · /steer 现场指导 · /inject 热注入 · handle_recall 撤回急停
                         │
                         ▼
-Layer 2 · 多实例 LeaderPool 与同群公开滑窗（leader_pool.py、leader_routing.py）
-  ├─ 常驻 owner:main + 并行 owner:topic:<slug> / owner:ch:* + ext:* 只读分片
+Layer 2 · 多实例 LeaderPool 与同群公开滑窗（leader_pool.py、leader_routing.py、projects.py）
+  ├─ 常驻 owner:main + 并行 owner:project:<id> / owner:topic:<slug> / owner:ch:* + ext:* 只读分片
+  ├─ 全局主控实时感知全量已注册 Projects；项目分片独立持有主目录工作区与全部关联目录上下文
   ├─ 受 execution.max_active_leaders（默认 6）并发上限与 leader_idle_sec（300s）温缓存回收约束
   ├─ 物理隔离目录 <data_dir>/leaders/<slug>/handoff/HANDOFF_MEMO.md（0700/0600）
   └─ 同群公开消息滑窗（GroupContextWindow，自动脱敏）+ Worker 精确回传 caller_leader_key
                         │
                         ▼
-Layer 3 · 读写分级动态 WorkerPool + 防打架 + 机器验收 + 硬护栏
+Layer 3 · 读写分级动态 WorkerPool + 一等项目多仓隔离 + 防打架 + 机器验收 + 硬护栏
   ├─ 读写分级闸门：总并发 max_concurrent_workers + 写配额 max_write_workers（只读任务绕过写配额）
+  ├─ 一等项目多仓隔离：主项目 + linked_projects 每个可写 Git 仓自动建独立 Worktree，readonly_dirs L3 写拦截
   ├─ AgentCliRegistry SPI（claude / codex / gemini / 自定义插件）+ 可选 profiles 预设
   ├─ Detached Runner（重启自动重连）+ 双阈值看门狗 + 隔离 Git Worktree
   ├─ TopicCoordinator（同作用域读在途复用 + 可选独占写锁 + 僵尸锁自愈 + 脱敏黑板）
