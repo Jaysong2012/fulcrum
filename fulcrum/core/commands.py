@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional
 from fulcrum.config import AgentSeatConfig
 from fulcrum.core.decision import parse_decision_options
 from fulcrum.core.guardrails import normalize_session_scope
+from fulcrum.core.observer import format_watch_markdown
 from fulcrum.core.types import InboundMessage, OutboundMessage
 
 _SHORTHAND_DECISION_RE = re.compile(r"^\s*#(\d+)\s+(.+?)\s*$", re.DOTALL)
@@ -26,6 +27,7 @@ _OWNER_ONLY_QUERY_COMMANDS = frozenset({
     "/waves",
     "/events",
     "/workers",
+    "/watch",
     "/fleet",
     "/eng",
     "/goals",
@@ -37,6 +39,7 @@ _MUTATING_SLASH_COMMANDS = frozenset({
     "/goal",
     "/delegate",
     "/inject",
+    "/steer",
     "/approve",
     "/resolve",
     "/reject",
@@ -210,7 +213,7 @@ def format_status_markdown(kernel: Any) -> str:
         "",
         format_fleet_markdown(kernel),
         "",
-        "可用指令　`/board` · `/team` · `/done` · `/goals` · `/goal <brief>` · `/items` · `/topics` · `/todo` · `/approve <id>` · `/reject <id>` · `/inject <instance_id> <指令>` · `/status` · `/workers` · `/agents` · `/gateway` · `/stop` · `/new`",
+        "可用指令　`/board` · `/team` · `/done` · `/watch [instance_id]` · `/steer <instance_id> [--interrupt] <指导>` · `/goals` · `/goal <brief>` · `/items` · `/topics` · `/todo` · `/approve <id>` · `/reject <id>` · `/inject <instance_id> <指令>` · `/status` · `/workers` · `/agents` · `/gateway` · `/stop` · `/new`",
     ]
     return "\n".join(lines)
 
@@ -589,6 +592,8 @@ def try_handle_slash_command(
         reply = format_events_markdown(kernel)
     elif cmd in ("/workers", "/fleet", "/eng"):
         reply = format_fleet_markdown(kernel)
+    elif cmd == "/watch":
+        reply = format_watch_markdown(kernel, rest)
     elif cmd == "/agents":
         allow_probe = (rest.lower() == "probe") and (eff_scope == "owner")
         reply = format_agents_markdown(kernel, probe=allow_probe)
@@ -639,8 +644,53 @@ def try_handle_slash_command(
             if inj.get("ok"):
                 _try_react(kernel, msg, "⚡")
                 reply = f"⚡ 已 0-Token 热注入到在途 Worker **`{inj['instance_id']}`**（方式：`{inj['method']}`）。"
+            elif inj.get("error") == "live_inject_not_supported":
+                reply = (
+                    f"⚠️ `{target_iid}` 当前引擎运行中不支持中途热注入。"
+                    f"可发送 `/steer {target_iid} --interrupt {instruction}` 优雅打断并保留工作树续跑。"
+                )
             else:
                 reply = f"⚠️ 热注入失败 `{target_iid}`：{inj.get('error', 'unknown')}"
+    elif cmd == "/steer":
+        sub_parts = rest.split(None, 1)
+        if len(sub_parts) < 2 or not sub_parts[1].strip():
+            reply = "⚠️ 用法　`/steer <instance_id> [--interrupt] <指导内容>`"
+        else:
+            target_iid = sub_parts[0].strip()
+            body_text = sub_parts[1].strip()
+            guide_mode = "auto"
+            first_tok_parts = body_text.split(None, 1)
+            if first_tok_parts and first_tok_parts[0] in ("--interrupt", "-i"):
+                guide_mode = "interrupt_resume"
+                body_text = first_tok_parts[1].strip() if len(first_tok_parts) > 1 else ""
+            if not body_text:
+                reply = "⚠️ 用法　`/steer <instance_id> [--interrupt] <指导内容>`"
+            else:
+                try:
+                    res = kernel.guide_worker(
+                        target_iid,
+                        body_text,
+                        mode=guide_mode,
+                        sender=f"owner@{msg.source}",
+                        session_scope=eff_scope,
+                    )
+                except (ValueError, PermissionError, KeyError) as exc:
+                    res = {"ok": False, "error": str(exc)}
+                if res.get("ok"):
+                    _try_react(kernel, msg, "🎯")
+                    m_txt = {
+                        "live_inject": "0-Token 实时热注入",
+                        "interrupt_resume": "已打断并带指导续跑",
+                        "followup": "已原会话追单续跑",
+                    }.get(str(res.get("mode") or ""), str(res.get("mode") or ""))
+                    reply = f"🎯 已直接指导 Worker **`{res['instance_id']}`**（{m_txt}）。可用 `/watch {res['instance_id']}` 持续观测。"
+                elif res.get("error") == "live_inject_not_supported":
+                    reply = (
+                        f"⚠️ `{target_iid}` 运行中不支持中途热注入（如 Codex）。"
+                        f"如需立刻改向，请发送：`/steer {target_iid} --interrupt {body_text}`（保留工作树与上下文续跑）。"
+                    )
+                else:
+                    reply = f"⚠️ 指导失败 `{target_iid}`：{res.get('message') or res.get('error', 'unknown')}"
     elif cmd in ("/approve", "/resolve", "/reject"):
         sub_parts = rest.split(None, 1)
         if not sub_parts:

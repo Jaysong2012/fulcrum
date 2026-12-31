@@ -37,6 +37,7 @@
     "max_active_leaders": 6,
     "leader_idle_sec": 300,
     "leader_per_channel": false,
+    "chief_effort": "",
     "waterline": {
       "hot_compact_tokens": 160000,
       "hot_compact_turns": 45,

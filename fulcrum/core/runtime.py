@@ -62,6 +62,7 @@ from fulcrum.core.guardrails import (
     normalize_session_scope,
     redact_secrets,
 )
+from fulcrum.core.observer import read_safe_stderr_tail
 from fulcrum.core.types import SessionRecord, StreamEvent, new_id
 from fulcrum.core.waterline import estimate_tokens, extract_usage_from_event
 
@@ -96,6 +97,7 @@ def capture_stderr(proc, path, scrub):
         with proc.stderr, open(path, "w", encoding="utf-8") as log:
             for line in proc.stderr:
                 log.write(scrub(line))
+                log.flush()
     thread = threading.Thread(target=drain, daemon=True)
     thread.start()
     return thread
@@ -258,6 +260,12 @@ class _LiveHandle:
         self.inflight_turns = 0
         self.idle_since = awake_clock()
         self.batch_start = awake_clock()
+        now_wall = time.time()
+        self.started_wall = now_wall
+        self.last_output_wall = now_wall
+        self.last_thinking_emit_mono = 0.0
+        self.current_tool = ""
+        self.tool_calls_count = 0
         self.done_ev = threading.Event()
         self.aborted = False
         self.last_user_prompt = ""
@@ -300,7 +308,73 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
     def _matching_handles_locked(self, key: str) -> List[Tuple[str, _LiveHandle]]:
         if key in self._handles:
             return [(key, self._handles[key])]
-        return [(k, h) for k, h in self._handles.items() if h.seat.id == key or h.session.task_id == key]
+        return [
+            (k, h)
+            for k, h in self._handles.items()
+            if h.seat.id == key or h.session.task_id == key or (h.session.instance_id and h.session.instance_id == key)
+        ]
+
+    def send_live(self, key: str, content: str, *, sender: str = "owner") -> Tuple[bool, str, str]:
+        """0-Token hot injection directly into an active Claude Code stream-json stdin pipe."""
+        text = str(content or "").strip()
+        if not text:
+            return False, "", "empty_instruction"
+        with self._lock:
+            matches = self._matching_handles_locked(key)
+        payload = f"[Owner live injection ({sender})]:\n{text}"
+        for _, h in matches:
+            with h.lock:
+                if (
+                    h.proc
+                    and h.proc.poll() is None
+                    and not h.done_ev.is_set()
+                    and not h.aborted
+                    and h.inflight_turns > 0
+                ):
+                    if self._write_stdin_unlocked(h, payload):
+                        now_wall = time.time()
+                        h.last_output_wall = now_wall
+                        h.session.updated_at = now_wall
+                        h.inflight_turns += 1
+                        return True, "stream_stdin", h.session.instance_id or h.session.task_id
+        return False, "", "instance_not_streaming"
+
+    def get_live_telemetry(self, key: str) -> Optional[Dict[str, Any]]:
+        """Returns live observer telemetry for a ClaudeCodeRuntime handle, if active or warm."""
+        with self._lock:
+            matches = self._matching_handles_locked(key)
+        if not matches:
+            return None
+        _, h = matches[0]
+        with h.lock:
+            proc = h.proc
+            pid = proc.pid if proc is not None else None
+            alive = bool(proc is not None and proc.poll() is None)
+            waiting_perm = bool(h.pending_permissions)
+            pending_n = len(h.pending_permissions)
+            inflight = int(h.inflight_turns)
+            started_at = float(h.started_wall)
+            last_output_at = float(h.last_output_wall)
+            current_tool = str(h.current_tool or "")
+            tool_calls = int(h.tool_calls_count)
+            run_dir = h.run_dir
+        return {
+            "alive": alive,
+            "child_pid": pid,
+            "child_alive": alive if pid is not None else None,
+            "inflight_turns": inflight,
+            "started_at": started_at,
+            "last_output_at": last_output_at,
+            "last_heartbeat_at": time.time() if alive else last_output_at,
+            "waiting_permission": waiting_perm,
+            "pending_permissions": pending_n,
+            "current_tool": current_tool,
+            "tool_calls_count": tool_calls,
+            "supports_live_inject": bool(alive and inflight > 0),
+            "supports_stream_stdin": True,
+            "run_dir": run_dir,
+            "stderr_filename": "claude_stderr.log",
+        }
 
     def is_seat_busy(self, seat_id: str) -> bool:
         with self._lock:
@@ -406,9 +480,14 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
                         was_idle = existing.inflight_turns == 0
                         if was_idle:
                             existing.batch_start = awake_clock()
+                            now_wall = time.time()
+                            existing.started_wall = now_wall
+                            existing.last_output_wall = now_wall
+                            existing.current_tool = ""
                             payload_txt = prompt
                             mode = "warm_wakeup"
                         else:
+                            existing.last_output_wall = time.time()
                             payload_txt = f"[Live follow-up injected during active turn]:\n{prompt}"
                             mode = "live_inject"
                         if not existing.done_ev.is_set() and self._write_stdin_unlocked(existing, payload_txt):
@@ -735,7 +814,25 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
                         continue
 
                     etype = ev.get("type")
-                    if etype == "control_request":
+                    if etype == "system":
+                        subtype = str(ev.get("subtype") or "")
+                        if subtype == "init":
+                            model_lbl = str(ev.get("model") or "default")
+                            self._emit(h, "system", f"CLI 就绪 · 模型 {model_lbl}", {"subtype": "init", "model": model_lbl})
+                        elif subtype == "thinking_tokens":
+                            now_m = awake_clock()
+                            now_w = time.time()
+                            should_emit = False
+                            with h.lock:
+                                h.last_output_wall = now_w
+                                if not h.current_tool:
+                                    h.current_tool = "🧠 模型推理思考中…"
+                                if now_m - h.last_thinking_emit_mono >= 3.0:
+                                    h.last_thinking_emit_mono = now_m
+                                    should_emit = True
+                            if should_emit:
+                                self._emit(h, "thinking", "模型正在推理思考中…", {"subtype": "thinking_tokens"})
+                    elif etype == "control_request":
                         self._permission_request(h, ev)
                     elif etype == "control_cancel_request" and isinstance(ev.get("request_id"), str):
                         self._cancel_permissions(h, ev["request_id"])
@@ -771,19 +868,41 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
                                     pending_tools[blk["id"]] = {"tool": tname, "command": self._scrub(cmd_str)}
                                 desc = inp.get("description") or cmd_str or inp.get("file_path") or inp.get("path") or ""
                                 summary = f"{tname}: {' '.join(str(desc).split())[:80]}" if desc else f"Calling {tname}"
-                                self._emit(h, "tool_use", self._scrub(summary), {"tool": tname})
+                                tool_detail: Dict[str, Any] = {"tool": tname}
+                                if cmd_str:
+                                    tool_detail["command"] = self._scrub(cmd_str)[:400]
+                                fpath = str(inp.get("file_path") or inp.get("path") or "")
+                                if fpath:
+                                    tool_detail["file_path"] = self._scrub(fpath)[:300]
+                                pat = str(inp.get("pattern") or "")
+                                if pat:
+                                    tool_detail["pattern"] = self._scrub(pat)[:200]
+                                self._emit(h, "tool_use", self._scrub(summary), tool_detail)
+                            elif btype == "thinking" and blk.get("thinking"):
+                                think_txt = self._scrub(str(blk["thinking"]).strip())
+                                if think_txt:
+                                    self._emit(h, "thinking", think_txt[:180], {"thinking": think_txt[:1200]})
                             elif btype == "text" and blk.get("text"):
                                 txt = self._scrub(str(blk["text"]).strip())
                                 batch_texts.append(txt)
-                                self._emit(h, "text", txt[:180], {})
+                                self._emit(h, "text", txt[:180], {"text": txt[:1200]})
                     elif etype == "user":
                         for block in (ev.get("message") or {}).get("content", []):
                             if not isinstance(block, dict) or block.get("type") != "tool_result":
                                 continue
                             tool = pending_tools.pop(block.get("tool_use_id"), None)
                             if tool:
-                                self._emit(h, "tool_result", (tool["command"] or tool["tool"])[:180],
-                                           dict(tool, success=not bool(block.get("is_error"))))
+                                raw_content = block.get("content")
+                                out_preview = ""
+                                if isinstance(raw_content, str):
+                                    out_preview = self._scrub(raw_content.strip())[:400]
+                                elif isinstance(raw_content, list):
+                                    parts = [str(c.get("text") or "") for c in raw_content if isinstance(c, dict) and c.get("text")]
+                                    out_preview = self._scrub("\n".join(parts).strip())[:400]
+                                res_detail = dict(tool, success=not bool(block.get("is_error")))
+                                if out_preview:
+                                    res_detail["output_preview"] = out_preview
+                                self._emit(h, "tool_result", (tool["command"] or tool["tool"])[:180], res_detail)
                     elif etype == "result":
                         self._cancel_permissions(h)
                         res_usage = extract_usage_from_event(ev)
@@ -967,6 +1086,14 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
 
     @staticmethod
     def _emit(h: _LiveHandle, kind: str, summary: str, detail: Dict[str, Any]) -> None:
+        now_wall = time.time()
+        with h.lock:
+            h.last_output_wall = now_wall
+            if kind == "tool_use":
+                h.current_tool = summary[:160]
+                h.tool_calls_count += 1
+            elif kind in ("tool_result", "done"):
+                h.current_tool = ""
         if h.on_event:
             h.on_event(
                 StreamEvent(
@@ -976,6 +1103,8 @@ class ClaudeCodeRuntime(BaseAgentRuntime):
                     kind=kind,
                     summary=summary,
                     detail=detail,
+                    timestamp=now_wall,
+                    instance_id=h.session.instance_id or "",
                 )
             )
 
@@ -1003,6 +1132,9 @@ class CodexRuntime(BaseAgentRuntime):
         self._active: Dict[str, bool] = {}
         self._in_turn: Dict[str, bool] = {}
         self._seat_by_slot: Dict[str, str] = {}
+        self._instance_by_slot: Dict[str, str] = {}
+        self._task_by_slot: Dict[str, str] = {}
+        self._telemetry: Dict[str, Dict[str, Any]] = {}
         self._threads: Dict[str, threading.Thread] = {}
         self._aborted: Dict[str, bool] = {}
         self._queues: Dict[str, Deque[Tuple[Any, ...]]] = collections.defaultdict(collections.deque)
@@ -1010,10 +1142,56 @@ class CodexRuntime(BaseAgentRuntime):
         self._lock = threading.RLock()
 
     def _matching_slots_locked(self, key: str) -> List[str]:
-        all_slots = set(self._procs.keys()) | set(self._active.keys()) | set(self._in_turn.keys()) | set(self._queues.keys())
+        all_slots = (
+            set(self._procs.keys())
+            | set(self._active.keys())
+            | set(self._in_turn.keys())
+            | set(self._queues.keys())
+            | set(self._telemetry.keys())
+        )
         if key in all_slots:
             return [key]
-        return [s for s in all_slots if self._seat_by_slot.get(s) == key]
+        return [
+            s
+            for s in all_slots
+            if self._seat_by_slot.get(s) == key
+            or self._instance_by_slot.get(s) == key
+            or self._task_by_slot.get(s) == key
+        ]
+
+    def get_live_telemetry(self, key: str) -> Optional[Dict[str, Any]]:
+        """Returns live observer telemetry for a CodexRuntime slot."""
+        with self._lock:
+            slots = self._matching_slots_locked(key)
+            if not slots:
+                return None
+            slot = slots[0]
+            t = dict(self._telemetry.get(slot) or {})
+            proc = self._procs.get(slot)
+            in_turn = bool(self._in_turn.get(slot))
+            active = bool(self._active.get(slot))
+        if not t and not active and proc is None:
+            return None
+        pid: Optional[int] = proc.pid if proc is not None else None
+        alive: Optional[bool] = bool(proc.poll() is None) if proc is not None else None
+        now = time.time()
+        return {
+            "alive": bool(alive) if alive is not None else active,
+            "child_pid": pid,
+            "child_alive": alive,
+            "inflight_turns": 1 if in_turn else 0,
+            "started_at": float(t.get("started_at") or now),
+            "last_output_at": float(t.get("last_output_at") or t.get("started_at") or now),
+            "last_heartbeat_at": now if alive else float(t.get("last_output_at") or now),
+            "waiting_permission": False,
+            "pending_permissions": 0,
+            "current_tool": str(t.get("current_tool") or ""),
+            "tool_calls_count": int(t.get("tool_calls_count") or 0),
+            "supports_live_inject": False,
+            "supports_stream_stdin": False,
+            "run_dir": str(t.get("run_dir") or ""),
+            "stderr_filename": "codex_stderr.log",
+        }
 
     def is_seat_busy(self, seat_id: str) -> bool:
         with self._lock:
@@ -1030,8 +1208,13 @@ class CodexRuntime(BaseAgentRuntime):
             was_active = False
             for s in slots:
                 self._aborted[s] = True
-                self._queues[s].clear()
+                if s in self._queues:
+                    self._queues[s].clear()
                 self._last_charter.pop(s, None)
+                t_rec = self._telemetry.get(s)
+                if t_rec is not None:
+                    t_rec["current_tool"] = ""
+                    t_rec["child_pid"] = None
                 p = self._procs.pop(s, None)
                 if p:
                     procs.append(p)
@@ -1072,12 +1255,24 @@ class CodexRuntime(BaseAgentRuntime):
         with self._lock:
             slot = session.execution_slot
             self._seat_by_slot[slot] = seat.id
+            if session.instance_id:
+                self._instance_by_slot[slot] = session.instance_id
+            self._task_by_slot[slot] = session.task_id
             if self._active.get(slot):
                 self._queues[slot].append(job)
                 return "queued"
             self._active[slot] = True
             self._in_turn[slot] = True
             self._aborted[slot] = False
+            now_wall = time.time()
+            self._telemetry[slot] = {
+                "started_at": now_wall,
+                "last_output_at": now_wall,
+                "current_tool": "",
+                "tool_calls_count": 0,
+                "run_dir": run_dir,
+                "child_pid": None,
+            }
 
             thread = threading.Thread(target=self._drain_seat_loop, args=(slot, job),
                                       daemon=True, name=f"fulcrum-codex-{seat.id}")
@@ -1102,15 +1297,27 @@ class CodexRuntime(BaseAgentRuntime):
                     on_complete(session, self._scrub(str(exc)), True)
             with self._lock:
                 self._in_turn.pop(seat_id, None)
-                if not self._queues[seat_id]:
+                if not self._queues.get(seat_id):
                     self._active.pop(seat_id, None)
                     self._aborted.pop(seat_id, None)
                     self._queues.pop(seat_id, None)
                     self._threads.pop(seat_id, None)
                     self._seat_by_slot.pop(seat_id, None)
+                    self._instance_by_slot.pop(seat_id, None)
+                    self._task_by_slot.pop(seat_id, None)
+                    self._telemetry.pop(seat_id, None)
                     return
                 self._aborted[seat_id] = False
                 job = self._queues[seat_id].popleft()
+                now_next = time.time()
+                self._telemetry[seat_id] = {
+                    "started_at": now_next,
+                    "last_output_at": now_next,
+                    "current_tool": "",
+                    "tool_calls_count": 0,
+                    "run_dir": job[5],
+                    "child_pid": None,
+                }
 
     def _run_turn(
         self,
@@ -1200,6 +1407,15 @@ class CodexRuntime(BaseAgentRuntime):
                 )
                 self._procs[session.execution_slot] = proc
                 self._in_turn[session.execution_slot] = True
+                now_wall = time.time()
+                self._telemetry[session.execution_slot] = {
+                    "started_at": now_wall,
+                    "last_output_at": now_wall,
+                    "current_tool": "",
+                    "tool_calls_count": 0,
+                    "run_dir": run_dir,
+                    "child_pid": proc.pid,
+                }
         stderr_reader = capture_stderr(proc, stderr_path, self._scrub)
 
         timed_out = threading.Event()
@@ -1210,6 +1426,7 @@ class CodexRuntime(BaseAgentRuntime):
         watchdog.daemon = True
         watchdog.start()
         rc = -1
+        started_tool_keys: set[str] = set()
         try:
             assert proc.stdout is not None
             with stream_transcript(transcript_path) as append_transcript:
@@ -1223,18 +1440,42 @@ class CodexRuntime(BaseAgentRuntime):
                     except ValueError:
                         continue
                     etype = str(ev.get("type") or "")
+                    now_ev = time.time()
+                    with self._lock:
+                        t_rec = self._telemetry.get(session.execution_slot)
+                        if t_rec is not None:
+                            t_rec["last_output_at"] = now_ev
                     if etype == "thread.started" and ev.get("thread_id"):
                         session.session_id = str(ev["thread_id"])
                         session.initialized = True
                     elif etype == "turn.completed":
                         turn_completed = True
+                        with self._lock:
+                            t_rec = self._telemetry.get(session.execution_slot)
+                            if t_rec is not None:
+                                t_rec["current_tool"] = ""
                         ev_usage = extract_usage_from_event(ev)
                         if ev_usage is not None and ev_usage.ctx_tokens > 0:
                             last_turn_usage = ev_usage
                     elif etype in ("item.completed", "item.started"):
                         item = ev.get("item") or {}
                         itype = str(item.get("type") or "")
-                        if itype == "agent_message" and item.get("text"):
+                        if itype == "reasoning":
+                            rtxt = self._scrub(str(item.get("text") or item.get("summary") or "").strip())
+                            if rtxt:
+                                on_event(
+                                    StreamEvent(
+                                        seat_id=seat.id,
+                                        seat_name=seat.name,
+                                        task_id=session.task_id,
+                                        kind="thinking",
+                                        summary=rtxt[:180],
+                                        detail={"thinking": rtxt[:1200]},
+                                        timestamp=now_ev,
+                                        instance_id=session.instance_id or "",
+                                    )
+                                )
+                        elif itype == "agent_message" and item.get("text"):
                             txt = self._scrub(str(item["text"]).strip())
                             agent_messages.append(txt)
                             on_event(
@@ -1244,6 +1485,9 @@ class CodexRuntime(BaseAgentRuntime):
                                     task_id=session.task_id,
                                     kind="text",
                                     summary=txt[:180],
+                                    detail={"text": txt[:1200]},
+                                    timestamp=now_ev,
+                                    instance_id=session.instance_id or "",
                                 )
                             )
                         elif itype in ("command_execution", "mcp_tool_call", "file_change"):
@@ -1265,30 +1509,89 @@ class CodexRuntime(BaseAgentRuntime):
                                             kind="l3_blocked",
                                             summary=f"L3 guardrail blocked `{hit[0]}`: {self._scrub(hit[1])}",
                                             detail={"rule_id": hit[0], "snippet": self._scrub(hit[1])},
+                                            timestamp=now_ev,
+                                            instance_id=session.instance_id or "",
                                         )
                                     )
                                     kill_process_group(proc.pid)
                                     break
-                            if etype == "item.completed" and itype == "command_execution":
-                                code = item.get("exit_code")
-                                try:
-                                    words = shlex.split(cmd_str)
-                                except ValueError:
-                                    words = []
-                                command = (words[2] if len(words) == 3 and os.path.basename(words[0]) in ("sh", "zsh", "bash")
-                                           and words[1] in ("-c", "-lc") else cmd_str)
-                                on_event(StreamEvent(seat.id, seat.name, session.task_id, "tool_result",
-                                    self._scrub(cmd_str)[:180], {"command": self._scrub(command),
-                                    "exit_code": code, "success": type(code) is int and code == 0}))
-                            on_event(
-                                StreamEvent(
-                                    seat_id=seat.id,
-                                    seat_name=seat.name,
-                                    task_id=session.task_id,
-                                    kind="tool_use",
-                                    summary=self._scrub(f"{itype}: {' '.join(cmd_str.split())[:80]}"),
+                            tool_sum = self._scrub(f"{itype}: {' '.join(cmd_str.split())[:80]}")
+                            item_key = str(item.get("id") or f"{itype}:{cmd_str}")
+                            use_det: Dict[str, Any] = {"tool": itype}
+                            if item.get("command"):
+                                use_det["command"] = self._scrub(str(item.get("command")))[:400]
+                            if item.get("path"):
+                                use_det["file_path"] = self._scrub(str(item.get("path")))[:300]
+                            already_started = etype == "item.completed" and item_key in started_tool_keys
+                            if etype == "item.started":
+                                started_tool_keys.add(item_key)
+                                with self._lock:
+                                    t_rec = self._telemetry.get(session.execution_slot)
+                                    if t_rec is not None:
+                                        t_rec["current_tool"] = tool_sum
+                                        t_rec["tool_calls_count"] = int(t_rec.get("tool_calls_count") or 0) + 1
+                                on_event(
+                                    StreamEvent(
+                                        seat_id=seat.id,
+                                        seat_name=seat.name,
+                                        task_id=session.task_id,
+                                        kind="tool_use",
+                                        summary=tool_sum,
+                                        detail=use_det,
+                                        timestamp=now_ev,
+                                        instance_id=session.instance_id or "",
+                                    )
                                 )
-                            )
+                            else:
+                                started_tool_keys.discard(item_key)
+                                with self._lock:
+                                    t_rec = self._telemetry.get(session.execution_slot)
+                                    if t_rec is not None:
+                                        if not already_started:
+                                            t_rec["tool_calls_count"] = int(t_rec.get("tool_calls_count") or 0) + 1
+                                        t_rec["current_tool"] = ""
+                                if not already_started:
+                                    on_event(
+                                        StreamEvent(
+                                            seat_id=seat.id,
+                                            seat_name=seat.name,
+                                            task_id=session.task_id,
+                                            kind="tool_use",
+                                            summary=tool_sum,
+                                            detail=use_det,
+                                            timestamp=now_ev,
+                                            instance_id=session.instance_id or "",
+                                        )
+                                    )
+                                if itype == "command_execution":
+                                    code = item.get("exit_code")
+                                    try:
+                                        words = shlex.split(cmd_str)
+                                    except ValueError:
+                                        words = []
+                                    command = (words[2] if len(words) == 3 and os.path.basename(words[0]) in ("sh", "zsh", "bash")
+                                               and words[1] in ("-c", "-lc") else cmd_str)
+                                    out_prev = self._scrub(str(item.get("aggregated_output") or item.get("output") or "").strip())[:400]
+                                    res_det: Dict[str, Any] = {
+                                        "tool": itype,
+                                        "command": self._scrub(command),
+                                        "exit_code": code,
+                                        "success": type(code) is int and code == 0,
+                                    }
+                                    if out_prev:
+                                        res_det["output_preview"] = out_prev
+                                    on_event(
+                                        StreamEvent(
+                                            seat.id,
+                                            seat.name,
+                                            session.task_id,
+                                            "tool_result",
+                                            self._scrub(cmd_str)[:180],
+                                            res_det,
+                                            now_ev,
+                                            session.instance_id or "",
+                                        )
+                                    )
                     elif etype in ("error", "turn.failed"):
                         had_failure_event = True
                         err_obj = ev.get("error")
@@ -1321,6 +1624,10 @@ class CodexRuntime(BaseAgentRuntime):
                 if self._procs.get(session.execution_slot) is proc:
                     self._procs.pop(session.execution_slot, None)
                 self._in_turn.pop(session.execution_slot, None)
+                t_rec = self._telemetry.get(session.execution_slot)
+                if t_rec is not None:
+                    t_rec["current_tool"] = ""
+                    t_rec["child_pid"] = None
 
         if timed_out.is_set():
             failure_messages.append("Codex execution timed out")
@@ -1462,10 +1769,16 @@ class _PoolHandle:
         self.permission_wait_start = 0.0
         self.inflight_turns = 0
         now_mono = awake_clock()
+        now_wall = time.time()
         self.idle_since = now_mono
         self.batch_start = now_mono
         self.wall_start_mono = now_mono
         self.last_output_mono = now_mono
+        self.started_wall = now_wall
+        self.last_output_wall = now_wall
+        self.last_thinking_emit_mono = 0.0
+        self.current_tool = ""
+        self.tool_calls_count = 0
         self.done_ev = threading.Event()
         self.turn_done_ev = threading.Event()
         self.turn_done_ev.set()
@@ -1784,6 +2097,7 @@ class WorkerPool:
             h.done_ev.set()
             h.detached_stop_ev.set()
             h.inflight_turns = 0
+            h.current_tool = ""
             h.instance.status = final_status
             h.instance.last_active_at = time.time()
             proc = h.proc
@@ -1890,6 +2204,7 @@ class WorkerPool:
         is_chief: bool = False,
         seat_name: str = "",
         session: Optional[SessionRecord] = None,
+        initial_turn_count: int = 0,
         on_event: Optional[Callable[[StreamEvent], None]] = None,
         on_complete: Optional[Callable[[WorkerInstance, TurnOutcome], None]] = None,
     ) -> WorkerInstance:
@@ -1950,6 +2265,7 @@ class WorkerPool:
             exec_mode=eff_exec_mode,
             system_prompt=eff_sys_prompt,
             gateway_slot=eff_gateway,
+            turn_count=max(0, int(initial_turn_count)),
             created_at=now,
             last_active_at=now,
         )
@@ -1967,11 +2283,17 @@ class WorkerPool:
 
         while True:
             with self._lock:
-                if iid in self._handles and self._is_handle_active_unlocked(self._handles[iid]):
+                prev_handle = self._handles.get(iid)
+                if prev_handle is not None and self._is_handle_active_unlocked(prev_handle):
                     raise ValueError(f"Worker instance already active: {iid}")
                 total_ok = self._active_count_unlocked() < self.max_concurrent_workers
                 write_ok = (eff_exec_mode == "read") or (self._active_write_count_unlocked() < self.max_write_workers)
                 if total_ok and write_ok:
+                    if prev_handle is not None:
+                        with prev_handle.lock:
+                            if prev_handle.events:
+                                handle.events = list(prev_handle.events)
+                                handle.tool_calls_count = prev_handle.tool_calls_count
                     self._handles[iid] = handle
                     break
                 evict_mode = "write" if not write_ok else ""
@@ -2015,6 +2337,7 @@ class WorkerPool:
         instance_id: str,
         prompt: str,
         *,
+        allow_stopped: bool = False,
         on_event: Optional[Callable[[StreamEvent], None]] = None,
         on_complete: Optional[Callable[[WorkerInstance, TurnOutcome], None]] = None,
     ) -> str:
@@ -2024,9 +2347,10 @@ class WorkerPool:
                 if not h:
                     raise KeyError(f"Unknown worker instance: {instance_id}")
                 with h.lock:
-                    if h.instance.status in ("released", "stopped"):
+                    if h.instance.status == "released" or (h.instance.status == "stopped" and not allow_stopped):
                         raise ValueError(f"Cannot send to {h.instance.status} worker instance: {instance_id}")
-                    h.instance.last_active_at = time.time()
+                    now_wall = time.time()
+                    h.instance.last_active_at = now_wall
                     # Detached persistent stdin streaming adapter -> 0-Token hot injection via live_inbox.jsonl
                     if (
                         h.detached
@@ -2050,7 +2374,10 @@ class WorkerPool:
                                 h.on_complete = on_complete
                             if was_idle:
                                 h.batch_start = awake_clock()
+                                h.started_wall = now_wall
+                                h.current_tool = ""
                             h.last_output_mono = awake_clock()
+                            h.last_output_wall = now_wall
                             h.inflight_turns += 1
                             h.turn_done_ev.clear()
                             h.instance.status = "running"
@@ -2069,7 +2396,10 @@ class WorkerPool:
                                 h.on_complete = on_complete
                             if was_idle:
                                 h.batch_start = awake_clock()
+                                h.started_wall = now_wall
+                                h.current_tool = ""
                             h.last_output_mono = awake_clock()
+                            h.last_output_wall = now_wall
                             h.inflight_turns += 1
                             h.turn_done_ev.clear()
                             h.instance.status = "running"
@@ -2081,12 +2411,22 @@ class WorkerPool:
                         return "queued"
 
                     already_active = self._is_handle_active_unlocked(h)
-                    if already_active or self._active_count_unlocked() < self.max_concurrent_workers:
+                    total_ok = already_active or self._active_count_unlocked() < self.max_concurrent_workers
+                    write_ok = (
+                        already_active
+                        or h.instance.exec_mode == "read"
+                        or self._active_write_count_unlocked() < self.max_write_workers
+                    )
+                    if total_ok and write_ok:
                         h.instance.status = "starting"
-                        h.instance.last_active_at = time.time()
+                        h.instance.last_active_at = now_wall
+                        h.started_wall = now_wall
+                        h.last_output_wall = now_wall
+                        h.current_tool = ""
                         break
 
-                candidates = self._collect_eviction_candidates_locked(exclude_id=instance_id)
+                evict_mode = "write" if not write_ok else ""
+                candidates = self._collect_eviction_candidates_locked(exclude_id=instance_id, exec_mode=evict_mode)
 
             if not candidates:
                 raise WorkerCapacityError(
@@ -2119,7 +2459,86 @@ class WorkerPool:
             self._notify_slot_freed()
             raise
 
-    def read(self, instance_id: str, *, since: int = 0, include_events: bool = True) -> Dict[str, Any]:
+    def get_live_telemetry(self, instance_id: str) -> Optional[Dict[str, Any]]:
+        """Returns live observer telemetry for a WorkerPool handle (merging detached meta.json only while live)."""
+        with self._lock:
+            h = self._handles.get(instance_id)
+        if not h:
+            return None
+        with h.lock:
+            inst_status = h.instance.status
+            agent_id = h.instance.agent_id
+            detached = bool(h.detached)
+            det_dir = h.detached_run_dir
+            run_dir = h.run_dir
+            proc = h.proc
+            runner_pid = h.runner_pid
+            started_at = float(h.started_wall)
+            last_output_at = float(h.last_output_wall)
+            current_tool = str(h.current_tool or "")
+            tool_calls = int(h.tool_calls_count)
+            waiting_perm = bool(h.pending_permissions)
+            pending_n = len(h.pending_permissions)
+            supports_stdin = bool(h.adapter.capabilities.supports_stream_stdin)
+            inflight = int(h.inflight_turns)
+
+        is_live_status = inst_status in ("starting", "running", "warm_standby") or inflight > 0
+        stderr_dir = det_dir if (detached and det_dir) else run_dir
+        stderr_name = "stderr.log" if (detached and det_dir) else f"{agent_id}_stderr.log"
+        last_hb = last_output_at
+        child_pid: Optional[int] = None
+        child_alive: Optional[bool] = None
+
+        if is_live_status:
+            if detached and det_dir:
+                meta = read_json_file(os.path.join(det_dir, META_FILE))
+                if isinstance(meta, dict):
+                    if meta.get("started_at"):
+                        started_at = float(meta["started_at"])
+                    if meta.get("last_output_at"):
+                        last_output_at = max(last_output_at, float(meta["last_output_at"]))
+                    if meta.get("last_heartbeat_at"):
+                        last_hb = float(meta["last_heartbeat_at"])
+                    if meta.get("waiting_permission"):
+                        waiting_perm = True
+                    mpid = meta.get("child_pid") or meta.get("pid")
+                    if isinstance(mpid, int) and mpid > 1:
+                        child_pid = mpid
+            if proc is not None:
+                child_pid = proc.pid
+                child_alive = bool(proc.poll() is None)
+            else:
+                target_pid = child_pid or runner_pid
+                if target_pid:
+                    child_pid = target_pid
+                    child_alive = is_pid_alive(target_pid)
+            if child_alive:
+                last_hb = max(last_hb, time.time())
+
+        if not waiting_perm and is_live_status and self._has_external_pending_permissions(instance_id):
+            waiting_perm = True
+            pending_n = max(1, pending_n)
+
+        is_running = inst_status in ("starting", "running") or inflight > 0
+        return {
+            "alive": bool(child_alive) if child_alive is not None else is_running,
+            "child_pid": child_pid,
+            "child_alive": child_alive,
+            "inflight_turns": inflight,
+            "started_at": started_at,
+            "last_output_at": last_output_at,
+            "last_heartbeat_at": last_hb,
+            "waiting_permission": waiting_perm,
+            "pending_permissions": pending_n,
+            "current_tool": current_tool if is_running else "",
+            "tool_calls_count": tool_calls,
+            "supports_live_inject": bool(supports_stdin and is_running),
+            "supports_stream_stdin": supports_stdin,
+            "run_dir": stderr_dir,
+            "stderr_filename": stderr_name,
+        }
+
+    def read(self, instance_id: str, *, since: int = 0, include_events: bool = True, include_stderr: bool = True) -> Dict[str, Any]:
         with self._lock:
             h = self._handles.get(instance_id)
         if not h:
@@ -2127,7 +2546,7 @@ class WorkerPool:
         with h.lock:
             start = max(0, int(since))
             ev_slice = h.events[start:] if include_events else []
-            return {
+            payload = {
                 "instance": h.instance.to_dict(),
                 "status": h.instance.status,
                 "turn_count": h.instance.turn_count,
@@ -2137,6 +2556,17 @@ class WorkerPool:
                 "events": [e.to_dict() for e in ev_slice],
                 "next_offset": len(h.events),
             }
+        tel = self.get_live_telemetry(instance_id)
+        if tel:
+            payload["telemetry"] = tel
+            if include_stderr and tel.get("run_dir"):
+                secrets = collect_runtime_secrets(self.config) if self.config.runtime.get("l3_guardrails", True) else []
+                payload["stderr_tail"] = read_safe_stderr_tail(
+                    str(tel["run_dir"]),
+                    secrets=secrets,
+                    filename=str(tel.get("stderr_filename") or "stderr.log"),
+                )
+        return payload
 
     def wait(self, instance_id: str, timeout: Optional[float] = None) -> WorkerInstance:
         with self._lock:
@@ -2205,6 +2635,8 @@ class WorkerPool:
         with h.lock:
             if h.instance.status in ("released", "stopped"):
                 return False, "", f"instance_{h.instance.status}"
+            if not h.adapter.capabilities.supports_stream_stdin:
+                return False, "", "live_inject_not_supported"
             if h.detached and h.detached_run_dir and not os.path.exists(os.path.join(h.detached_run_dir, RESULT_FILE)):
                 inbox_path = os.path.join(h.detached_run_dir, INBOX_FILE)
                 try:
@@ -2219,14 +2651,18 @@ class WorkerPool:
                         },
                     )
                     now_mono = awake_clock()
+                    now_wall = time.time()
                     if h.inflight_turns == 0:
                         h.wall_start_mono = now_mono
+                        h.started_wall = now_wall
+                        h.current_tool = ""
                     h.inflight_turns += 1
                     h.turn_done_ev.clear()
                     h.last_turn_completed_delivered = False
                     h.instance.status = "running"
-                    h.instance.last_active_at = time.time()
+                    h.instance.last_active_at = now_wall
                     h.last_output_mono = now_mono
+                    h.last_output_wall = now_wall
                     return True, "live_inbox", inbox_path
                 except OSError as exc:
                     return False, "", str(exc)
@@ -2238,14 +2674,18 @@ class WorkerPool:
             ):
                 if self._write_handle_stdin_unlocked(h, payload):
                     now_mono = awake_clock()
+                    now_wall = time.time()
                     if h.inflight_turns == 0:
                         h.wall_start_mono = now_mono
+                        h.started_wall = now_wall
+                        h.current_tool = ""
                     h.inflight_turns += 1
                     h.turn_done_ev.clear()
                     h.last_turn_completed_delivered = False
                     h.instance.status = "running"
-                    h.instance.last_active_at = time.time()
+                    h.instance.last_active_at = now_wall
                     h.last_output_mono = now_mono
+                    h.last_output_wall = now_wall
                     return True, "stream_stdin", instance_id
         return False, "", "instance_not_streaming"
 
@@ -2358,6 +2798,7 @@ class WorkerPool:
             h.done_ev.set()
             h.detached_stop_ev.set()
             h.inflight_turns = 0
+            h.current_tool = ""
             h.instance.status = final_status
             h.instance.last_active_at = time.time()
             proc = h.proc
@@ -2511,6 +2952,7 @@ class WorkerPool:
         )
         mode = "resume" if use_resume else "spawn"
         now_mono = awake_clock()
+        now_wall = time.time()
         with h.lock:
             h.aborted = False
             h.timeout_reason = ""
@@ -2521,9 +2963,12 @@ class WorkerPool:
             h.batch_start = now_mono
             h.wall_start_mono = now_mono
             h.last_output_mono = now_mono
+            h.started_wall = now_wall
+            h.last_output_wall = now_wall
+            h.current_tool = ""
             h.last_turn_completed_delivered = False
             h.instance.status = "running"
-            h.instance.last_active_at = time.time()
+            h.instance.last_active_at = now_wall
             h.on_event = on_event
             h.on_complete = on_complete
 
@@ -3429,9 +3874,16 @@ class WorkerPool:
             summary=self._scrub(ev.summary),
             detail=dict(ev.detail or {}),
             timestamp=ev.timestamp,
+            instance_id=ev.instance_id or h.instance.instance_id,
         )
         with h.lock:
             h.events.append(scrubbed)
+            h.last_output_wall = max(h.last_output_wall, float(scrubbed.timestamp or time.time()))
+            if scrubbed.kind == "tool_use":
+                h.current_tool = scrubbed.summary[:160]
+                h.tool_calls_count += 1
+            elif scrubbed.kind in ("tool_result", "done"):
+                h.current_tool = ""
             cb = h.on_event
         if cb:
             cb(scrubbed)
@@ -3732,9 +4184,14 @@ class WorkerPool:
                     h.on_event = nxt_ev
                 if nxt_done is not None:
                     h.on_complete = nxt_done
+                now_wall = time.time()
                 h.inflight_turns = 1
+                h.started_wall = now_wall
+                h.last_output_wall = now_wall
+                h.current_tool = ""
                 h.turn_done_ev.clear()
                 h.instance.status = "running"
+                h.instance.last_active_at = now_wall
                 cur_prompt = nxt_prompt
                 cur_resume = bool(h.adapter.capabilities.supports_resume and h.instance.session_id and h.instance.turn_count > 0)
 
@@ -4089,6 +4546,7 @@ class CompositeRuntime(BaseAgentRuntime):
                     summary=ev.summary,
                     detail=ev.detail,
                     timestamp=ev.timestamp,
+                    instance_id=ev.instance_id or session.instance_id or "",
                 )
             )
 
@@ -4132,6 +4590,7 @@ class CompositeRuntime(BaseAgentRuntime):
             is_chief=seat.is_chief,
             seat_name=seat.name,
             session=session,
+            initial_turn_count=max(int(session.turn_count or 0), 1 if (session.initialized and session.session_id) else 0),
             on_event=bridge_event,
             on_complete=bridge_complete,
         )
@@ -4180,6 +4639,37 @@ class CompositeRuntime(BaseAgentRuntime):
             if inst and inst.status == "warm_standby":
                 return True
         return False
+
+    def get_live_telemetry(self, key: str) -> Optional[Dict[str, Any]]:
+        """Unified observer telemetry probe across ClaudeCodeRuntime, CodexRuntime, and WorkerPool."""
+        tel = self.claude.get_live_telemetry(key)
+        if tel is not None:
+            return tel
+        tel = self.codex.get_live_telemetry(key)
+        if tel is not None:
+            return tel
+        with self._seat_lock:
+            iids = [self._seat_instances[s] for s in self._matching_pool_slots_locked(key)]
+        for iid in [key, *iids]:
+            tel = self.pool.get_live_telemetry(iid)
+            if tel is not None:
+                return tel
+        return None
+
+    def send_live(self, key: str, content: str, *, sender: str = "owner") -> Tuple[bool, str, str]:
+        """Unified 0-Token live stdin steering across active streaming ClaudeCodeRuntime and WorkerPool handles."""
+        ok, method, detail = self.claude.send_live(key, content, sender=sender)
+        if ok:
+            return ok, method, detail
+        if self.codex.is_seat_busy(key):
+            return False, "", "live_inject_not_supported"
+        with self._seat_lock:
+            iids = [self._seat_instances[s] for s in self._matching_pool_slots_locked(key)]
+        for iid in [key, *iids]:
+            ok, method, detail = self.pool.send_live(iid, content, sender=sender)
+            if ok or detail == "live_inject_not_supported":
+                return ok, method, detail
+        return False, "", detail or "instance_not_streaming"
 
     def shutdown(self, *, preserve_detached: bool = False) -> None:
         self.claude.shutdown()

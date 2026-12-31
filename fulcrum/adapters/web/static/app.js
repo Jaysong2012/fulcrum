@@ -23,6 +23,20 @@
     activeLeadersCount: 0,
     teamTree: [],
     instanceFilter: "all",
+    observerSelectedId: "",
+    observerFilter: "all",
+    observerStreamTab: "all",
+    observerEvents: [],
+    observerNextOffset: 0,
+    observerStderr: "",
+    observerResult: "",
+    observerError: "",
+    observerDetailInst: null,
+    observerAutoScroll: true,
+    observerPinnedByUser: false,
+    observerSending: false,
+    observerPollTick: 0,
+    chiefLiveStep: "",
     messagesBySeat: {},
     decisions: [],
     audits: [],
@@ -261,7 +275,7 @@
       throw new Error("Unauthorized");
     }
     const data = await res.json();
-    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    if (!res.ok) throw new Error(data.message || data.error || `HTTP ${res.status}`);
     return data;
   }
 
@@ -292,6 +306,23 @@
     }
   }
 
+  function updateObserverSidebarBadge() {
+    const oBadge = $("badge-observer");
+    if (!oBadge) return;
+    const allInsts = state.instances.length ? state.instances : (state.fleet.instances || []);
+    const stuckCount = allInsts.filter((x) => computeLiveVitals(x).health_state === "suspected_stuck").length;
+    const runningCount = allInsts.filter((x) => ["starting", "running"].includes(x.status)).length;
+    if (stuckCount > 0) {
+      oBadge.textContent = `!${stuckCount}`;
+      oBadge.className = "badge badge-err";
+    } else if (runningCount > 0) {
+      oBadge.textContent = String(runningCount);
+      oBadge.className = "badge badge-warn";
+    } else {
+      oBadge.classList.add("hidden");
+    }
+  }
+
   function renderSidebar() {
     $("node-name").textContent = state.fleet.node_name || "local";
     const pending = state.fleet.pending_decisions_count;
@@ -312,6 +343,9 @@
       iBadge.textContent = String(activeInsts);
       iBadge.classList.toggle("hidden", activeInsts === 0);
     }
+
+    const oBadge = $("badge-observer");
+    if (oBadge) updateObserverSidebarBadge();
 
     const filterEl = $("telemetry-filter");
     const prevFilter = filterEl.value;
@@ -352,6 +386,14 @@
       const lAct = state.activeLeadersCount || 0;
       const lCap = state.maxActiveLeaders || state.fleet.max_active_leaders || 6;
       $("view-subtitle").textContent = `Leader ${lAct}/${lCap} · 并发 ${act}/${cap} · 写配额 ${wAct}/${wCap}`;
+    } else if (state.view === "observer") {
+      $("view-title").textContent = "Worker 观测台";
+      const allInsts = state.instances.length ? state.instances : (state.fleet.instances || []);
+      const runningN = allInsts.filter((x) => ["starting", "running"].includes(x.status)).length;
+      const stuckN = allInsts.filter((x) => computeLiveVitals(x).health_state === "suspected_stuck").length;
+      $("view-subtitle").textContent = stuckN > 0
+        ? `运行中 ${runningN} · ⚠️ 疑似卡住 ${stuckN}`
+        : `运行中 ${runningN} · 实时流式观测与现场直接指导`;
     } else if (state.view === "decisions") {
       $("view-title").textContent = "决策与授权";
       $("view-subtitle").textContent = "";
@@ -880,15 +922,25 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
             const isRead = w.exec_mode === "read";
             const modeBadge = `<span class="pill ${isRead ? "mode-badge-read" : "mode-badge-write"}">${isRead ? "读" : "写"}</span>`;
             const st = String(w.status || "idle");
+            const fullInst = state.instances.find((x) => x.instance_id === w.instance_id) || w;
+            const vit = computeLiveVitals(fullInst);
+            const timingTag = vit.elapsed_sec != null
+              ? `<span class="muted">· ${escapeHtml(fmtDur(vit.elapsed_sec))} / 静默 ${escapeHtml(fmtDur(vit.silent_sec))}</span>`
+              : "";
             return `
               <li class="leader-worker-row">
                 <span>
+                  <span title="${escapeHtml(vit.health_label)}">${vit.health_icon}</span>
                   ${modeBadge}
                   <code>${escapeHtml(w.instance_id)}</code>
                   <span class="pill">${escapeHtml(w.agent_id || "")}</span>
                   <strong>${escapeHtml(w.title || w.last_step || w.task_id || "")}</strong>
+                  ${timingTag}
                 </span>
-                <span class="pill">${escapeHtml(instanceStates[st] || st)} (${escapeHtml(st)})</span>
+                <span style="display:inline-flex; gap:6px; align-items:center;">
+                  <span class="pill">${escapeHtml(vit.health_label || instanceStates[st] || st)}</span>
+                  <button type="button" class="btn-sm" data-observe-instance="${escapeHtml(w.instance_id)}">👁️ 观测</button>
+                </span>
               </li>`;
           }).join("")}</ul>`
         : '<div class="muted" style="margin-top:6px;">└─ 当前无在途 Worker</div>';
@@ -971,6 +1023,71 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
     }
   }
 
+  function fmtDur(seconds) {
+    if (seconds == null || Number.isNaN(Number(seconds))) return "-";
+    const sec = Math.max(0, Math.round(Number(seconds)));
+    if (sec < 60) return `${sec}s`;
+    const mins = Math.floor(sec / 60);
+    const rem = sec % 60;
+    if (mins < 60) return `${mins}m ${String(rem).padStart(2, "0")}s`;
+    const hrs = Math.floor(mins / 60);
+    const remM = mins % 60;
+    return `${hrs}h ${String(remM).padStart(2, "0")}m`;
+  }
+
+  function computeLiveVitals(inst) {
+    const st = String(inst?.status || "idle").toLowerCase();
+    const isRunning = st === "starting" || st === "running";
+    const nowSec = Date.now() / 1000;
+    const startedAt = Number(inst?.started_at || inst?.created_at || 0);
+    const lastOut = Number(inst?.last_output_at || inst?.updated_at || startedAt || 0);
+    const elapsedSec = isRunning && startedAt > 0 ? Math.max(0, nowSec - startedAt) : (inst?.elapsed_sec ?? null);
+    const silentSec = isRunning && lastOut > 0 ? Math.max(0, nowSec - lastOut) : (inst?.silent_sec ?? null);
+
+    let healthState = inst?.health_state || "idle";
+    let healthLabel = inst?.health_label || instanceStates[st] || st;
+    let healthReason = inst?.health_reason || "";
+    const icons = {
+      active: "🟢", quiet: "🟡", waiting_permission: "🟠", verifying: "🔵",
+      suspected_stuck: "🔴", queued: "⏳", idle: "⚪", completed: "✅",
+      failed: "❌", stopped: "⏹️", released: "🗑️",
+    };
+    if (isRunning) {
+      if (inst?.waiting_permission || Number(inst?.pending_permissions || 0) > 0) {
+        healthState = "waiting_permission";
+        healthLabel = "等待授权";
+      } else if (inst?.verifying) {
+        healthState = "verifying";
+        healthLabel = "机器验收中";
+      } else if (inst?.child_pid && inst?.child_alive === false) {
+        healthState = "suspected_stuck";
+        healthLabel = "子进程失联";
+      } else if (silentSec != null && silentSec >= 180) {
+        healthState = "suspected_stuck";
+        healthLabel = "疑似卡住";
+        healthReason = `已连续 ${fmtDur(silentSec)} 无新输出，建议查看 stderr 或介入指导。`;
+      } else if (silentSec != null && silentSec >= 45) {
+        healthState = "quiet";
+        healthLabel = "长耗时 / 思考中";
+        healthReason = `距上次输出 ${fmtDur(silentSec)}，进程仍存活。`;
+      } else {
+        healthState = "active";
+        healthLabel = inst?.is_planner ? "规划 / 汇总中" : "活跃推进";
+        healthReason = inst?.current_tool
+          ? `正在执行：${String(inst.current_tool).slice(0, 80)}`
+          : (inst?.is_planner ? "Goal 编排器正在规划拆单或汇总交付结果。" : "持续输出事件中。");
+      }
+    }
+    return {
+      elapsed_sec: elapsedSec,
+      silent_sec: silentSec,
+      health_state: healthState,
+      health_icon: icons[healthState] || inst?.health_icon || "⚪",
+      health_label: healthLabel,
+      health_reason: healthReason,
+    };
+  }
+
   function renderInstances() {
     renderWorkbenchOverview();
     renderLeaderTree();
@@ -1000,7 +1117,10 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
     }
     list.innerHTML = filtered.map((inst) => {
       const st = inst.status || "idle";
-      const cls = st === "running" || st === "starting" || st === "waiting_gate" ? "pending" : st === "failed" ? "check-err" : st === "released" ? "resolved" : "check-ok";
+      const vit = computeLiveVitals(inst);
+      const cls = vit.health_state === "suspected_stuck" || st === "failed"
+        ? "check-err"
+        : (st === "running" || st === "starting" || st === "waiting_gate" ? "pending" : st === "released" ? "resolved" : "check-ok");
       const isReleased = st === "released";
       const canStop = activeSet.has(st);
       const isRead = inst.exec_mode === "read";
@@ -1019,27 +1139,580 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
         inst.effort ? `effort=${inst.effort}` : "",
         inst.profile_id ? `profile=${inst.profile_id}` : "",
         `turns=${inst.turn_count || 0}`,
+        inst.tool_calls_count ? `tools=${inst.tool_calls_count}` : "",
       ].filter(Boolean);
+      const vitChips = [];
+      if (vit.elapsed_sec != null) vitChips.push(`<span class="obs-timing-chip" data-live-elapsed="${escapeHtml(inst.instance_id)}">⏱ 已跑 ${escapeHtml(fmtDur(vit.elapsed_sec))}</span>`);
+      if (vit.silent_sec != null) {
+        const sCls = vit.silent_sec >= 180 ? "danger" : (vit.silent_sec >= 45 ? "warn" : "");
+        vitChips.push(`<span class="obs-timing-chip ${sCls}" data-live-silent="${escapeHtml(inst.instance_id)}">🤫 静默 ${escapeHtml(fmtDur(vit.silent_sec))}</span>`);
+      }
+      if (inst.current_tool) vitChips.push(`<span class="obs-current-tool-chip">🔧 ${escapeHtml(inst.current_tool)}</span>`);
       return `
         <article class="card ${cls}" data-instance="${escapeHtml(inst.instance_id)}">
           <div class="card-title">
             <span>${modePill} ${rolePill}<code>${escapeHtml(inst.instance_id)}</code> · <strong>${escapeHtml(inst.title || inst.seat_name || inst.agent_id)}</strong></span>
             <span>
               ${inst.keep_open ? '<span class="pill mode-badge-write">keep_open</span> ' : ""}
-              <span class="pill">${escapeHtml(instanceStates[st] || st)} (${escapeHtml(st)})</span>
+              <span class="obs-health-pill health-${escapeHtml(vit.health_state)}">${vit.health_icon} ${escapeHtml(vit.health_label)}</span>
             </span>
           </div>
           <div class="muted" style="margin-bottom:6px;">${escapeHtml(metaParts.join(" · "))} · ${escapeHtml(fmtTime(inst.updated_at))}</div>
+          ${vitChips.length ? `<div class="observer-timing-row" style="margin-bottom:6px;">${vitChips.join("")}</div>` : ""}
           ${inst.last_step ? `<div class="goal-text" style="margin-block:4px;">${escapeHtml(inst.last_step)}</div>` : ""}
           ${inst.last_result ? `<div class="goal-text muted" style="margin-block:4px;">${escapeHtml(String(inst.last_result).slice(0, 260))}</div>` : ""}
           <div class="card-actions" style="margin-top:8px;">
-            <button type="button" class="btn-sm" data-inst-action="read">📄 查看输出</button>
+            <button type="button" class="btn-sm btn-primary" data-inst-action="observe">👁️ 实时观测 &amp; 指导</button>
             ${!isReleased ? `<button type="button" class="btn-sm ${inst.keep_open ? "btn-warn" : ""}" data-inst-action="keep-open" data-keep-next="${inst.keep_open ? "0" : "1"}">${inst.keep_open ? "🔓 取消 Keep-Open" : "🔒 保持开启"}</button>` : ""}
             ${canStop ? '<button type="button" class="btn-sm btn-danger" data-inst-action="stop">⏹️ 停止</button>' : ""}
             ${!isReleased ? '<button type="button" class="btn-sm btn-danger" data-inst-action="release">🗑️ 释放实例</button>' : ""}
           </div>
         </article>`;
     }).join("");
+  }
+
+  // ── Live Worker Observer & Direct Steering Cockpit ──────────────────────────
+  function _sortedObserverInstances() {
+    const all = state.instances.length ? state.instances : (state.fleet.instances || []);
+    const rank = (x) => {
+      const vit = computeLiveVitals(x);
+      if (vit.health_state === "suspected_stuck") return 0;
+      if (vit.health_state === "waiting_permission") return 1;
+      if (x.status === "running" || x.status === "starting") return 2;
+      if (x.status === "queued") return 3;
+      if (x.status === "warm_standby" || x.status === "idle") return 4;
+      if (x.status === "released") return 6;
+      return 5;
+    };
+    return [...all].sort((a, b) => {
+      const d = rank(a) - rank(b);
+      return d !== 0 ? d : Number(b.updated_at || 0) - Number(a.updated_at || 0);
+    });
+  }
+
+  function renderObserverList() {
+    const listEl = $("observer-worker-list");
+    if (!listEl) return;
+    const ordered = _sortedObserverInstances();
+    const filter = state.observerFilter || "all";
+    const filtered = ordered.filter((inst) => {
+      const vit = computeLiveVitals(inst);
+      if (filter === "active") return ["starting", "running", "waiting_gate", "queued"].includes(inst.status);
+      if (filter === "stuck") return vit.health_state === "suspected_stuck" || vit.health_state === "waiting_permission";
+      if (filter === "done") return ["done", "failed", "stopped", "interrupted", "timeout", "warm_standby", "idle"].includes(inst.status);
+      return inst.status !== "released";
+    });
+    const runningN = ordered.filter((x) => ["starting", "running"].includes(x.status)).length;
+    const stuckN = ordered.filter((x) => computeLiveVitals(x).health_state === "suspected_stuck").length;
+    const sumEl = $("observer-list-summary");
+    if (sumEl) {
+      sumEl.textContent = stuckN > 0
+        ? `运行 ${runningN} · 🔴 疑似卡住 ${stuckN}`
+        : `运行 ${runningN} · 共 ${ordered.filter((x) => x.status !== "released").length} 个实例`;
+    }
+    if (!filtered.length) {
+      listEl.innerHTML = '<div class="muted" style="padding:14px; text-align:center;">当前筛选下暂无 Worker 实例。</div>';
+      return;
+    }
+    listEl.innerHTML = filtered.map((inst) => {
+      const vit = computeLiveVitals(inst);
+      const sel = inst.instance_id === state.observerSelectedId ? "selected" : "";
+      const isPlanner = Boolean(inst.is_planner);
+      const modeTag = isPlanner ? "🧠 规划" : (inst.exec_mode === "read" ? "读" : "写");
+      const modeCls = isPlanner ? "role-badge" : (inst.exec_mode === "read" ? "mode-badge-read" : "mode-badge-write");
+      const timingBits = [];
+      if (vit.elapsed_sec != null) timingBits.push(`⏱ ${fmtDur(vit.elapsed_sec)}`);
+      if (vit.silent_sec != null) timingBits.push(`静默 ${fmtDur(vit.silent_sec)}`);
+      if (inst.tool_calls_count) timingBits.push(`🔧${inst.tool_calls_count}`);
+      const stepLine = inst.current_tool || inst.last_step || inst.health_reason || "";
+      return `
+        <button type="button" class="obs-list-item health-${escapeHtml(vit.health_state)} ${sel}" data-obs-select="${escapeHtml(inst.instance_id)}">
+          <div class="obs-list-head">
+            <span class="obs-list-title">${vit.health_icon} ${escapeHtml(inst.title || inst.seat_name || inst.instance_id)}</span>
+            <span class="pill ${modeCls}">${modeTag}</span>
+          </div>
+          <div class="obs-list-meta">
+            <span>${escapeHtml(inst.agent_id || "?")}</span>
+            ${inst.worker_role ? `<span>· ${escapeHtml(inst.worker_role)}</span>` : ""}
+            <span data-obs-list-health="${escapeHtml(inst.instance_id)}">· ${escapeHtml(vit.health_label)}</span>
+            ${timingBits.length ? `<span data-obs-list-timing="${escapeHtml(inst.instance_id)}">· ${escapeHtml(timingBits.join(" · "))}</span>` : ""}
+          </div>
+          ${stepLine ? `<div class="obs-list-step">${escapeHtml(stepLine)}</div>` : ""}
+        </button>`;
+    }).join("");
+  }
+
+  function _eventKindMeta(kind) {
+    const map = {
+      tool_use: { icon: "🔧", label: "工具调用" },
+      tool_result: { icon: "📤", label: "工具结果" },
+      thinking: { icon: "💭", label: "思考过程" },
+      text: { icon: "💬", label: "模型输出" },
+      owner_guidance: { icon: "🎯", label: "现场指导" },
+      error: { icon: "❌", label: "错误" },
+      l3_blocked: { icon: "🛑", label: "L3 护栏拦截" },
+      l3_match: { icon: "🛡️", label: "PreToolUse 策略" },
+      done: { icon: "✅", label: "轮次结束" },
+      system: { icon: "⚙️", label: "系统" },
+    };
+    return map[kind] || { icon: "•", label: kind || "event" };
+  }
+
+  function _renderSingleObserverEvent(ev) {
+    const kind = String(ev.kind || "info");
+    const meta = _eventKindMeta(kind);
+    const det = ev.detail && typeof ev.detail === "object" ? ev.detail : {};
+    const isErr = kind === "tool_result" && det.success === false;
+    let bodyHtml = `<div class="obs-ev-summary">${escapeHtml(ev.summary || "")}</div>`;
+    let detailHtml = "";
+
+    if (kind === "owner_guidance") {
+      const fullTxt = det.instruction || ev.summary || "";
+      const modeTag = det.mode ? ` · ${det.mode}` : "";
+      bodyHtml = `<div class="obs-ev-summary"><strong>${escapeHtml(det.sender || "owner")}${escapeHtml(modeTag)}</strong><div style="margin-top:4px; white-space:pre-wrap;">${escapeHtml(fullTxt)}</div></div>`;
+    } else if (kind === "text") {
+      const fullTxt = det.text || ev.summary || "";
+      bodyHtml = `<div class="obs-ev-summary">${renderRichText(fullTxt)}</div>`;
+    } else if (kind === "thinking") {
+      const fullThink = det.thinking || ev.summary || "";
+      bodyHtml = `<details class="obs-ev-detail"><summary>💭 ${escapeHtml((ev.summary || "").slice(0, 110))}</summary><pre class="obs-ev-code">${escapeHtml(fullThink)}</pre></details>`;
+    } else if (kind === "tool_use") {
+      const extraLines = [];
+      if (det.command) extraLines.push(`$ ${det.command}`);
+      if (det.file_path) extraLines.push(`file: ${det.file_path}`);
+      if (det.pattern) extraLines.push(`pattern: ${det.pattern}`);
+      if (!extraLines.length && det.input && Object.keys(det.input).length) {
+        try { extraLines.push(JSON.stringify(det.input, null, 2)); } catch {}
+      }
+      if (extraLines.length) {
+        detailHtml = `<details class="obs-ev-detail"><summary>查看工具参数 / 命令</summary><pre class="obs-ev-code">${escapeHtml(extraLines.join("\n"))}</pre></details>`;
+      }
+    } else if (kind === "tool_result") {
+      const statusBadge = det.success === false ? "❌ 失败" : "✅ 成功";
+      const codeStr = det.exit_code != null ? ` (exit=${det.exit_code})` : "";
+      bodyHtml = `<div class="obs-ev-summary"><span>${statusBadge}${escapeHtml(codeStr)}</span> · ${escapeHtml(ev.summary || "")}</div>`;
+      if (det.output_preview) {
+        detailHtml = `<details class="obs-ev-detail"><summary>查看输出预览</summary><pre class="obs-ev-code">${escapeHtml(det.output_preview)}</pre></details>`;
+      }
+    }
+
+    return `
+      <div class="obs-ev-card kind-${escapeHtml(kind)} ${isErr ? "is-err" : ""}">
+        <div class="obs-ev-head">
+          <span class="obs-ev-kind">${meta.icon} ${escapeHtml(meta.label)}</span>
+          <span>${fmtTime(ev.timestamp)}</span>
+        </div>
+        ${bodyHtml}
+        ${detailHtml}
+      </div>`;
+  }
+
+  function _eventMatchesObserverTab(ev, tab) {
+    const k = String(ev?.kind || "");
+    if (tab === "tools") return ["tool_use", "tool_result", "owner_guidance", "error", "l3_blocked", "done"].includes(k);
+    if (tab === "thinking") return k !== "system";
+    return k !== "thinking";
+  }
+
+  function appendObserverEventsToDOM(newEvents) {
+    const timelineEl = $("obs-timeline");
+    const countEl = $("obs-event-count");
+    if (countEl) countEl.textContent = `${state.observerEvents.length} 条事件`;
+    if (!timelineEl || !Array.isArray(newEvents) || !newEvents.length) return;
+    const tab = state.observerStreamTab || "all";
+    if (tab === "result" || tab === "stderr") return;
+    const matching = newEvents.filter((ev) => _eventMatchesObserverTab(ev, tab));
+    if (!matching.length) return;
+    // Remove placeholder empty notice if present
+    if (!timelineEl.querySelector(".obs-ev-card")) {
+      timelineEl.innerHTML = "";
+    }
+    const tpl = document.createElement("template");
+    tpl.innerHTML = matching.map(_renderSingleObserverEvent).join("");
+    timelineEl.appendChild(tpl.content);
+    while (timelineEl.children.length > 500) {
+      timelineEl.removeChild(timelineEl.firstElementChild);
+    }
+    if (state.observerAutoScroll) {
+      const wrap = $("obs-stream-wrap");
+      if (wrap) wrap.scrollTop = wrap.scrollHeight;
+    }
+  }
+
+  function renderObserverTimeline() {
+    const timelineEl = $("obs-timeline");
+    const resultEl = $("obs-result-panel");
+    const stderrEl = $("obs-stderr-panel");
+    const countEl = $("obs-event-count");
+    if (!timelineEl || !resultEl || !stderrEl) return;
+
+    const tab = state.observerStreamTab || "all";
+    document.querySelectorAll("[data-obs-tab]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.obsTab === tab);
+    });
+    if (countEl) countEl.textContent = `${state.observerEvents.length} 条事件`;
+
+    const showResult = tab === "result";
+    const showStderr = tab === "stderr";
+    timelineEl.classList.toggle("hidden", showResult || showStderr);
+    resultEl.classList.toggle("hidden", !showResult);
+    stderrEl.classList.toggle("hidden", !showStderr);
+
+    if (showResult) {
+      const txt = state.observerResult || state.observerError || "（当前尚无阶段或最终结果输出）";
+      resultEl.innerHTML = renderRichText(txt);
+      return;
+    }
+    if (showStderr) {
+      stderrEl.textContent = state.observerStderr || "（当前无 stderr 输出）";
+      return;
+    }
+
+    const filtered = state.observerEvents.filter((ev) => _eventMatchesObserverTab(ev, tab));
+    if (!filtered.length) {
+      timelineEl.innerHTML = '<div class="muted" style="padding:18px; text-align:center;">等待流式事件抵达…（工具调用、思考过程、文本输出与你的指导会实时显示在这里）</div>';
+      return;
+    }
+    timelineEl.innerHTML = filtered.map(_renderSingleObserverEvent).join("");
+    if (state.observerAutoScroll) {
+      const wrap = $("obs-stream-wrap");
+      if (wrap) wrap.scrollTop = wrap.scrollHeight;
+    }
+  }
+
+  function renderObserverDetail() {
+    const emptyEl = $("observer-empty");
+    const detailEl = $("observer-detail");
+    if (!emptyEl || !detailEl) return;
+
+    const iid = state.observerSelectedId;
+    const fromList = state.instances.find((x) => x.instance_id === iid);
+    const inst = fromList || state.observerDetailInst;
+    if (!iid || !inst) {
+      emptyEl.classList.remove("hidden");
+      detailEl.classList.add("hidden");
+      return;
+    }
+    emptyEl.classList.add("hidden");
+    detailEl.classList.remove("hidden");
+
+    const vit = computeLiveVitals(inst);
+    const hBadge = $("obs-health-badge");
+    if (hBadge) {
+      hBadge.className = `obs-health-pill health-${vit.health_state}`;
+      hBadge.textContent = `${vit.health_icon} ${vit.health_label}`;
+    }
+    if ($("obs-worker-title")) $("obs-worker-title").textContent = inst.title || inst.seat_name || iid;
+    if ($("obs-worker-id")) $("obs-worker-id").textContent = iid;
+    if ($("obs-health-reason")) $("obs-health-reason").textContent = vit.health_reason || "";
+
+    const timingEl = $("obs-timing");
+    if (timingEl) {
+      const chips = [];
+      if (vit.elapsed_sec != null) chips.push(`<span class="obs-timing-chip">⏱ 已运行 ${escapeHtml(fmtDur(vit.elapsed_sec))}</span>`);
+      if (vit.silent_sec != null) {
+        const sCls = vit.silent_sec >= 180 ? "danger" : (vit.silent_sec >= 45 ? "warn" : "");
+        chips.push(`<span class="obs-timing-chip ${sCls}">🤫 距上次输出 ${escapeHtml(fmtDur(vit.silent_sec))}</span>`);
+      }
+      const evToolCount = state.observerEvents.filter((e) => e.kind === "tool_use").length;
+      const toolCalls = Math.max(Number(inst.tool_calls_count || 0), evToolCount);
+      chips.push(`<span class="obs-timing-chip">🔧 工具调用 ${toolCalls} 次</span>`);
+      chips.push(`<span class="obs-timing-chip">🔁 轮次 ${Number(inst.turn_count || 0)}</span>`);
+      if (inst.child_pid) {
+        const aliveTag = inst.child_alive === false ? "已退出" : "存活";
+        chips.push(`<span class="obs-timing-chip ${inst.child_alive === false ? "danger" : ""}">PID ${escapeHtml(String(inst.child_pid))} (${aliveTag})</span>`);
+      }
+      timingEl.innerHTML = chips.join("");
+    }
+
+    const metaEl = $("obs-meta-strip");
+    if (metaEl) {
+      const isRead = inst.exec_mode === "read";
+      const bits = [
+        `<span class="pill ${isRead ? "mode-badge-read" : "mode-badge-write"}">${isRead ? "读" : "写"}</span>`,
+        `<span>引擎：<strong>${escapeHtml(inst.agent_id || "?")}</strong>${inst.model ? ` / ${escapeHtml(inst.model)}` : ""}</span>`,
+        inst.worker_role ? `<span class="pill role-badge">${escapeHtml(inst.worker_role)}${inst.tier ? ` · ${escapeHtml(String(inst.tier).toUpperCase())}` : ""}</span>` : "",
+        inst.caller_leader_key ? `<span>Leader：<code>${escapeHtml(inst.caller_leader_key)}</code></span>` : "",
+        inst.workspace ? `<span>目录：<code>${escapeHtml(inst.workspace)}</code></span>` : "",
+        inst.current_tool ? `<span class="obs-current-tool-chip">🔧 当前：${escapeHtml(inst.current_tool)}</span>` : "",
+      ].filter(Boolean);
+      metaEl.innerHTML = bits.join("");
+    }
+
+    const st = String(inst.status || "idle");
+    const isPlanner = Boolean(inst.is_planner);
+    const isRunning = st === "starting" || st === "running";
+    const isReleased = st === "released";
+    const isQueued = st === "queued";
+    const canLiveInject = !isPlanner && Boolean(inst.supports_live_inject);
+    const keepBtn = $("obs-btn-keep");
+    if (keepBtn) {
+      keepBtn.disabled = isReleased || isPlanner;
+      keepBtn.textContent = inst.keep_open ? "🔓 取消 Keep-Open" : "🔒 Keep-Open";
+      keepBtn.className = inst.keep_open ? "btn-sm btn-warn" : "btn-sm";
+    }
+    if ($("obs-btn-stop")) $("obs-btn-stop").disabled = isPlanner || !["starting", "running", "waiting_gate", "queued"].includes(st);
+    if ($("obs-btn-release")) $("obs-btn-release").disabled = isReleased || isPlanner;
+
+    const hintEl = $("obs-steer-hint");
+    if (hintEl) {
+      hintEl.textContent = inst.steering_hint || "";
+      hintEl.className = (!isPlanner && isRunning && !canLiveInject) || vit.health_state === "suspected_stuck"
+        ? "obs-steer-hint warn"
+        : "obs-steer-hint";
+    }
+    const primaryBtn = $("obs-btn-guide-primary");
+    const interruptBtn = $("obs-btn-guide-interrupt");
+    const inputEl = $("obs-guide-input");
+    const guideForm = $("obs-guide-form");
+    if (guideForm) guideForm.classList.toggle("hidden", isPlanner);
+    if (inputEl) inputEl.disabled = isPlanner || isReleased || isQueued || state.observerSending;
+    if (primaryBtn) {
+      if (isPlanner) {
+        primaryBtn.classList.add("hidden");
+      } else if (isRunning && canLiveInject) {
+        primaryBtn.textContent = "⚡ 实时热注入";
+        primaryBtn.disabled = state.observerSending;
+        primaryBtn.classList.remove("hidden");
+      } else if (isRunning && !canLiveInject) {
+        primaryBtn.classList.add("hidden");
+      } else {
+        primaryBtn.textContent = "▶️ 续跑指导";
+        primaryBtn.disabled = isReleased || isQueued || state.observerSending;
+        primaryBtn.classList.remove("hidden");
+      }
+    }
+    if (interruptBtn) {
+      interruptBtn.className = isRunning && !canLiveInject ? "btn-primary" : "btn-sm btn-warn";
+      interruptBtn.classList.toggle("hidden", isPlanner || !isRunning);
+      interruptBtn.disabled = isPlanner || !isRunning || state.observerSending;
+    }
+  }
+
+  function renderChatLiveStatus() {
+    const statusEl = $("chat-status");
+    if (!statusEl || state.view !== "chat") return;
+    const seat = (state.fleet.seats || []).find((s) => s.id === state.activeSeatId);
+    const chiefRunning = seat && seat.state === "running";
+    const runningWorkers = state.instances.filter((x) => !x.is_planner && ["starting", "running"].includes(x.status));
+    const runningPlanners = state.instances.filter((x) => x.is_planner && ["starting", "running"].includes(x.status));
+
+    if (!chiefRunning && !runningWorkers.length && !runningPlanners.length) {
+      if (statusEl.dataset.liveBar === "1") {
+        statusEl.textContent = "";
+        statusEl.dataset.liveBar = "";
+      }
+      return;
+    }
+    const parts = [];
+    if (chiefRunning) {
+      const step = state.chiefLiveStep || "思考处理中…";
+      parts.push(`<span>🧠 助理处理中：${escapeHtml(step.slice(0, 90))}</span>`);
+    }
+    if (runningWorkers.length) {
+      const w = runningWorkers[0];
+      const vit = computeLiveVitals(w);
+      const step = w.current_tool || w.last_step || vit.health_label;
+      const more = runningWorkers.length > 1 ? ` 等 ${runningWorkers.length} 个` : "";
+      parts.push(
+        `<span>${vit.health_icon} Worker${more} (${escapeHtml(fmtDur(vit.elapsed_sec))})：${escapeHtml(String(step).slice(0, 80))}</span>` +
+        ` <button type="button" class="btn-sm" data-chat-observe="${escapeHtml(w.instance_id)}">👁️ 实时观测</button>`
+      );
+    } else if (runningPlanners.length) {
+      const p = runningPlanners[0];
+      const vit = computeLiveVitals(p);
+      parts.push(
+        `<span>🧠 Goal 正在规划 / 汇总结果 (${escapeHtml(fmtDur(vit.elapsed_sec))})，完成后会自动回复…</span>` +
+        ` <button type="button" class="btn-sm" data-chat-observe="${escapeHtml(p.instance_id)}">👁️ 查看进度</button>`
+      );
+    }
+    statusEl.dataset.liveBar = "1";
+    statusEl.innerHTML = parts.join(" · ");
+  }
+
+  function updateLiveTimingBadges() {
+    const instMap = new Map(state.instances.map((x) => [x.instance_id, x]));
+    if (state.view === "instances") {
+      document.querySelectorAll("[data-live-elapsed]").forEach((el) => {
+        const inst = instMap.get(el.dataset.liveElapsed);
+        if (!inst) return;
+        const vit = computeLiveVitals(inst);
+        if (vit.elapsed_sec != null) el.textContent = `⏱ 已跑 ${fmtDur(vit.elapsed_sec)}`;
+      });
+      document.querySelectorAll("[data-live-silent]").forEach((el) => {
+        const inst = instMap.get(el.dataset.liveSilent);
+        if (!inst) return;
+        const vit = computeLiveVitals(inst);
+        if (vit.silent_sec != null) {
+          el.textContent = `🤫 静默 ${fmtDur(vit.silent_sec)}`;
+          el.className = `obs-timing-chip ${vit.silent_sec >= 180 ? "danger" : (vit.silent_sec >= 45 ? "warn" : "")}`;
+        }
+      });
+      return;
+    }
+    if (state.view === "observer") {
+      document.querySelectorAll("[data-obs-list-timing]").forEach((el) => {
+        const inst = instMap.get(el.dataset.obsListTiming);
+        if (!inst) return;
+        const vit = computeLiveVitals(inst);
+        const bits = [];
+        if (vit.elapsed_sec != null) bits.push(`⏱ ${fmtDur(vit.elapsed_sec)}`);
+        if (vit.silent_sec != null) bits.push(`静默 ${fmtDur(vit.silent_sec)}`);
+        if (inst.tool_calls_count) bits.push(`🔧${inst.tool_calls_count}`);
+        el.textContent = bits.length ? `· ${bits.join(" · ")}` : "";
+      });
+      document.querySelectorAll("[data-obs-list-health]").forEach((el) => {
+        const inst = instMap.get(el.dataset.obsListHealth);
+        if (!inst) return;
+        const vit = computeLiveVitals(inst);
+        el.textContent = `· ${vit.health_label}`;
+      });
+      const selInst = instMap.get(state.observerSelectedId) || state.observerDetailInst;
+      if (selInst) {
+        const vit = computeLiveVitals(selInst);
+        const hBadge = $("obs-health-badge");
+        if (hBadge) {
+          hBadge.className = `obs-health-pill health-${vit.health_state}`;
+          hBadge.textContent = `${vit.health_icon} ${vit.health_label}`;
+        }
+        if ($("obs-health-reason")) $("obs-health-reason").textContent = vit.health_reason || "";
+        const timingEl = $("obs-timing");
+        if (timingEl) {
+          const chips = [];
+          if (vit.elapsed_sec != null) chips.push(`<span class="obs-timing-chip">⏱ 已运行 ${escapeHtml(fmtDur(vit.elapsed_sec))}</span>`);
+          if (vit.silent_sec != null) {
+            const sCls = vit.silent_sec >= 180 ? "danger" : (vit.silent_sec >= 45 ? "warn" : "");
+            chips.push(`<span class="obs-timing-chip ${sCls}">🤫 距上次输出 ${escapeHtml(fmtDur(vit.silent_sec))}</span>`);
+          }
+          const evToolCount = state.observerEvents.filter((e) => e.kind === "tool_use").length;
+          const toolCalls = Math.max(Number(selInst.tool_calls_count || 0), evToolCount);
+          chips.push(`<span class="obs-timing-chip">🔧 工具调用 ${toolCalls} 次</span>`);
+          chips.push(`<span class="obs-timing-chip">🔁 轮次 ${Number(selInst.turn_count || 0)}</span>`);
+          if (selInst.child_pid) {
+            const aliveTag = selInst.child_alive === false ? "已退出" : "存活";
+            chips.push(`<span class="obs-timing-chip ${selInst.child_alive === false ? "danger" : ""}">PID ${escapeHtml(String(selInst.child_pid))} (${aliveTag})</span>`);
+          }
+          timingEl.innerHTML = chips.join("");
+        }
+      }
+      renderTopbar();
+    }
+  }
+
+  function _isDupObserverEvent(ev) {
+    if (ev && ev.id != null && Number(ev.id) > 0) {
+      const targetId = Number(ev.id);
+      return state.observerEvents.some((e) => Number(e.id) === targetId);
+    }
+    const sig = `${ev?.timestamp}|${ev?.kind}|${ev?.summary}`;
+    return state.observerEvents.slice(-80).some((e) => `${e.timestamp}|${e.kind}|${e.summary}` === sig);
+  }
+
+  let observerFetchSeq = 0;
+  async function loadObserverInstance(iid, { incremental = false } = {}) {
+    if (!iid) return;
+    const seq = ++observerFetchSeq;
+    const since = incremental ? state.observerNextOffset : 0;
+    try {
+      const data = await api(`/api/instances/${encodeURIComponent(iid)}?since=${since}&include_stderr=1`);
+      if (seq !== observerFetchSeq || state.observerSelectedId !== iid) return;
+      const inst = data.instance || null;
+      if (inst) {
+        state.observerDetailInst = inst;
+        const idx = state.instances.findIndex((x) => x.instance_id === inst.instance_id);
+        if (idx >= 0) state.instances[idx] = inst;
+        else state.instances.unshift(inst);
+      }
+      const incoming = Array.isArray(data.events) ? data.events : [];
+      const added = [];
+      if (!incremental) {
+        state.observerEvents = incoming;
+      } else if (incoming.length) {
+        for (const ev of incoming) {
+          if (!_isDupObserverEvent(ev)) {
+            state.observerEvents.push(ev);
+            added.push(ev);
+          }
+        }
+        if (state.observerEvents.length > 500) state.observerEvents = state.observerEvents.slice(-500);
+      }
+      if (data.next_offset != null) {
+        state.observerNextOffset = Math.max(incremental ? state.observerNextOffset : 0, Number(data.next_offset));
+      }
+      const prevStderr = state.observerStderr;
+      const prevResult = state.observerResult;
+      const prevError = state.observerError;
+      state.observerStderr = String(data.stderr_tail || "");
+      state.observerResult = String(data.last_result || "");
+      state.observerError = String(data.last_error || "");
+      renderObserverList();
+      renderObserverDetail();
+      if (!incremental) {
+        renderObserverTimeline();
+      } else {
+        if (added.length) appendObserverEventsToDOM(added);
+        if (state.observerStreamTab === "stderr" && state.observerStderr !== prevStderr) renderObserverTimeline();
+        if (state.observerStreamTab === "result" && (state.observerResult !== prevResult || state.observerError !== prevError)) renderObserverTimeline();
+      }
+      renderSidebar();
+      renderTopbar();
+    } catch (err) {
+      if ($("obs-guide-feedback")) {
+        $("obs-guide-feedback").textContent = `⚠️ 加载实例失败：${err.message}`;
+        $("obs-guide-feedback").className = "form-status err";
+      }
+    }
+  }
+
+  async function openWorkerObserver(iid) {
+    if (iid) {
+      state.observerSelectedId = iid;
+      state.observerEvents = [];
+      state.observerNextOffset = 0;
+      state.observerAutoScroll = true;
+      if ($("obs-autoscroll")) $("obs-autoscroll").checked = true;
+    }
+    await selectView("observer");
+  }
+
+  async function submitObserverGuidance(mode) {
+    const iid = state.observerSelectedId;
+    const input = $("obs-guide-input");
+    const fb = $("obs-guide-feedback");
+    if (!iid || !input || state.observerSending) return;
+    const text = input.value.trim();
+    if (!text) return;
+
+    state.observerSending = true;
+    renderObserverDetail();
+    if (fb) {
+      fb.textContent = mode === "interrupt_resume" ? "正在打断当前轮次并带着你的指导续跑…" : "正在发送现场指导…";
+      fb.className = "form-status";
+    }
+    try {
+      const res = await api(`/api/instances/${encodeURIComponent(iid)}/guide`, {
+        method: "POST",
+        body: JSON.stringify({ instruction: text, mode, sender: "web" }),
+      });
+      input.value = "";
+      if (fb) {
+        const modeLabel = res.mode === "live_inject"
+          ? "⚡ 已 0-Token 实时热注入"
+          : (res.mode === "interrupt_resume" ? "🔄 已打断并带指导续跑" : "▶️ 已沿用原会话续跑");
+        fb.textContent = `${modeLabel}（${res.method || res.mode}）`;
+        fb.className = "form-status ok";
+      }
+      await refreshInstances();
+      await loadObserverInstance(iid, { incremental: true });
+    } catch (err) {
+      if (fb) {
+        fb.textContent = `❌ ${err.message}`;
+        fb.className = "form-status err";
+      }
+    } finally {
+      state.observerSending = false;
+      renderObserverDetail();
+    }
   }
 
   async function refreshAgents(probe = false) {
@@ -1082,6 +1755,10 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
     renderSidebar();
     renderTopbar();
     renderInstances();
+    if (state.view === "observer") {
+      renderObserverList();
+      renderObserverDetail();
+    }
   }
 
   function renderAgentsConfigEditor(agentsMap) {
@@ -1479,6 +2156,19 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
     if (viewName === "instances") {
       await Promise.all([refreshAgents(false), refreshInstances(), refreshWorkbench()]);
     }
+    if (viewName === "observer") {
+      await refreshInstances();
+      const ordered = _sortedObserverInstances().filter((x) => x.status !== "released");
+      if (!state.observerSelectedId || !state.instances.some((x) => x.instance_id === state.observerSelectedId)) {
+        state.observerSelectedId = ordered.length ? ordered[0].instance_id : "";
+      }
+      renderObserverList();
+      if (state.observerSelectedId) {
+        await loadObserverInstance(state.observerSelectedId, { incremental: false });
+      } else {
+        renderObserverDetail();
+      }
+    }
     if (viewName === "decisions") renderDecisions();
     if (viewName === "ops") await refreshOps();
     if (viewName === "audits") renderAudits();
@@ -1521,6 +2211,7 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
     }
     if (state.view === "goals") renderGoals();
     if (state.view === "instances") { renderAgents(); renderInstances(); }
+    if (state.view === "observer") { renderObserverList(); renderObserverDetail(); }
     state.audits = data.audits || [];
     state.stream = data.stream || [];
     renderSidebar();
@@ -1562,6 +2253,9 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
       try {
         await loadOverview();
         if (state.view === "chat" && !state.olderPage) await refreshChat();
+        if (state.view === "observer" && state.observerSelectedId) {
+          await loadObserverInstance(state.observerSelectedId, { incremental: true });
+        }
       } catch (err) { $("chat-status").textContent = err.message; }
     };
     es.onerror = () => { $("sse-dot").className = "conn-dot err"; };
@@ -1579,6 +2273,51 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
         state.stream.push(data);
         if (state.stream.length > 200) state.stream.shift();
         renderTelemetry();
+        if (data.seat_id === state.activeSeatId && !data.task_id?.startsWith("assistant-goal-")) {
+          if (data.kind === "done" || data.kind === "error") state.chiefLiveStep = "";
+          else if (data.summary) state.chiefLiveStep = String(data.summary);
+          renderChatLiveStatus();
+        }
+        const evIid = String(data.instance_id || "");
+        const evTid = String(data.task_id || "");
+        const matchInst = state.instances.find((x) => (evIid && x.instance_id === evIid) || (evTid && x.task_id === evTid));
+        if (matchInst) {
+          const ts = Number(data.timestamp || (Date.now() / 1000));
+          matchInst.last_output_at = Math.max(Number(matchInst.last_output_at || 0), ts);
+          matchInst.updated_at = Math.max(Number(matchInst.updated_at || 0), ts);
+          if (data.summary) matchInst.last_step = String(data.summary).slice(0, 120);
+          if (data.kind === "tool_use") {
+            matchInst.current_tool = String(data.summary || "").slice(0, 160);
+            matchInst.tool_calls_count = Number(matchInst.tool_calls_count || 0) + 1;
+          } else if (data.kind === "tool_result" || data.kind === "done") {
+            matchInst.current_tool = "";
+          }
+          if (state.view === "instances") renderInstances();
+          if (state.view === "observer") {
+            renderObserverList();
+            const isSel = matchInst.instance_id === state.observerSelectedId;
+            if (isSel) {
+              if (!_isDupObserverEvent(data)) {
+                state.observerEvents.push(data);
+                if (state.observerEvents.length > 500) state.observerEvents.shift();
+                if (data.id != null && Number(data.id) > 0) {
+                  state.observerNextOffset = Math.max(state.observerNextOffset, Number(data.id));
+                }
+                appendObserverEventsToDOM([data]);
+              }
+              renderObserverDetail();
+            }
+          }
+        } else if (state.view === "observer" && state.observerSelectedId && (evIid === state.observerSelectedId || evTid === state.observerSelectedId)) {
+          if (!_isDupObserverEvent(data)) {
+            state.observerEvents.push(data);
+            if (state.observerEvents.length > 500) state.observerEvents.shift();
+            if (data.id != null && Number(data.id) > 0) {
+              state.observerNextOffset = Math.max(state.observerNextOffset, Number(data.id));
+            }
+            appendObserverEventsToDOM([data]);
+          }
+        }
       } else if (topic === "message.inbound" || topic === "message.outbound") {
         const sid = data.seat_id;
         const ch = activeChatChannel();
@@ -1630,12 +2369,50 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
         if (idx >= 0) state.instances[idx] = data;
         else state.instances.unshift(data);
         if (state.view === "instances") scheduleInstancesRefresh();
+        if (state.view === "chat") renderChatLiveStatus();
+        if (state.view === "observer") {
+          renderObserverList();
+          const isNewActive = ["starting", "running"].includes(data.status);
+          const curSel = state.instances.find((x) => x.instance_id === state.observerSelectedId) || state.observerDetailInst;
+          const curRunning = curSel && ["starting", "running"].includes(curSel.status);
+          const hasUnsentDraft = Boolean(($("obs-guide-input")?.value || "").trim().length > 0);
+          const shouldAutoFollow = isNewActive && !hasUnsentDraft && (
+            !state.observerSelectedId
+            || (curSel?.is_planner && !data.is_planner)
+            || (!state.observerPinnedByUser && !curRunning)
+          );
+          if (shouldAutoFollow && data.instance_id !== state.observerSelectedId) {
+            state.observerSelectedId = data.instance_id;
+            state.observerEvents = [];
+            state.observerNextOffset = 0;
+            state.observerDetailInst = data;
+            loadObserverInstance(data.instance_id, { incremental: false }).catch(console.error);
+          } else if (data.instance_id === state.observerSelectedId) {
+            state.observerDetailInst = data;
+            renderObserverDetail();
+            if (["done", "failed", "stopped", "interrupted", "timeout"].includes(data.status)) {
+              if (data.is_planner && !hasUnsentDraft) {
+                const nextActive = _sortedObserverInstances().find((x) => !x.is_planner && x.status !== "released");
+                if (nextActive) {
+                  state.observerSelectedId = nextActive.instance_id;
+                  state.observerEvents = [];
+                  state.observerNextOffset = 0;
+                  loadObserverInstance(nextActive.instance_id, { incremental: false }).catch(console.error);
+                }
+              } else {
+                loadObserverInstance(data.instance_id, { incremental: true }).catch(console.error);
+              }
+            }
+          }
+        }
         scheduleOverview();
       } else if (topic === "seat.updated" && data) {
         const idx = (state.fleet.seats || []).findIndex((s) => s.id === data.id);
         if (idx >= 0) state.fleet.seats[idx] = data;
+        if (data.id === state.activeSeatId && data.state !== "running") state.chiefLiveStep = "";
         renderSidebar();
         renderTopbar();
+        renderChatLiveStatus();
       } else if (
         topic === "decision.created" ||
         topic === "decision.resolved" ||
@@ -1902,6 +2679,11 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
   }
   if ($("leaders-tree-list")) {
     $("leaders-tree-list").onclick = async (e) => {
+      const obsBtn = e.target.closest("[data-observe-instance]");
+      if (obsBtn) {
+        await openWorkerObserver(obsBtn.dataset.observeInstance);
+        return;
+      }
       const btn = e.target.closest("[data-leader-stop]");
       if (!btn || btn.disabled) return;
       const lk = btn.dataset.leaderStop;
@@ -2130,6 +2912,11 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
     fb.textContent = "";
     btn.disabled = true;
     try {
+      if (action === "observe") {
+        btn.disabled = false;
+        await openWorkerObserver(iid);
+        return;
+      }
       if (action === "read") {
         const data = await api(`/api/instances/${encodeURIComponent(iid)}`);
         const inst = data.instance || {};
@@ -2351,6 +3138,172 @@ Model: <code>${escapeHtml(g.model)}</code> · ${g.protocols.map(p => p === "mess
       console.error("Bootstrap error:", err);
     }
   }
+
+  // ── Observer View Event Bindings & 1s Live Ticker ───────────────────────────
+  if ($("btn-observer-refresh")) {
+    $("btn-observer-refresh").onclick = async () => {
+      await refreshInstances();
+      if (state.observerSelectedId) await loadObserverInstance(state.observerSelectedId, { incremental: false });
+    };
+  }
+  if ($("observer-filter-bar")) {
+    $("observer-filter-bar").onclick = (e) => {
+      const btn = e.target.closest("button[data-obs-filter]");
+      if (!btn) return;
+      state.observerFilter = btn.dataset.obsFilter || "all";
+      document.querySelectorAll("[data-obs-filter]").forEach((b) => b.classList.toggle("active", b === btn));
+      renderObserverList();
+    };
+  }
+  if ($("observer-worker-list")) {
+    $("observer-worker-list").onclick = async (e) => {
+      const btn = e.target.closest("button[data-obs-select]");
+      if (!btn) return;
+      const iid = btn.dataset.obsSelect;
+      if (!iid) return;
+      state.observerSelectedId = iid;
+      state.observerPinnedByUser = true;
+      state.observerEvents = [];
+      state.observerNextOffset = 0;
+      state.observerAutoScroll = true;
+      if ($("obs-autoscroll")) $("obs-autoscroll").checked = true;
+      if ($("obs-guide-feedback")) $("obs-guide-feedback").textContent = "";
+      renderObserverList();
+      await loadObserverInstance(iid, { incremental: false });
+    };
+  }
+  if ($("obs-stream-tabs")) {
+    $("obs-stream-tabs").onclick = (e) => {
+      const btn = e.target.closest("button[data-obs-tab]");
+      if (!btn) return;
+      state.observerStreamTab = btn.dataset.obsTab || "all";
+      renderObserverTimeline();
+    };
+  }
+  if ($("obs-autoscroll")) {
+    $("obs-autoscroll").onchange = (e) => {
+      state.observerAutoScroll = Boolean(e.target.checked);
+      if (state.observerAutoScroll) {
+        const wrap = $("obs-stream-wrap");
+        if (wrap) wrap.scrollTop = wrap.scrollHeight;
+      }
+    };
+  }
+  if ($("obs-stream-wrap")) {
+    $("obs-stream-wrap").addEventListener("scroll", () => {
+      const wrap = $("obs-stream-wrap");
+      if (!wrap) return;
+      const nearBottom = wrap.scrollHeight - wrap.scrollTop - wrap.clientHeight < 60;
+      if (!nearBottom && state.observerAutoScroll) {
+        state.observerAutoScroll = false;
+        if ($("obs-autoscroll")) $("obs-autoscroll").checked = false;
+      }
+    });
+  }
+  if ($("obs-btn-refresh")) {
+    $("obs-btn-refresh").onclick = async () => {
+      if (state.observerSelectedId) await loadObserverInstance(state.observerSelectedId, { incremental: false });
+    };
+  }
+  async function _runObserverButtonAction(btn, fn) {
+    const fb = $("obs-guide-feedback");
+    if (btn) btn.disabled = true;
+    try {
+      await fn();
+    } catch (err) {
+      if (fb) {
+        fb.textContent = `❌ ${err.message}`;
+        fb.className = "form-status err";
+      }
+    } finally {
+      if (btn) btn.disabled = false;
+      renderObserverDetail();
+    }
+  }
+  if ($("obs-btn-keep")) {
+    $("obs-btn-keep").onclick = async () => {
+      const iid = state.observerSelectedId;
+      const cur = state.instances.find((x) => x.instance_id === iid) || state.observerDetailInst;
+      if (!iid || !cur) return;
+      await _runObserverButtonAction($("obs-btn-keep"), async () => {
+        await api(`/api/instances/${encodeURIComponent(iid)}/keep-open`, {
+          method: "POST",
+          body: JSON.stringify({ enabled: !cur.keep_open }),
+        });
+        await refreshInstances();
+        await loadObserverInstance(iid, { incremental: true });
+      });
+    };
+  }
+  if ($("obs-btn-stop")) {
+    $("obs-btn-stop").onclick = async () => {
+      const iid = state.observerSelectedId;
+      if (!iid) return;
+      await _runObserverButtonAction($("obs-btn-stop"), async () => {
+        await api(`/api/instances/${encodeURIComponent(iid)}/stop`, { method: "POST", body: "{}" });
+        await refreshInstances();
+        await loadObserverInstance(iid, { incremental: true });
+      });
+    };
+  }
+  if ($("obs-btn-release")) {
+    $("obs-btn-release").onclick = async () => {
+      const iid = state.observerSelectedId;
+      if (!iid) return;
+      await _runObserverButtonAction($("obs-btn-release"), async () => {
+        await api(`/api/instances/${encodeURIComponent(iid)}/release`, { method: "POST", body: "{}" });
+        await refreshInstances();
+        await loadObserverInstance(iid, { incremental: true });
+      });
+    };
+  }
+  if ($("obs-guide-form")) {
+    $("obs-guide-form").onsubmit = async (e) => {
+      e.preventDefault();
+      await submitObserverGuidance("auto");
+    };
+  }
+  if ($("obs-btn-guide-interrupt")) {
+    $("obs-btn-guide-interrupt").onclick = async () => {
+      await submitObserverGuidance("interrupt_resume");
+    };
+  }
+  if ($("obs-guide-input")) {
+    $("obs-guide-input").addEventListener("keydown", (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+        e.preventDefault();
+        const cur = state.instances.find((x) => x.instance_id === state.observerSelectedId) || state.observerDetailInst;
+        const isRunning = cur && ["starting", "running"].includes(cur.status);
+        const mode = isRunning && !cur.supports_live_inject ? "interrupt_resume" : "auto";
+        submitObserverGuidance(mode).catch(console.error);
+      }
+    });
+  }
+
+  if ($("chat-status")) {
+    $("chat-status").onclick = (e) => {
+      const btn = e.target.closest("button[data-chat-observe]");
+      if (btn) openWorkerObserver(btn.dataset.chatObserve).catch(console.error);
+    };
+  }
+
+  setInterval(() => {
+    const hasRunning = state.instances.some((x) => ["starting", "running"].includes(x.status));
+    if (hasRunning) {
+      updateObserverSidebarBadge();
+      updateLiveTimingBadges();
+    }
+    if (state.view === "chat") renderChatLiveStatus();
+    if (state.view === "observer") {
+      state.observerPollTick = (state.observerPollTick + 1) % 5;
+      if (state.observerPollTick === 0 && state.observerSelectedId) {
+        const cur = state.instances.find((x) => x.instance_id === state.observerSelectedId) || state.observerDetailInst;
+        if (cur && ["starting", "running", "waiting_gate", "queued"].includes(cur.status)) {
+          loadObserverInstance(state.observerSelectedId, { incremental: true }).catch(() => {});
+        }
+      }
+    }
+  }, 1000);
 
   bootstrap();
 })();

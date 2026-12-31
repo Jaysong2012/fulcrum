@@ -376,8 +376,9 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
             except ValueError:
                 self._send_json({"error": "Invalid since offset"}, HTTPStatus.BAD_REQUEST)
                 return
+            inc_stderr = (qs.get("include_stderr") or ["1"])[0].lower() not in ("0", "false", "no")
             try:
-                self._send_json(k.read_instance(item_id, since=since))
+                self._send_json(k.read_instance(item_id, since=since, include_stderr=inc_stderr))
             except KeyError as exc:
                 self._send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
             return
@@ -492,6 +493,12 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
 
         sec_err = self._check_host_and_origin(require_json_ct=True)
         if sec_err:
+            try:
+                clen = int(self.headers.get("Content-Length") or "0")
+                if 0 < clen <= 65536:
+                    self.rfile.read(clen)
+            except Exception:
+                pass
             self._send_json({"error": sec_err}, HTTPStatus.FORBIDDEN)
             return
         if not self._check_auth(parsed):
@@ -817,7 +824,7 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if resource == "instances" and action == "inject":
-                req_scope = normalize_session_scope(str(body.get("session_scope") or "owner"))
+                req_scope = self._request_session_scope(parsed, body)
                 if req_scope == "external_readonly":
                     self._send_json({"ok": False, "error": "readonly_scope_forbidden"}, HTTPStatus.FORBIDDEN)
                     return
@@ -860,7 +867,79 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                     domains=req_domains,
                     required_checks=req_checks,
                 )
-                self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+                status_code = (
+                    HTTPStatus.OK
+                    if res.get("ok")
+                    else (HTTPStatus.CONFLICT if res.get("error") == "live_inject_not_supported" else HTTPStatus.BAD_REQUEST)
+                )
+                self._send_json(res, status_code)
+                return
+
+            if resource == "instances" and action == "guide":
+                req_scope = self._request_session_scope(parsed, body)
+                if req_scope == "external_readonly":
+                    self._send_json({"ok": False, "error": "readonly_scope_forbidden"}, HTTPStatus.FORBIDDEN)
+                    return
+                raw_inst = body.get("instruction")
+                if raw_inst is None:
+                    inst_text = ""
+                elif isinstance(raw_inst, str):
+                    inst_text = raw_inst
+                else:
+                    raise ValueError("instruction must be a string")
+                raw_mode = body.get("mode", "auto")
+                if not isinstance(raw_mode, str):
+                    raise ValueError("mode must be a string")
+                raw_tier = body.get("tier")
+                req_tier = raw_tier.strip() if isinstance(raw_tier, str) else ""
+                if raw_tier is not None and not isinstance(raw_tier, str):
+                    raise ValueError("tier must be a string")
+                raw_domains = body.get("domains") if body.get("domains") is not None else body.get("focus")
+                if isinstance(raw_domains, str):
+                    req_domains = [p.strip() for p in raw_domains.split(",") if p.strip()]
+                elif isinstance(raw_domains, list) and all(isinstance(d, str) for d in raw_domains):
+                    req_domains = [d.strip() for d in raw_domains if d.strip()]
+                elif raw_domains is None:
+                    req_domains = []
+                else:
+                    raise ValueError("domains must be a list of strings or a comma-separated string")
+                raw_checks = body.get("required_checks")
+                if raw_checks is None:
+                    req_checks = []
+                elif isinstance(raw_checks, list) and all(isinstance(c, str) for c in raw_checks):
+                    req_checks = [c.strip() for c in raw_checks if c.strip()]
+                else:
+                    raise ValueError("required_checks must be a list of strings")
+                res = k.guide_worker(
+                    item_id,
+                    inst_text,
+                    mode=raw_mode,
+                    sender=str(body.get("sender") or "web"),
+                    session_scope=req_scope,
+                    tier=req_tier,
+                    domains=req_domains,
+                    required_checks=req_checks,
+                )
+                err = str(res.get("error") or "")
+                if res.get("ok"):
+                    code = HTTPStatus.OK
+                elif err == "readonly_scope_forbidden":
+                    code = HTTPStatus.FORBIDDEN
+                elif err == "instance_not_found":
+                    code = HTTPStatus.NOT_FOUND
+                elif err in (
+                    "live_inject_not_supported",
+                    "instance_is_running",
+                    "instance_already_running",
+                    "worker_capacity_full",
+                    "goal_managed_worker",
+                    "instance_waiting_gate",
+                    "cannot_guide_chief_session",
+                ):
+                    code = HTTPStatus.CONFLICT
+                else:
+                    code = HTTPStatus.BAD_REQUEST
+                self._send_json(res, code)
                 return
 
             if resource == "instances" and action == "stop":

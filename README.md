@@ -162,8 +162,10 @@ With Python 3.9+ from the repository root (or after `python3 -m pip install -e .
 | `python3 -m fulcrum agents list [--json]` | List all registered `AgentCliAdapter` engines, binaries, protocols and capabilities. |
 | `python3 -m fulcrum agents probe [--agent <id>] [--timeout 15] [--json]` | Run live health/login probes concurrently across registered Agent CLIs. |
 | `python3 -m fulcrum worker spawn [--agent <id>] [--model <m>] [--effort <e>] [--profile <p>] [--role architect\|coding\|review\|research\|audit] [--mode\|--exec-mode auto\|read\|write] [--tier t0\|t1\|t2] [--cr-scope full\|incremental] [--domain ...] [--require-check <cmd>] [--topic <key>] [--leader <leader_key>] [--worktree <strategy>] [--repo <r>] [--branch <b>] [--keep-open] [--title <t>] (--prompt <p> \| --prompt-file <path>)` | Spawn a dynamic worker CLI instance with optional role-based prompt routing, tiered read/write mode, `required_checks`, `topic_key`, and owning `caller_leader_key` (queues automatically at concurrency budget). |
-| `python3 -m fulcrum worker list [--all] [--agent <id>] [--status <s>] [--json]` | List dynamic worker instances (`instance_id`, `agent_id`, `model`, `status`, `keep_open`). |
-| `python3 -m fulcrum worker read <instance_id> [--since N] [--json]` | Read live status, last output and incremental stream events of an instance. |
+| `python3 -m fulcrum worker list [--all] [--agent <id>] [--status <s>] [--json]` | List dynamic worker instances with live health icons, elapsed/silent timers, current tool, and `keep_open`. |
+| `python3 -m fulcrum worker read <instance_id> [--since N] [--json]` | Read live status, health vitals, `stderr_tail`, last output and monotonic `after_id` incremental stream events. |
+| `python3 -m fulcrum worker watch <instance_id> [--interval 1.5] [--once] [--json]` | Live-tail a worker's health vitals, elapsed/silent counters, and streaming tool/thinking/guidance timeline in the terminal. |
+| `python3 -m fulcrum worker guide <instance_id> <instruction> [--mode auto\|live_inject\|interrupt_resume\|followup] [--interrupt] [--json]` | Directly steer a running or paused worker (`live_inject` on Claude, `--interrupt` for interrupt-and-resume on Codex/Claude, or in-place `followup`). |
 | `python3 -m fulcrum worker stop <instance_id> [--json]` | Stop a running worker instance cleanly and free its slot. |
 | `python3 -m fulcrum worker release <instance_id> [--json]` | Clear `keep_open`, stop and permanently release an instance. |
 | `python3 -m fulcrum worker keep-open <instance_id> [--off] [--json]` | Enable or disable idle-reclamation protection on an instance. |
@@ -197,6 +199,8 @@ python3 -m fulcrum worker spawn \
   --title "Review edge cases" \
   --prompt "Inspect the tests and report one important untested behavior."
 python3 -m fulcrum worker list
+python3 -m fulcrum worker watch <instance_id>
+python3 -m fulcrum worker guide <instance_id> "Focus on thread-safety edge cases first"
 python3 -m fulcrum worker read <instance_id>
 python3 -m fulcrum worker keep-open <instance_id> --off
 python3 -m fulcrum worker release <instance_id>
@@ -224,7 +228,9 @@ Messages from the verified owner across Web, WeChat and Feishu support these ins
 | `#N 1` / `#N 2` / `#N 拒绝 <reason>` | 0-token shorthand sign-off for a 5-section L2 decision card by stable short number `#N`. |
 | `/approve <id> [note]` | Sign off on a pending L2 item (defaults to the assistant's recommendation). |
 | `/reject <id> [reason]` | Reject a pending L2 item (terminates a goal gate, or fails only the blocked task on a task-level gate). |
-| `/inject <instance_id> <instruction>` | 0-token live hot injection into an active worker (also triggered by replying directly to a live progress card). |
+| `/watch [instance_id]` | 0-token live Worker observer overview (health state, elapsed/silent seconds, current tool) or single-worker step timeline & `stderr` tail (owner-only). |
+| `/steer <instance_id> [--interrupt] <instruction>` | Directly guide a Worker (`live_inject` on running Claude, `--interrupt` to interrupt & resume Codex/Claude preserving worktree & context, or `followup` on idle/done workers; owner-only). |
+| `/inject <instance_id> <instruction>` | 0-token live hot injection into an active streaming worker (returns explicit hint to use `/steer --interrupt` on non-streaming CLIs like Codex). |
 | `/gateway` / `/gateway auto` / `/gateway <id>` | Probe gateways, restore automatic failover, or pin compatible protocols to a gateway ID. |
 | `/stop` | Stop the active turn in the current seat/conversation and clear its queue. |
 | `/new` | Stop the active turn, clear its queue and start a fresh session in the current channel. |
@@ -233,13 +239,15 @@ Messages from the verified owner across Web, WeChat and Feishu support these ins
 
 ## Web cockpit & HTTP API
 
-The loopback Web Cockpit (`http://127.0.0.1:7788`) includes **5 navigation views** with real-time SSE (`/api/events`) updates:
+The loopback Web Cockpit (`http://127.0.0.1:7788`) includes **7 navigation views** with real-time SSE (`/api/events`) updates:
 
-1. **助理对话 (`chat`)** — Direct conversation with the personal assistant, paginated message history, inline L2 decision cards and natural-language configuration.
+1. **助理对话 (`chat`)** — Direct conversation with the personal assistant, multi-topic Leader switcher, 0-token quick commands, live Chief/Worker status strip with one-click jump to Observer, inline L2 decision cards, Chief 1-step `dispatch` (auto Git worktree isolation + 0-token direct delivery), and natural-language configuration.
 2. **执行记录 (`goals`)** — Multi-step delegated goals, per-task worktree & integration status, archived `report.md` viewer, live stream telemetry and L1 audit history.
-3. **动态实例 (`instances`)** — 3-Layer Super Workbench Cockpit: top KPI bar (Layer 2 Leader occupancy, Layer 3 total/write worker quotas, pending L2 `#N` counter), `Leader → Worker` ownership tree with shard Stop controls, registered Agent CLI grid with one-click live probe (**探活全部 CLI**), manual dynamic dispatch form (`agent` / `profile` / `exec_mode` / `topic_key` / `required_checks` / `model` / `effort` / `worktree` / `repo` / `keep_open`), and live instance cards (`read` / `stop` / `release` / `keep-open`).
-4. **决策与授权 (`decisions`)** — Inbox Zero queue for pending `goal`, non-blocking `task`, and `tool` L2 cards.
-5. **设置 (`setup`)** — Native CLI detection, ordered N-gateway pool CRUD, `agents` / `execution` / `profiles` editor, and WeChat / Feishu phone pairing.
+3. **动态实例 (`instances`)** — 3-Layer Super Workbench Cockpit: top KPI bar (Layer 2 Leader occupancy, Layer 3 total/write worker quotas, pending L2 `#N` counter), `Leader → Worker` ownership tree with shard Stop and one-click Observer links, registered Agent CLI grid with one-click live probe (**探活全部 CLI**), manual dynamic dispatch form with Role/Tier prompt preview, and live instance cards with health pills & elapsed/silent timers.
+4. **Worker 观测台 (`observer`)** — Dedicated split-pane live observer & direct steering cockpit: left Worker queue sorted by suspected-stuck / waiting-permission / running status (including active Goal Planners), right real-time SSE stream (`init` / `thinking` / expandable `tool_use` & `tool_result` / `owner_guidance` / `stderr` tail) with 5-state health engine (`active` / `quiet` / `waiting_permission` / `verifying` / `suspected_stuck`) and sticky smart steering bar (`⚡ 实时热注入` for Claude, `🔄 打断并改向续跑` for Codex/Claude, `▶️ 续跑指导` for idle/done instances).
+5. **决策与授权 (`decisions`)** — Inbox Zero queue for pending `goal`, non-blocking `task`, and `tool` L2 cards.
+6. **自动化与黑板 (`ops`)** — Visual management for Cron/Interval/Webhook automations, 4-state triage items, and `TopicCoordinator` locks / redacted public blackboard.
+7. **设置 (`setup`)** — Native CLI detection, ordered N-gateway pool CRUD, `agents` / `execution` (including optional `chief_effort`) / `profiles` editor, and WeChat / Feishu phone & team authorization pairing.
 
 ### Key Workbench, LeaderPool & Dynamic Dispatch APIs
 
@@ -251,7 +259,8 @@ The loopback Web Cockpit (`http://127.0.0.1:7788`) includes **5 navigation views
 | `POST /api/recall` | Trigger 0-token message-recall emergency stop (`{"adapter", "channel_id", "message_id"}`), enforcing strict `session_scope` isolation (`403` on cross-scope recall). |
 | `GET /api/agents[?probe=1&agent=<id>&timeout=15]` | List or live-probe registered Agent CLI adapters and capabilities. |
 | `GET /api/instances[?include_released=1&agent=<id>&status=<s>&limit=50]` | List dynamic worker instances along with total/write/read worker counts and `queued_dispatches_count`. |
-| `GET /api/instances/<id>[?since=0]` | Read instance status, last output and incremental stream events. |
+| `GET /api/instances/<id>[?since=0&include_stderr=1]` | Read live instance vitals (`health_state`, `elapsed_sec`, `silent_sec`, `current_tool`, `tool_calls_count`, `steering_hint`), scrubbed `stderr_tail`, last output, and unified SQLite `after_id` incremental stream events. |
+| `POST /api/instances/<id>/guide` | Unified direct-steering endpoint (`mode`: `auto` \| `live_inject` \| `interrupt_resume` \| `followup`) supporting non-interrupting stdin injection on Claude, explicit `409` + interrupt-and-resume preserving worktree/context on Codex/Claude, and in-place follow-up on non-running instances; returns `403` for `external_readonly`. |
 | `POST /api/instances/<id>/stop` | Stop a running instance cleanly. |
 | `POST /api/instances/<id>/release` | Clear `keep_open`, terminate and release an instance slot. |
 | `POST /api/instances/<id>/keep-open` | Toggle idle-reclamation protection (`{"enabled": true\|false}`). |

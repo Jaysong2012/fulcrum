@@ -205,7 +205,8 @@ class CodexAdapter(AgentCliAdapter):
                 ]
             )
         if spec.effort:
-            cmd.extend(["-c", f"model_reasoning_effort={json.dumps(spec.effort, ensure_ascii=False)}"])
+            codex_effort = "high" if str(spec.effort).strip().lower() == "max" else str(spec.effort).strip().lower()
+            cmd.extend(["-c", f"model_reasoning_effort={json.dumps(codex_effort, ensure_ascii=False)}"])
 
         if spec.use_resume and spec.session_id:
             cmd.extend(["resume", spec.session_id])

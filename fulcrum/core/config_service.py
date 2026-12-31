@@ -686,6 +686,13 @@ class ConfigService:
                     if not isinstance(execution["leader_per_channel"], bool):
                         raise ValueError("execution.leader_per_channel must be a boolean")
                     cfg.execution.leader_per_channel = execution["leader_per_channel"]
+                if "chief_effort" in execution and execution["chief_effort"] is not None:
+                    if not isinstance(execution["chief_effort"], str):
+                        raise ValueError("execution.chief_effort must be a string")
+                    ce = execution["chief_effort"].strip().lower()
+                    if ce not in ("", "default", "low", "medium", "high", "max"):
+                        raise ValueError("execution.chief_effort must be '', 'default', 'low', 'medium', 'high', or 'max'")
+                    cfg.execution.chief_effort = "" if ce == "default" else ce
                 if "waterline" in execution and execution["waterline"] is not None:
                     wl_in = execution["waterline"]
                     if not isinstance(wl_in, dict):
