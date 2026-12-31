@@ -691,6 +691,7 @@ def check_tool_invocation(
     readable_reports: str = "",
     session_scope: str = "owner",
     read_only: bool = False,
+    readonly_dirs: Iterable[str] = (),
 ) -> Optional[Tuple[str, str]]:
     """Inspects both shell commands AND structured file-tool inputs against L3 guardrails & optional readonly policy."""
     is_readonly_scope = bool(read_only) or normalize_session_scope(session_scope) == "external_readonly"
@@ -702,6 +703,31 @@ def check_tool_invocation(
             return ro_hit
 
     inp = tool_input if isinstance(tool_input, dict) else {}
+    ro_roots = [os.path.realpath(os.path.abspath(os.path.expanduser(d))) for d in readonly_dirs if d]
+    if ro_roots and str(tool_name or "").strip().lower() in {
+        "write", "edit", "multiedit", "notebookedit", "file_change", "apply_patch", "create_file", "edit_file"
+    }:
+        for key in ("file_path", "path", "notebook_path", "target_file"):
+            val = inp.get(key)
+            if isinstance(val, str) and val.strip():
+                resolved_target = os.path.realpath(os.path.join(cwd, os.path.expanduser(val)))
+                for r_root in ro_roots:
+                    try:
+                        if os.path.commonpath([r_root, resolved_target]) == r_root:
+                            return ("readonly_workspace_write_blocked", f"{tool_name}: {val}")
+                    except ValueError:
+                        pass
+        changes = inp.get("changes")
+        if isinstance(changes, list):
+            for ch in changes:
+                if isinstance(ch, dict) and isinstance(ch.get("path"), str):
+                    resolved_target = os.path.realpath(os.path.join(cwd, os.path.expanduser(ch["path"])))
+                    for r_root in ro_roots:
+                        try:
+                            if os.path.commonpath([r_root, resolved_target]) == r_root:
+                                return ("readonly_workspace_write_blocked", f"{tool_name}: {ch['path']}")
+                        except ValueError:
+                            pass
     cmd_str = str(inp.get("command") or inp.get("cmd") or "")
     if readable_reports:
         read_command = cmd_str

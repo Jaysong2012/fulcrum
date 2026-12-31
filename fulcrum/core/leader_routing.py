@@ -34,6 +34,7 @@ class LeaderRoute:
     channel_id: str = ""
     topic_slug: str = ""
     peer_id: str = ""
+    project_id: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -92,12 +93,14 @@ def resolve_leader_route(
     topic_slug: str = "",
     peer_id: str = "",
     *,
+    project_id: str = "",
     leader_per_channel: bool = False,
     is_group: bool = False,
 ) -> LeaderRoute:
     """
     Resolves an inbound conversation context into a deterministic `LeaderRoute`:
     - External collaborators (`external_readonly`): `ext:<adapter>:<channel_id>:<peer_id>` (non-resident)
+    - Owner project shard (`project_id` provided): `owner:project:<project_id>` (non-resident)
     - Owner topic shard (`topic_slug` provided): `owner:topic:<slug>` (non-resident)
     - Owner group/channel shard (group channel or `leader_per_channel=True` on non-main channel):
       `owner:ch:<adapter>:<channel_id>` (non-resident)
@@ -108,6 +111,7 @@ def resolve_leader_route(
     raw_channel = str(channel_id or "").strip()
     ch_seg = _safe_key_segment(raw_channel or "default", fallback="default")
     raw_topic = str(topic_slug or "").strip()
+    raw_project = str(project_id or "").strip()
     raw_peer = str(peer_id or "").strip()
 
     if norm_scope == "external_readonly":
@@ -123,6 +127,22 @@ def resolve_leader_route(
             channel_id=raw_channel,
             topic_slug="",
             peer_id=peer_seg,
+        )
+
+    if raw_project:
+        proj_seg = _safe_key_segment(raw_project, fallback="project")
+        leader_key = f"owner:project:{proj_seg}"
+        return LeaderRoute(
+            leader_key=leader_key,
+            scope="owner",
+            label=f"Project ({proj_seg})",
+            workspace_slug=make_workspace_slug(leader_key),
+            is_resident=False,
+            adapter=ad_seg,
+            channel_id=raw_channel,
+            topic_slug="",
+            peer_id="",
+            project_id=proj_seg,
         )
 
     if raw_topic:

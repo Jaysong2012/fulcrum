@@ -71,6 +71,7 @@ class LaunchSpec:
     settings_path: str = ""
     cwd: str = ""
     extra_dirs: List[str] = field(default_factory=list)
+    writable_extra_dirs: List[str] = field(default_factory=list)
     enable_permission_prompt_stdio: bool = False
     include_charter: bool = True
     gateway_env: Dict[str, str] = field(default_factory=dict)

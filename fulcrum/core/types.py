@@ -76,6 +76,8 @@ class DispatchSpec:
     base_ref: str = ""
     prior_review_summary: str = ""
     verification_evidence: str = ""
+    project_id: str = ""
+    linked_projects: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -209,6 +211,8 @@ class SessionRecord:
     architect_status: str = ""
     workspace: str = ""
     required_checks: List[str] = field(default_factory=list)
+    project_id: str = ""
+    linked_projects: List[str] = field(default_factory=list)
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
 

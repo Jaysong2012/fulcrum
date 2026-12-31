@@ -593,8 +593,12 @@ def cmd_worker(args: argparse.Namespace) -> int:
             "base_ref": getattr(args, "base_ref", "") or "",
             "prior_review_summary": getattr(args, "prior_review_summary", "") or "",
             "verification_evidence": getattr(args, "verification_evidence", "") or "",
-            "required_checks": [str(c).strip() for c in (getattr(args, "require_check", None) or []) if str(c).strip()],
+            "project_id": getattr(args, "project", "") or "",
+            "linked_projects": [str(p).strip() for p in (getattr(args, "link_project", None) or []) if str(p).strip()],
         }
+        cli_checks = [str(c).strip() for c in (getattr(args, "require_check", None) or []) if str(c).strip()]
+        if cli_checks:
+            payload["required_checks"] = cli_checks
         res = _api_request(cfg, "POST", "/api/dispatch", payload)
         if res is None:
             print("Fulcrum server is not running. Start it with `python3 -m fulcrum serve`.", file=sys.stderr)
@@ -616,15 +620,26 @@ def cmd_worker(args: argparse.Namespace) -> int:
             qs.append("agent=" + urllib.parse.quote(args.agent, safe=""))
         if args.status:
             qs.append("status=" + urllib.parse.quote(args.status, safe=""))
+        if getattr(args, "project", ""):
+            qs.append("project=" + urllib.parse.quote(args.project, safe=""))
         live = _api_request(cfg, "GET", "/api/instances?" + "&".join(qs))
         if live is not None:
             items = live.get("instances") or []
             active_n = live.get("active_worker_count", 0)
             max_n = live.get("max_concurrent_workers", cfg.execution.max_concurrent_workers)
         else:
+            from fulcrum.core.projects import normalize_project_id
+
+            norm_proj = ""
+            if getattr(args, "project", ""):
+                try:
+                    norm_proj = normalize_project_id(args.project)
+                except ValueError as exc:
+                    print(f"Invalid --project value: {exc}", file=sys.stderr)
+                    return 1
             store = StateStore(cfg.db_path)
             try:
-                recs = store.list_sessions(limit=args.limit, include_planners=False)
+                recs = store.list_sessions(limit=args.limit, include_planners=False, project_id=norm_proj or None)
             finally:
                 store.close()
             items = []
@@ -645,6 +660,8 @@ def cmd_worker(args: argparse.Namespace) -> int:
                         "model": r.model,
                         "effort": r.effort,
                         "profile_id": r.profile_id,
+                        "project_id": r.project_id,
+                        "linked_projects": list(r.linked_projects or []),
                         "status": r.status,
                         "keep_open": r.keep_open,
                         "title": r.title,
@@ -670,6 +687,7 @@ def cmd_worker(args: argparse.Namespace) -> int:
             icon = inst.get("health_icon") or ""
             hlabel = inst.get("health_label") or inst.get("status")
             model = f" model={inst['model']}" if inst.get("model") else ""
+            proj_s = f" [📁 {inst['project_id']}]" if inst.get("project_id") else ""
             ko = " [keep_open]" if inst.get("keep_open") else ""
             timing = []
             if inst.get("elapsed_sec") is not None:
@@ -680,7 +698,7 @@ def cmd_worker(args: argparse.Namespace) -> int:
             step_txt = inst.get("current_tool") or inst.get("last_step") or ""
             step = f" — {step_txt}" if step_txt else ""
             prefix = f"{icon} " if icon else ""
-            print(f"  {prefix}[{inst['instance_id']}] agent={inst.get('agent_id')}{model} status={inst.get('status')} [{hlabel}]{t_str}{ko}{step}")
+            print(f"  {prefix}[{inst['instance_id']}] agent={inst.get('agent_id')}{model}{proj_s} status={inst.get('status')} [{hlabel}]{t_str}{ko}{step}")
         return 0
 
     if args.worker_cmd == "read":
@@ -846,6 +864,278 @@ def cmd_worker(args: argparse.Namespace) -> int:
             inst = res.get("instance") or {}
             print(f"Instance `{inst.get('instance_id', args.instance_id)}` -> status={inst.get('status')} keep_open={inst.get('keep_open')}")
         return 0 if res.get("ok") else 1
+
+    return 1
+
+
+def cmd_project(args: argparse.Namespace) -> int:
+    from fulcrum.config import persist_config
+    from fulcrum.core.guardrails import collect_protected_paths
+    from fulcrum.core.projects import (
+        ProjectConfig,
+        ProjectWorkspaceConfig,
+        normalize_project_id,
+        normalize_workspace_access,
+        validate_project_path,
+    )
+
+    cfg = load_config(args.config)
+    sub_cmd = args.project_cmd
+
+    if sub_cmd == "list":
+        live = _api_request(cfg, "GET", "/api/projects?inspect_git=1")
+        if live is not None:
+            items = live.get("projects") or []
+        else:
+            items = [p.to_api_dict(inspect_git=True) for p in (cfg.projects or {}).values()]
+        if args.json:
+            print(json.dumps({"projects": items}, ensure_ascii=False, indent=2))
+            return 0
+        print(f"Registered Projects ({len(items)})")
+        if not items:
+            print("  (none) — run `fulcrum project add <id> <path>` to register one.")
+            return 0
+        for p in items:
+            desc = f" — {p['description']}" if p.get("description") else ""
+            act = f" [active_workers={p['active_workers']}]" if p.get("active_workers") else ""
+            print(f"  [{p['id']}] {p.get('name', p['id'])}{act}{desc}")
+            for ws in p.get("workspaces") or []:
+                star = "*" if ws.get("primary") else " "
+                git_s = f"git:{ws.get('branch') or 'HEAD'}" if ws.get("is_git") else ("dir" if ws.get("exists", True) else "missing")
+                acc = "ro" if ws.get("access") == "read_only" else "rw"
+                print(f"    {star} {ws.get('display_label') or ws.get('label') or ''} -> {ws.get('resolved_path') or ws.get('path')} [{git_s} · {acc}]")
+        return 0
+
+    if sub_cmd == "show":
+        try:
+            pid = normalize_project_id(args.project_id)
+        except ValueError as exc:
+            print(f"Invalid project id: {exc}", file=sys.stderr)
+            return 1
+        live = _api_request(cfg, "GET", "/api/projects?inspect_git=1")
+        items = (live.get("projects") or []) if live is not None else [p.to_api_dict(inspect_git=True) for p in (cfg.projects or {}).values()]
+        found = next((p for p in items if p.get("id") == pid), None)
+        if not found:
+            print(f"Project not found: {pid}", file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps(found, ensure_ascii=False, indent=2))
+            return 0
+        print(f"Project `{found['id']}` — {found.get('name')}")
+        if found.get("description"):
+            print(f"  Description   : {found['description']}")
+        if found.get("default_agent"):
+            print(f"  Default Agent : {found['default_agent']}")
+        if found.get("domains"):
+            print(f"  Domains       : {', '.join(found['domains'])}")
+        if found.get("default_checks"):
+            print(f"  Default Checks: {'; '.join(found['default_checks'])}")
+        if found.get("notes"):
+            print(f"  Notes         : {found['notes']}")
+        print("  Workspaces:")
+        for ws in found.get("workspaces") or []:
+            star = "*" if ws.get("primary") else " "
+            acc = "ro" if ws.get("access") == "read_only" else "rw"
+            git_s = f"git:{ws.get('branch') or 'HEAD'}" if ws.get("is_git") else ("dir" if ws.get("exists", True) else "missing")
+            print(f"    {star} {ws.get('display_label')} ({ws.get('resolved_path') or ws.get('path')}) [{git_s} · {acc}]")
+        return 0
+
+    if sub_cmd == "add":
+        try:
+            pid = normalize_project_id(args.project_id)
+        except ValueError as exc:
+            print(f"Invalid project id: {exc}", file=sys.stderr)
+            return 1
+        from fulcrum.core.cli_adapters.registry import normalize_agent_id
+
+        clean_agent = normalize_agent_id(args.agent) if str(args.agent or "").strip() else ""
+        access = "read_only" if getattr(args, "readonly", False) else "read_write"
+        payload: Dict[str, Any] = {
+            "id": pid,
+            "name": args.name or pid,
+            "description": args.desc or "",
+            "notes": args.notes or "",
+            "default_agent": clean_agent,
+            "default_checks": [str(c).strip() for c in (args.check or []) if str(c).strip()],
+            "domains": [d.strip() for item in (args.domain or []) for d in str(item).split(",") if d.strip()],
+            "workspaces": [
+                {
+                    "path": args.path,
+                    "label": args.label or "",
+                    "primary": True,
+                    "access": access,
+                    "default_branch": args.branch or "",
+                }
+            ],
+            "enabled": True,
+        }
+        try:
+            res = _api_request(cfg, "POST", "/api/projects", payload)
+        except RuntimeError as exc:
+            print(f"Failed to save project: {exc}", file=sys.stderr)
+            return 1
+        if res is None:
+            try:
+                validate_project_path(
+                    args.path,
+                    data_dir=cfg.data_dir,
+                    protected_paths=collect_protected_paths(cfg),
+                    require_exists=True,
+                )
+            except ValueError as exc:
+                print(f"Failed to save project: {exc}", file=sys.stderr)
+                return 1
+            proj = ProjectConfig(
+                id=pid,
+                name=payload["name"],
+                description=payload["description"],
+                notes=payload["notes"],
+                default_agent=payload["default_agent"],
+                default_checks=payload["default_checks"],
+                domains=payload["domains"],
+                workspaces=[
+                    ProjectWorkspaceConfig(
+                        path=args.path,
+                        label=args.label or "",
+                        primary=True,
+                        access=normalize_workspace_access(access),
+                        default_branch=args.branch or "",
+                    )
+                ],
+                enabled=True,
+            )
+            cfg.projects[pid] = proj
+            persist_config(cfg)
+            res = {"ok": True, "project": proj.to_api_dict(inspect_git=True)}
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            p = res.get("project") or {}
+            print(f"Saved project `{p.get('id', pid)}` ({p.get('primary_path', args.path)})")
+        return 0
+
+    if sub_cmd == "add-dir":
+        try:
+            pid = normalize_project_id(args.project_id)
+        except ValueError as exc:
+            print(f"Invalid project id: {exc}", file=sys.stderr)
+            return 1
+        access = "read_only" if getattr(args, "readonly", False) else "read_write"
+        ws_payload: Dict[str, Any] = {
+            "path": args.path,
+            "label": args.label or "",
+            "primary": bool(getattr(args, "primary", False)),
+            "access": access,
+            "default_branch": args.branch or "",
+        }
+        try:
+            res = _api_request(cfg, "POST", f"/api/projects/{urllib.parse.quote(pid, safe='')}/workspaces", ws_payload)
+        except RuntimeError as exc:
+            print(f"Failed to add workspace: {exc}", file=sys.stderr)
+            return 1
+        if res is None:
+            proj = cfg.projects.get(pid)
+            if proj is None:
+                print(f"Project not found: {pid}", file=sys.stderr)
+                return 1
+            try:
+                resolved = validate_project_path(
+                    args.path,
+                    data_dir=cfg.data_dir,
+                    protected_paths=collect_protected_paths(cfg),
+                    require_exists=True,
+                )
+            except ValueError as exc:
+                print(f"Failed to add workspace: {exc}", file=sys.stderr)
+                return 1
+            real_new = os.path.realpath(resolved)
+            new_ws = ProjectWorkspaceConfig(
+                path=args.path,
+                label=args.label or "",
+                primary=bool(getattr(args, "primary", False)),
+                access=normalize_workspace_access(access),
+                default_branch=args.branch or "",
+            )
+            proj.workspaces = [w for w in proj.workspaces if os.path.realpath(w.resolved_path) != real_new]
+            proj.workspaces.append(new_ws)
+            if new_ws.primary:
+                for w in proj.workspaces:
+                    w.primary = os.path.realpath(w.resolved_path) == real_new
+            elif proj.workspaces and not any(w.primary for w in proj.workspaces):
+                proj.workspaces[0].primary = True
+            persist_config(cfg)
+            res = {"ok": True, "project": proj.to_api_dict(inspect_git=True)}
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print(f"Added workspace `{args.path}` to project `{pid}`")
+        return 0
+
+    if sub_cmd == "rm-dir":
+        try:
+            pid = normalize_project_id(args.project_id)
+        except ValueError as exc:
+            print(f"Invalid project id: {exc}", file=sys.stderr)
+            return 1
+        q = urllib.parse.urlencode({"target": args.target})
+        try:
+            res = _api_request(cfg, "DELETE", f"/api/projects/{urllib.parse.quote(pid, safe='')}/workspaces?{q}")
+        except RuntimeError as exc:
+            print(f"Failed to remove workspace: {exc}", file=sys.stderr)
+            return 1
+        if res is None:
+            proj = cfg.projects.get(pid)
+            if proj is None:
+                print(f"Project not found: {pid}", file=sys.stderr)
+                return 1
+            needle = args.target.strip()
+            needle_real = os.path.realpath(os.path.abspath(os.path.expanduser(needle)))
+            kept = [
+                w for w in proj.workspaces
+                if os.path.realpath(w.resolved_path) != needle_real
+                and w.path != needle
+                and w.display_label.lower() != needle.lower()
+            ]
+            if len(kept) == len(proj.workspaces):
+                print(f"Workspace not found in project `{pid}`: {needle}", file=sys.stderr)
+                return 1
+            if not kept:
+                print("Project must keep at least one workspace; use `fulcrum project rm` instead.", file=sys.stderr)
+                return 1
+            if not any(w.primary for w in kept):
+                kept[0].primary = True
+            proj.workspaces = kept
+            persist_config(cfg)
+            res = {"ok": True, "project": proj.to_api_dict(inspect_git=True)}
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print(f"Removed workspace `{args.target}` from project `{pid}`")
+        return 0
+
+    if sub_cmd == "rm":
+        try:
+            pid = normalize_project_id(args.project_id)
+        except ValueError as exc:
+            print(f"Invalid project id: {exc}", file=sys.stderr)
+            return 1
+        try:
+            res = _api_request(cfg, "DELETE", f"/api/projects/{urllib.parse.quote(pid, safe='')}")
+        except RuntimeError as exc:
+            print(f"Failed to delete project: {exc}", file=sys.stderr)
+            return 1
+        if res is None:
+            if pid not in cfg.projects:
+                print(f"Project not found: {pid}", file=sys.stderr)
+                return 1
+            cfg.projects.pop(pid, None)
+            persist_config(cfg)
+            res = {"ok": True, "deleted": pid}
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print(f"Removed project `{pid}` (local files untouched)")
+        return 0
 
     return 1
 
@@ -1158,8 +1448,12 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         "base_ref": getattr(args, "base_ref", "") or "",
         "prior_review_summary": getattr(args, "prior_review_summary", "") or "",
         "verification_evidence": getattr(args, "verification_evidence", "") or "",
-        "required_checks": [str(c).strip() for c in (getattr(args, "require_check", None) or []) if str(c).strip()],
+        "project_id": getattr(args, "project", "") or "",
+        "linked_projects": [str(p).strip() for p in (getattr(args, "link_project", None) or []) if str(p).strip()],
     }
+    cli_checks = [str(c).strip() for c in (getattr(args, "require_check", None) or []) if str(c).strip()]
+    if cli_checks:
+        payload["required_checks"] = cli_checks
     res = _api_request(cfg, "POST", "/api/dispatch", payload)
     if res is None:
         print("Fulcrum server is not running. Start it with `python3 -m fulcrum serve`.", file=sys.stderr)
@@ -1691,6 +1985,7 @@ def cmd_chat(args: argparse.Namespace) -> int:
         cfg,
         seat_id=args.seat,
         topic_slug=args.topic,
+        project_id=getattr(args, "project", "") or "",
         channel_id=args.channel,
         attach=bool(args.attach),
         standalone=bool(args.standalone),
@@ -1856,6 +2151,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_chat.add_argument("--prompt-file", default="", help="Read single-shot prompt from a UTF-8 file")
     p_chat.add_argument("--seat", default="", help="Target seat ID (default: chief)")
     p_chat.add_argument("--topic", default="", help="Route to Layer 2 topic Leader shard (owner:topic:<slug>)")
+    p_chat.add_argument("--project", default="", help="Route to a registered Project workspace shard (owner:project:<id>)")
     p_chat.add_argument("--channel", default="", help="Custom channel ID (default: cli:<seat>; use web:chief to sync with Web UI)")
     p_chat.add_argument("--attach", action="store_true", help="Require a running `fulcrum serve` daemon (fail if offline)")
     p_chat.add_argument("--standalone", action="store_true", help="Run an embedded in-process kernel without connecting to `fulcrum serve`")
@@ -1943,6 +2239,54 @@ def build_parser() -> argparse.ArgumentParser:
     p_aprobe.add_argument("--json", action="store_true")
     p_aprobe.set_defaults(func=cmd_agents)
 
+    p_project = sub.add_parser("project", help="Manage registered Projects & multi-workspace directories")
+    projsub = p_project.add_subparsers(dest="project_cmd", required=True)
+
+    p_plist = projsub.add_parser("list", help="List registered projects and their bound workspaces")
+    p_plist.add_argument("--json", action="store_true")
+    p_plist.set_defaults(func=cmd_project)
+
+    p_pshow = projsub.add_parser("show", help="Show details of a registered project")
+    p_pshow.add_argument("project_id")
+    p_pshow.add_argument("--json", action="store_true")
+    p_pshow.set_defaults(func=cmd_project)
+
+    p_padd = projsub.add_parser("add", help="Register or update a project with its primary workspace path")
+    p_padd.add_argument("project_id", help="Short project slug (e.g. fulcrum, doppel)")
+    p_padd.add_argument("path", help="Local directory or Git repository path")
+    p_padd.add_argument("--name", default="", help="Human-friendly display name")
+    p_padd.add_argument("--label", default="", help="Label for the primary workspace")
+    p_padd.add_argument("--desc", default="", help="Short description of the project")
+    p_padd.add_argument("--notes", default="", help="Project-specific engineering guidelines or caveats")
+    p_padd.add_argument("--readonly", action="store_true", help="Mark primary workspace read-only")
+    p_padd.add_argument("--branch", default="", help="Default Git base branch (e.g. master or main)")
+    p_padd.add_argument("--agent", default="", help="Default Agent CLI for this project (claude / codex)")
+    p_padd.add_argument("--domain", action="append", default=[], help="Default domain checklist (repeatable)")
+    p_padd.add_argument("--check", action="append", default=[], help="Default required_checks command (repeatable)")
+    p_padd.add_argument("--json", action="store_true")
+    p_padd.set_defaults(func=cmd_project)
+
+    p_padd_dir = projsub.add_parser("add-dir", help="Bind an additional directory or Git repository to a project")
+    p_padd_dir.add_argument("project_id")
+    p_padd_dir.add_argument("path")
+    p_padd_dir.add_argument("--label", default="")
+    p_padd_dir.add_argument("--readonly", action="store_true", help="Bind directory as read-only reference")
+    p_padd_dir.add_argument("--primary", action="store_true", help="Promote this directory as primary workspace")
+    p_padd_dir.add_argument("--branch", default="", help="Default Git base branch")
+    p_padd_dir.add_argument("--json", action="store_true")
+    p_padd_dir.set_defaults(func=cmd_project)
+
+    p_prm_dir = projsub.add_parser("rm-dir", help="Unbind a workspace directory from a project")
+    p_prm_dir.add_argument("project_id")
+    p_prm_dir.add_argument("target", help="Workspace path or label")
+    p_prm_dir.add_argument("--json", action="store_true")
+    p_prm_dir.set_defaults(func=cmd_project)
+
+    p_prm = projsub.add_parser("rm", help="Remove a project from Fulcrum config (never deletes files on disk)")
+    p_prm.add_argument("project_id")
+    p_prm.add_argument("--json", action="store_true")
+    p_prm.set_defaults(func=cmd_project)
+
     p_worker = sub.add_parser("worker", help="Spawn, inspect, and manage dynamic worker CLI instances")
     wsub = p_worker.add_subparsers(dest="worker_cmd", required=True)
 
@@ -1959,6 +2303,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_wspawn.add_argument("--repo", default="", help="Git repository name or absolute path")
     p_wspawn.add_argument("--branch", default="", help="Target git branch")
     p_wspawn.add_argument("--workspace", default="", help="Working directory override")
+    p_wspawn.add_argument("--project", default="", help="Target registered project ID")
+    p_wspawn.add_argument("--link-project", action="append", default=[], help="Additional linked project ID (repeatable; multi-repo worktree isolation)")
     p_wspawn.add_argument("--permission-mode", default="", help="Permission mode override")
     _add_role_prompt_arguments(p_wspawn)
     p_wspawn.add_argument("--task-id", default="")
@@ -1973,6 +2319,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_wlist.add_argument("--all", action="store_true", help="Include released instances")
     p_wlist.add_argument("--agent", default="", help="Filter by agent ID")
     p_wlist.add_argument("--status", default="", help="Filter by instance status")
+    p_wlist.add_argument("--project", default="", help="Filter by project ID")
     p_wlist.add_argument("--limit", type=int, default=50)
     p_wlist.add_argument("--json", action="store_true")
     p_wlist.set_defaults(func=cmd_worker)
@@ -2031,6 +2378,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_dp.add_argument("--title", required=True)
     p_dp.add_argument("--repo", default="")
     p_dp.add_argument("--branch", default="")
+    p_dp.add_argument("--project", default="", help="Target registered project ID")
+    p_dp.add_argument("--link-project", action="append", default=[], help="Additional linked project ID (repeatable)")
     _add_role_prompt_arguments(p_dp)
     p_dp.add_argument("--prompt", default="")
     p_dp.add_argument("--prompt-file", default="")

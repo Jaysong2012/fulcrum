@@ -10,6 +10,7 @@ from fulcrum.config import AgentSeatConfig
 from fulcrum.core.decision import parse_decision_options
 from fulcrum.core.guardrails import normalize_session_scope
 from fulcrum.core.observer import format_watch_markdown
+from fulcrum.core.projects import format_projects_markdown
 from fulcrum.core.types import InboundMessage, OutboundMessage
 
 _SHORTHAND_DECISION_RE = re.compile(r"^\s*#(\d+)\s+(.+?)\s*$", re.DOTALL)
@@ -28,6 +29,7 @@ _OWNER_ONLY_QUERY_COMMANDS = frozenset({
     "/events",
     "/workers",
     "/watch",
+    "/projects",
     "/fleet",
     "/eng",
     "/goals",
@@ -213,7 +215,7 @@ def format_status_markdown(kernel: Any) -> str:
         "",
         format_fleet_markdown(kernel),
         "",
-        "可用指令　`/board` · `/team` · `/done` · `/watch [instance_id]` · `/steer <instance_id> [--interrupt] <指导>` · `/goals` · `/goal <brief>` · `/items` · `/topics` · `/todo` · `/approve <id>` · `/reject <id>` · `/inject <instance_id> <指令>` · `/status` · `/workers` · `/agents` · `/gateway` · `/stop` · `/new`",
+        "可用指令　`/board` · `/team` · `/done` · `/projects` · `/watch [instance_id]` · `/steer <instance_id> [--interrupt] <指导>` · `/goals` · `/goal <brief>` · `/items` · `/topics` · `/todo` · `/approve <id>` · `/reject <id>` · `/inject <instance_id> <指令>` · `/status` · `/workers` · `/agents` · `/gateway` · `/stop` · `/new`",
     ]
     return "\n".join(lines)
 
@@ -594,6 +596,8 @@ def try_handle_slash_command(
         reply = format_fleet_markdown(kernel)
     elif cmd == "/watch":
         reply = format_watch_markdown(kernel, rest)
+    elif cmd == "/projects":
+        reply = format_projects_markdown(getattr(kernel.config, "projects", {}) or {})
     elif cmd == "/agents":
         allow_probe = (rest.lower() == "probe") and (eff_scope == "owner")
         reply = format_agents_markdown(kernel, probe=allow_probe)

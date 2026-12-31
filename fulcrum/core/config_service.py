@@ -38,6 +38,17 @@ from fulcrum.core.guardrails import (
     normalize_permission_mode,
     normalize_session_scope,
 )
+from fulcrum.core.projects import (
+    ProjectConfig,
+    ProjectWorkspaceConfig,
+    collect_project_repo_lookup,
+    derive_unique_project_id,
+    inspect_workspace_git,
+    normalize_project_id,
+    normalize_workspace_access,
+    parse_projects_dict,
+    validate_project_path,
+)
 from fulcrum.core.role_prompts import validate_profile_role_fields
 from fulcrum.core.native_cli import apply_native_clis, discover_native_clis
 from fulcrum.core.runtime import effective_permission_mode, effective_runtime_provider
@@ -170,7 +181,7 @@ class ConfigService:
     def delete_gateway(self, gateway_id: str, *, session_scope: str = "owner") -> None:
         self._require_owner_scope(session_scope)
         k = self.kernel
-        with k._dispatch_lock, k.gateway._lock:
+        with k._setup_lock, k._dispatch_lock, k.gateway._lock:
             if k.reload_requested.is_set():
                 raise ValueError("正在切换配置，请稍后重试。")
             previous = k.config.gateways.get(gateway_id)
@@ -198,7 +209,7 @@ class ConfigService:
         self._require_owner_scope(session_scope, source_task_id=source_task_id)
         k = self.kernel
         # Serialize against both the Web settings form and the gateway pool editor.
-        with k._dispatch_lock, k.gateway._lock:
+        with k._setup_lock, k._dispatch_lock, k.gateway._lock:
             if k.reload_requested.is_set():
                 raise ValueError("正在切换配置，请稍后重试。")
             before = config_document(k.config)
@@ -272,7 +283,11 @@ class ConfigService:
                 k.config.__dict__.update(cfg.__dict__)
                 k._config_version = getattr(k, "_config_version", 0) + 1
                 self._sync_worker_pool(cfg)
-                k.worktrees = WorktreeManager(cfg.workspace_root, cfg.worktrees_root)
+                k.worktrees = WorktreeManager(
+                    cfg.workspace_root,
+                    cfg.worktrees_root,
+                    project_roots=collect_project_repo_lookup(cfg.projects),
+                )
                 if "gateway_mode" in changes:
                     k.gateway.set_mode(changes["gateway_mode"])
                 elif before["gateways"]["pool"] != doc["gateways"]["pool"]:
@@ -383,7 +398,7 @@ class ConfigService:
     ) -> Dict[str, Any]:
         self._require_owner_scope(session_scope)
         k = self.kernel
-        with k._dispatch_lock, k.gateway._lock:
+        with k._setup_lock, k._dispatch_lock, k.gateway._lock:
             if k.reload_requested.is_set():
                 raise ValueError("正在切换配置，请稍后重试。")
             cfg: FulcrumConfig = copy.copy(k.config)
@@ -770,7 +785,11 @@ class ConfigService:
             if hasattr(k, "projector"):
                 k.projector.configure(getattr(cfg.execution, "projection_dir", "") or "")
             self._sync_worker_pool(cfg)
-            k.worktrees = WorktreeManager(cfg.workspace_root, cfg.worktrees_root)
+            k.worktrees = WorktreeManager(
+                cfg.workspace_root,
+                cfg.worktrees_root,
+                project_roots=collect_project_repo_lookup(cfg.projects),
+            )
             self._close_seat_sessions(removed)
             k.decisions.log_l1(
                 title="更新内核配置",
@@ -787,3 +806,316 @@ class ConfigService:
         k._drain_pending_dispatches()
         k.goals.wake.set()
         return pf
+
+    # ── First-Class Project & Multi-Workspace CRUD (persisted in config.json) ──
+
+    def _sync_projects_runtime_locked(self, cfg: FulcrumConfig) -> None:
+        k = self.kernel
+        k.config.projects = cfg.projects
+        k.config.stored_raw = cfg.stored_raw
+        k._config_version = getattr(k, "_config_version", 0) + 1
+        k.worktrees.set_project_roots(collect_project_repo_lookup(cfg.projects))
+
+    def register_project_from_path(
+        self,
+        raw_path: str,
+        *,
+        session_scope: str = "owner",
+        access: str = "read_write",
+    ) -> Dict[str, Any]:
+        """One-click project registration from a selected local directory (zero manual form fields)."""
+        if normalize_session_scope(session_scope) == "external_readonly":
+            raise PermissionError("external_readonly session cannot register projects")
+        k = self.kernel
+        # Probe Git metadata outside all kernel locks to avoid blocking control-plane threads on subprocess I/O.
+        resolved_probe = os.path.abspath(os.path.expanduser(str(raw_path or "").strip()))
+        git_info = inspect_workspace_git(resolved_probe) if resolved_probe and os.path.isdir(resolved_probe) else {}
+        detected_branch = str(git_info.get("branch") or "")
+        if detected_branch == "HEAD":
+            detected_branch = ""
+
+        proj_snapshot: Optional[ProjectConfig] = None
+        is_new = False
+        with k._setup_lock, k._dispatch_lock, k.gateway._lock:
+            if k.reload_requested.is_set():
+                raise ValueError("正在切换配置，请稍后重试。")
+            cfg = copy.deepcopy(k.config)
+            protected = collect_protected_paths(cfg)
+            resolved = validate_project_path(
+                raw_path,
+                data_dir=cfg.data_dir,
+                protected_paths=protected,
+                require_exists=True,
+            )
+            real_target = os.path.realpath(resolved)
+            for existing in cfg.projects.values():
+                if existing.primary_workspace and os.path.realpath(existing.primary_workspace.resolved_path) == real_target:
+                    proj_snapshot = copy.deepcopy(existing)
+                    break
+            if proj_snapshot is None:
+                pid = derive_unique_project_id(resolved, cfg.projects.keys())
+                display = os.path.basename(os.path.normpath(resolved)) or pid
+                proj = ProjectConfig(
+                    id=pid,
+                    name=display,
+                    workspaces=[
+                        ProjectWorkspaceConfig(
+                            path=resolved,
+                            label=display,
+                            primary=True,
+                            access=normalize_workspace_access(access),
+                            default_branch=detected_branch,
+                        )
+                    ],
+                    enabled=True,
+                )
+                cfg.projects[pid] = proj
+                persist_config(cfg)
+                self._sync_projects_runtime_locked(cfg)
+                proj_snapshot = copy.deepcopy(proj)
+                is_new = True
+
+        api_obj = proj_snapshot.to_api_dict(inspect_git=True)
+        if is_new:
+            k.decisions.log_l1(
+                title=f"添加项目 · {proj_snapshot.display_name}",
+                action=f"project={proj_snapshot.id}, path={proj_snapshot.primary_workspace.resolved_path if proj_snapshot.primary_workspace else raw_path}",
+                reason="负责人选择本地目录快速添加项目",
+            )
+            k.event_bus.publish("projects.updated", {"action": "upsert", "project": api_obj})
+            k.event_bus.publish("fleet.updated", k.fleet_snapshot())
+        return api_obj
+
+    def toggle_project_workspace_access(
+        self,
+        project_id: str,
+        target: str,
+        *,
+        session_scope: str = "owner",
+    ) -> Dict[str, Any]:
+        """Toggles a workspace directory between `read_write` and `read_only` in one click."""
+        if normalize_session_scope(session_scope) == "external_readonly":
+            raise PermissionError("external_readonly session cannot modify project workspaces")
+        pid = normalize_project_id(project_id)
+        needle = str(target or "").strip()
+        if not needle:
+            raise ValueError("Workspace path or label is required")
+        needle_real = os.path.realpath(os.path.abspath(os.path.expanduser(needle)))
+        k = self.kernel
+        with k._setup_lock, k._dispatch_lock, k.gateway._lock:
+            if k.reload_requested.is_set():
+                raise ValueError("正在切换配置，请稍后重试。")
+            cfg = copy.deepcopy(k.config)
+            proj = cfg.projects.get(pid)
+            if proj is None:
+                raise KeyError(f"Project not found: {pid}")
+            path_hits = [ws for ws in proj.workspaces if os.path.realpath(ws.resolved_path) == needle_real or ws.path == needle]
+            if path_hits:
+                matched = path_hits[0]
+            else:
+                lbl_hits = [ws for ws in proj.workspaces if ws.display_label.lower() == needle.lower()]
+                if len(lbl_hits) > 1:
+                    raise ValueError(f"多个工作区共享标签 `{needle}`，请传入完整目录路径。")
+                matched = lbl_hits[0] if lbl_hits else None
+            if matched is None:
+                raise KeyError(f"Workspace not found in project `{pid}`: {needle}")
+            matched.access = "read_only" if matched.access == "read_write" else "read_write"
+            persist_config(cfg)
+            self._sync_projects_runtime_locked(cfg)
+            proj_snapshot = copy.deepcopy(proj)
+        api_obj = proj_snapshot.to_api_dict(inspect_git=True)
+        k.event_bus.publish("projects.updated", {"action": "toggle_workspace", "project": api_obj})
+        k.event_bus.publish("fleet.updated", k.fleet_snapshot())
+        return api_obj
+
+    def upsert_project(
+        self,
+        project_id: str,
+        payload: Dict[str, Any],
+        *,
+        session_scope: str = "owner",
+        require_dirs_exist: bool = True,
+    ) -> Dict[str, Any]:
+        """Creates or updates a registered Project in `config.json` (0600) and refreshes WorktreeManager."""
+        if normalize_session_scope(session_scope) == "external_readonly":
+            raise PermissionError("external_readonly session cannot modify projects")
+        if not isinstance(payload, dict):
+            raise ValueError("Project payload must be a JSON object")
+
+        pid = normalize_project_id(project_id)
+        k = self.kernel
+        with k._setup_lock, k._dispatch_lock, k.gateway._lock:
+            if k.reload_requested.is_set():
+                raise ValueError("正在切换配置，请稍后重试。")
+            cfg = copy.deepcopy(k.config)
+            protected = collect_protected_paths(cfg)
+            raw_map = {pid: copy.deepcopy(payload)}
+            parsed = parse_projects_dict(raw_map, data_dir=cfg.data_dir, protected_paths=protected, strict_paths=True)
+            proj = parsed.get(pid)
+            if proj is None:
+                raise ValueError(f"Invalid project configuration: {pid}")
+            if not proj.workspaces:
+                raise ValueError("Project must include at least one workspace directory")
+            for ws in proj.workspaces:
+                validate_project_path(
+                    ws.path,
+                    data_dir=cfg.data_dir,
+                    protected_paths=protected,
+                    require_exists=require_dirs_exist,
+                )
+            if proj.default_agent:
+                proj.default_agent = normalize_agent_id(proj.default_agent)
+                known_agents = set(cfg.agents.keys()) | set(k.worker_pool.registry.ids())
+                if known_agents and proj.default_agent not in known_agents:
+                    raise ValueError(f"Unknown default_agent `{proj.default_agent}` for project `{pid}`")
+            cfg.projects[pid] = proj
+            persist_config(cfg)
+            self._sync_projects_runtime_locked(cfg)
+            proj_snapshot = copy.deepcopy(proj)
+        api_obj = proj_snapshot.to_api_dict(inspect_git=True)
+        k.decisions.log_l1(
+            title=f"保存项目工作区 · {proj_snapshot.display_name}",
+            action=f"project={pid}, workspaces={len(proj_snapshot.workspaces)}",
+            reason="负责人在控制面维护项目工作区",
+        )
+        k.event_bus.publish("projects.updated", {"action": "upsert", "project": api_obj})
+        k.event_bus.publish("fleet.updated", k.fleet_snapshot())
+        return api_obj
+
+    def delete_project(self, project_id: str, *, session_scope: str = "owner") -> Dict[str, Any]:
+        """Removes a registered Project from `config.json` (never deletes local directories on disk)."""
+        if normalize_session_scope(session_scope) == "external_readonly":
+            raise PermissionError("external_readonly session cannot delete projects")
+        pid = normalize_project_id(project_id)
+        k = self.kernel
+        with k._setup_lock, k._dispatch_lock, k.gateway._lock:
+            if k.reload_requested.is_set():
+                raise ValueError("正在切换配置，请稍后重试。")
+            cfg = copy.deepcopy(k.config)
+            if pid not in cfg.projects:
+                raise KeyError(f"Project not found: {pid}")
+            removed = cfg.projects.pop(pid)
+            persist_config(cfg)
+            self._sync_projects_runtime_locked(cfg)
+        try:
+            k.stop_leader(f"owner:project:{pid}")
+        except Exception:
+            pass
+        k.decisions.log_l1(
+            title=f"移除项目注册 · {removed.display_name}",
+            action=f"project={pid} (local files untouched)",
+            reason="负责人移除项目工作区绑定",
+        )
+        k.event_bus.publish("projects.updated", {"action": "delete", "project_id": pid})
+        k.event_bus.publish("fleet.updated", k.fleet_snapshot())
+        return {"ok": True, "deleted": pid}
+
+    def add_project_workspace(
+        self,
+        project_id: str,
+        workspace: Dict[str, Any],
+        *,
+        session_scope: str = "owner",
+        require_exists: bool = True,
+    ) -> Dict[str, Any]:
+        """Appends a new workspace directory / Git repository to an existing Project."""
+        if normalize_session_scope(session_scope) == "external_readonly":
+            raise PermissionError("external_readonly session cannot modify project workspaces")
+        pid = normalize_project_id(project_id)
+        if not isinstance(workspace, dict):
+            raise ValueError("Workspace payload must be an object")
+        raw_path = str(workspace.get("path") or "").strip()
+        k = self.kernel
+        with k._setup_lock, k._dispatch_lock, k.gateway._lock:
+            if k.reload_requested.is_set():
+                raise ValueError("正在切换配置，请稍后重试。")
+            cfg = copy.deepcopy(k.config)
+            proj = cfg.projects.get(pid)
+            if proj is None:
+                raise KeyError(f"Project not found: {pid}")
+            protected = collect_protected_paths(cfg)
+            resolved = validate_project_path(
+                raw_path,
+                data_dir=cfg.data_dir,
+                protected_paths=protected,
+                require_exists=require_exists,
+            )
+            real_new = os.path.realpath(resolved)
+            new_ws = ProjectWorkspaceConfig(
+                path=raw_path,
+                label=str(workspace.get("label") or "").strip(),
+                primary=bool(workspace.get("primary", False)),
+                access=normalize_workspace_access(str(workspace.get("access") or "read_write")),
+                default_branch=str(workspace.get("default_branch") or "").strip(),
+            )
+            replaced = False
+            for idx, existing in enumerate(proj.workspaces):
+                if os.path.realpath(existing.resolved_path) == real_new:
+                    proj.workspaces[idx] = new_ws
+                    replaced = True
+                    break
+            if not replaced:
+                proj.workspaces.append(new_ws)
+            if new_ws.primary:
+                for ws in proj.workspaces:
+                    ws.primary = os.path.realpath(ws.resolved_path) == real_new
+            elif not any(ws.primary for ws in proj.workspaces):
+                proj.workspaces[0].primary = True
+            persist_config(cfg)
+            self._sync_projects_runtime_locked(cfg)
+            proj_snapshot = copy.deepcopy(proj)
+        api_obj = proj_snapshot.to_api_dict(inspect_git=True)
+        k.event_bus.publish("projects.updated", {"action": "add_workspace", "project": api_obj})
+        k.event_bus.publish("fleet.updated", k.fleet_snapshot())
+        return api_obj
+
+    def remove_project_workspace(
+        self,
+        project_id: str,
+        target: str,
+        *,
+        session_scope: str = "owner",
+    ) -> Dict[str, Any]:
+        """Unbinds a workspace directory (matched by exact path first, then unambiguous label) from a Project."""
+        if normalize_session_scope(session_scope) == "external_readonly":
+            raise PermissionError("external_readonly session cannot modify project workspaces")
+        pid = normalize_project_id(project_id)
+        needle = str(target or "").strip()
+        if not needle:
+            raise ValueError("Workspace path or label is required")
+        needle_real = os.path.realpath(os.path.abspath(os.path.expanduser(needle)))
+        k = self.kernel
+        with k._setup_lock, k._dispatch_lock, k.gateway._lock:
+            if k.reload_requested.is_set():
+                raise ValueError("正在切换配置，请稍后重试。")
+            cfg = copy.deepcopy(k.config)
+            proj = cfg.projects.get(pid)
+            if proj is None:
+                raise KeyError(f"Project not found: {pid}")
+            path_matches = [
+                ws for ws in proj.workspaces
+                if os.path.realpath(ws.resolved_path) == needle_real or ws.path == needle
+            ]
+            if path_matches:
+                to_drop = {id(path_matches[0])}
+            else:
+                lbl_matches = [ws for ws in proj.workspaces if ws.display_label.lower() == needle.lower()]
+                if not lbl_matches:
+                    raise KeyError(f"Workspace not found in project `{pid}`: {needle}")
+                if len(lbl_matches) > 1:
+                    raise ValueError(f"多个工作区共享标签 `{needle}`，请传入完整目录路径以防误删。")
+                to_drop = {id(lbl_matches[0])}
+            kept = [ws for ws in proj.workspaces if id(ws) not in to_drop]
+            if not kept:
+                raise ValueError("Project must keep at least one workspace; delete the project instead")
+            if not any(ws.primary for ws in kept):
+                kept[0].primary = True
+            proj.workspaces = kept
+            persist_config(cfg)
+            self._sync_projects_runtime_locked(cfg)
+            proj_snapshot = copy.deepcopy(proj)
+        api_obj = proj_snapshot.to_api_dict(inspect_git=True)
+        k.event_bus.publish("projects.updated", {"action": "remove_workspace", "project": api_obj})
+        k.event_bus.publish("fleet.updated", k.fleet_snapshot())
+        return api_obj
+

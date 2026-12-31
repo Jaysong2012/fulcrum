@@ -22,16 +22,38 @@ class WorktreeManager:
 
     PROTECTED_BRANCHES = frozenset({"main", "master", "head"})
 
-    def __init__(self, workspace_root: str, worktrees_root: str) -> None:
+    def __init__(
+        self,
+        workspace_root: str,
+        worktrees_root: str,
+        *,
+        project_roots: Optional[Dict[str, List[str]]] = None,
+    ) -> None:
         self.workspace_root = os.path.abspath(os.path.expanduser(workspace_root))
         self.worktrees_root = os.path.abspath(os.path.expanduser(worktrees_root))
+        self.project_roots: Dict[str, List[str]] = dict(project_roots or {})
+
+    def set_project_roots(self, project_roots: Optional[Dict[str, List[str]]]) -> None:
+        self.project_roots = dict(project_roots or {})
 
     def resolve_repo(self, repo_arg: str) -> str:
         arg = (repo_arg or "").strip()
         if not arg:
             raise FileNotFoundError("Repository name is empty")
-        if os.path.isabs(arg) and os.path.exists(os.path.join(arg, ".git")):
-            return os.path.abspath(arg)
+        expanded = os.path.abspath(os.path.expanduser(arg))
+        if (os.path.isabs(arg) or arg.startswith("~")) and os.path.exists(os.path.join(expanded, ".git")):
+            return expanded
+        # Check registered Fulcrum project aliases / workspace paths first
+        lowered = arg.lower()
+        for candidate in self.project_roots.get(lowered, []):
+            cp = os.path.abspath(os.path.expanduser(candidate))
+            if os.path.exists(os.path.join(cp, ".git")):
+                return cp
+        for candidates in self.project_roots.values():
+            for root in candidates:
+                sub = os.path.abspath(os.path.join(os.path.expanduser(root), arg))
+                if os.path.exists(os.path.join(sub, ".git")):
+                    return sub
         cand = os.path.abspath(os.path.join(self.workspace_root, arg))
         if os.path.exists(os.path.join(cand, ".git")):
             return cand
@@ -42,7 +64,7 @@ class WorktreeManager:
                 sub = os.path.join(self.workspace_root, entry, arg)
                 if os.path.exists(os.path.join(sub, ".git")):
                     return os.path.abspath(sub)
-        raise FileNotFoundError(f"Git repository not found: {repo_arg} (under {self.workspace_root})")
+        raise FileNotFoundError(f"Git repository not found: {repo_arg} (under {self.workspace_root} or registered projects)")
 
     def _task_root(self, task_id: str) -> str:
         if task_id in ("", ".", "..") or task_id != os.path.basename(task_id):
@@ -87,10 +109,14 @@ class WorktreeManager:
         return "HEAD"
 
     def prepare(
-        self, task_id: str, repo_arg: str, branch_name: str = "", base_ref: str = ""
+        self, task_id: str, repo_arg: str, branch_name: str = "", base_ref: str = "", *, subdir: str = ""
     ) -> Tuple[str, str, str]:
         repo_path = self.resolve_repo(repo_arg)
         repo_name = os.path.basename(os.path.normpath(repo_path))
+        clean_sub = str(subdir or "").strip()
+        if clean_sub and (clean_sub in (".", "..") or clean_sub != os.path.basename(clean_sub)):
+            raise ValueError(f"Invalid worktree subdir: {subdir!r}")
+        dir_name = clean_sub or repo_name
         branch = (branch_name or f"feat/{task_id}-{time.strftime('%Y%m%d')}").strip()
         if branch.lower() in self.PROTECTED_BRANCHES:
             raise ValueError(
@@ -100,7 +126,7 @@ class WorktreeManager:
 
         task_root = self._task_root(task_id)
         os.makedirs(task_root, mode=0o700, exist_ok=True)
-        wt_path = os.path.join(task_root, repo_name)
+        wt_path = os.path.join(task_root, dir_name)
         if os.path.exists(os.path.join(wt_path, ".git")):
             def common_dir(path):
                 common = os.fsdecode(self._git(path, "rev-parse", "--git-common-dir").rstrip(b"\n"))

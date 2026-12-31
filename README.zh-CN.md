@@ -4,7 +4,7 @@
 
 > “给我一个支点，我就能撬动地球。”
 
-Fulcrum 是**三层分立的单工作站超级 Agent 工作台内核**：**Layer 1 通道与 0-Token 快速面**承载 Web、微信、飞书及自定义渠道的即时态势面板（`/board`、`/team`、`/done`）、`#N` 秒批与消息撤回急停；**Layer 2 多实例 `LeaderPool` + 同群公开滑窗**支持多主题/多渠道并发分片编排与物理隔离；**Layer 3 读写分级动态 `WorkerPool` + `TopicCoordinator` + `required_checks` 熔断 + L1/L2/L3 硬护栏**在总并发与写配额双闸门内按需拉起并验收本机多类编程 CLI（**Claude Code**、**OpenAI Codex**、**Google Gemini CLI** 或自定义 `AgentCliAdapter` 插件）。你只需交代目标、可用资料与保留决定的边界，助理即可自主分派、协调、验收并把结果送回原对话。
+Fulcrum 是**三层分立的单工作站超级 Agent 工作台内核**：**Layer 1 通道与 0-Token 快速面**承载 Web、微信、飞书及自定义渠道的即时态势面板（`/board`、`/team`、`/done`、`/projects`）、`#N` 秒批与消息撤回急停；**Layer 2 多实例 `LeaderPool` + 同群公开滑窗**支持多项目（`owner:project:<id>`）/多主题/多渠道并发分片编排与物理隔离；**Layer 3 读写分级动态 `WorkerPool` + 一等项目多仓隔离 + `TopicCoordinator` + `required_checks` 熔断 + L1/L2/L3 硬护栏**在总并发与写配额双闸门内按需拉起并验收本机多类编程 CLI（**Claude Code**、**OpenAI Codex**、**Google Gemini CLI** 或自定义 `AgentCliAdapter` 插件），跨多仓联合改码时默认自动为每个可写 Git 仓库建立独立隔离 Worktree。你只需交代目标、可用资料与保留决定的边界，助理即可自主分派、协调、验收并把结果送回原对话。
 
 例如，你可以说：“比较这三份供应商报价，周一前到货最重要，给我一段采购建议。下单前问我。”如果只有一家能按期到货，助理直接给出建议。如果按期到货会超出你的预算，它会列出差价和交期，请你取舍。你明确禁止的操作，助理必须停止。
 
@@ -125,6 +125,7 @@ CLI 按 `--config`、`FULCRUM_CONFIG`、已有的 `./config.json`、`~/.fulcrum/
 }
 ```
 
+- **`projects.<id>`**：一等项目与多工作区注册表，持久化在 `~/.fulcrum/config.json`（含 `name`、`description`、`notes`、`workspaces: [{path, label, primary, access: "read_write"|"read_only", default_branch}]`、`default_agent`、`default_checks`、`domains`）。全局主助理 `owner:main` 实时感知全量已注册项目，每个项目拥有独立并行的 `owner:project:<id>` 工作空间；单 Worker 跨 `project_id` + `linked_projects` 联合改码时，内核默认自动为每个可写 Git 仓库建立独立隔离 Worktree（绝不直接修改各仓库主干），并对 `read_only` 目录施加 L3 写拦截。
 - **`agents.<id>`**：配置内置（`claude`、`codex`、`gemini`）或自定义 CLI 适配器的启用状态、二进制路径、默认模型、托管网关协议及额外参数（`extra_args`）。
 - **`execution`**：控制 Layer 3 动态 `WorkerPool` 读写分级配额（`max_concurrent_workers`、`max_write_workers`）、默认引擎（`default_agent`）、空闲保温窗口（`idle_warm_sec`）、空闲自动释放（`auto_release`）、Detached 独立监督器（`detached_workers`）、双阈值看门狗（`worker_idle_timeout_sec` / `worker_max_wall_sec`）、可选多身份隔离开关（`multi_identity_enabled`，默认 `false`）、Layer 2 `LeaderPool` 并发与分片策略（`max_active_leaders`、`leader_idle_sec`、`leader_per_channel`）以及 `waterline` 上下文 Token 水位阈值。
 - **`profiles.<id>`**：可选的可复用角色预设（`agent`、`model`、`effort`、`permission_mode`、`role`、`workspace`、`system_prompt`、`system_prompt_file`、`gateway_id`）。内联 `system_prompt` 留空时读取 `system_prompt_file`，两者均留空则只使用内置内核规则；均支持 `{seat_name}` 与 `{task_id}` 占位符。
@@ -155,14 +156,15 @@ CLI 按 `--config`、`FULCRUM_CONFIG`、已有的 `./config.json`、`~/.fulcrum/
 | `python3 -m fulcrum doctor` | 检查本机配置、依赖与运行环境就绪状态。 |
 | `python3 -m fulcrum serve [--host 127.0.0.1] [--port 7788]` | 启动 Fulcrum 内核、Web 驾驶舱及已启用的消息渠道适配器。 |
 | `python3 -m fulcrum service install\|start\|stop\|restart\|status\|logs\|uninstall` | 管理开机自启的系统后台常驻服务（macOS `launchd` / Linux `systemd --user`，自动注入当前 `PATH` 与代理环境变量）。 |
-| `python3 -m fulcrum chat [-m <消息> \| <消息...> \| --prompt-file <path>] [--topic <slug>] [--channel <id>] [--seat <id>] [--attach \| --standalone] [--no-stream] [--history N] [--json]` | 交互式终端对话 REPL 或单次 CLI 提问（自动附着运行中的 `serve` HTTP+SSE 或离线拉起嵌入式单机内核，支持实时流式进度、0-Token 斜杠命令、`#N` 秒批与多 Leader 话题分片）。 |
+| `python3 -m fulcrum chat [-m <消息> \| <消息...> \| --prompt-file <path>] [--project <id>] [--topic <slug>] [--channel <id>] [--seat <id>] [--attach \| --standalone] [--no-stream] [--history N] [--json]` | 交互式终端对话 REPL 或单次 CLI 提问（自动附着运行中的 `serve` HTTP+SSE 或离线拉起嵌入式单机内核，支持 `/project` 与 `/topic` 分片切换、实时流式进度、0-Token 斜杠命令与 `#N` 秒批）。 |
+| `python3 -m fulcrum project list\|show\|add\|add-dir\|rm-dir\|rm ...` | 管理持久化在 `config.json` 中的一等项目与多工作区目录（支持单项目挂载多个 Git 仓库或只读参考目录）。 |
 | `python3 -m fulcrum status [--json]` | 查看动态池并发预算、已注册 Agent CLI、活跃动态实例、委托进度、网关与待决事项。 |
 | `python3 -m fulcrum board [--json]` / `team [--json]` / `done [--json]` | 查看三层工作台实时态势板（`/board`）、`Leader → Worker` 归属层级树（`/team`）与今日自主闭环台账（`/done`）。 |
 | `python3 -m fulcrum leaders list [--all] [--json]` / `leaders stop <leader_key> [--json]` | 查看 Layer 2 Leader 分片与池容量，停止非常驻分片或中止常驻分片活跃回合。 |
 | `python3 -m fulcrum agents list [--json]` | 列出所有已注册 `AgentCliAdapter` 适配器、二进制路径、网关协议与能力矩阵。 |
 | `python3 -m fulcrum agents probe [--agent <id>] [--timeout 15] [--json]` | 并发执行本机 Agent CLI 实时探活与登录态检查。 |
-| `python3 -m fulcrum worker spawn [--agent <id>] [--model <m>] [--effort <e>] [--profile <p>] [--role architect\|coding\|review\|research\|audit] [--mode\|--exec-mode auto\|read\|write] [--tier t0\|t1\|t2] [--cr-scope full\|incremental] [--domain ...] [--require-check <命令>] [--topic <key>] [--leader <leader_key>] [--worktree <策略>] [--repo <r>] [--branch <b>] [--keep-open] [--title <t>] (--prompt <p> \| --prompt-file <path>)` | 拉起动态 Worker CLI 实例，支持角色分层 Prompt、读写分级模式、分级治理、`required_checks`、`topic_key` 与归属 `caller_leader_key`（达到并发预算上限时自动排队）。 |
-| `python3 -m fulcrum worker list [--all] [--agent <id>] [--status <s>] [--json]` | 查看动态实例列表（含健康灯、已跑/静默秒数、当前工具与 `keep_open`）。 |
+| `python3 -m fulcrum worker spawn [--project <id>] [--link-project <id> ...] [--agent <id>] [--model <m>] [--effort <e>] [--profile <p>] [--role architect\|coding\|review\|research\|audit] [--mode\|--exec-mode auto\|read\|write] [--tier t0\|t1\|t2] [--cr-scope full\|incremental] [--domain ...] [--require-check <命令>] [--topic <key>] [--leader <leader_key>] [--worktree <策略>] [--repo <r>] [--branch <b>] [--keep-open] [--title <t>] (--prompt <p> \| --prompt-file <path>)` | 拉起动态 Worker CLI 实例，支持一等项目与跨项目多仓自动独立 Git Worktree 隔离、角色分层 Prompt、读写分级模式、分级治理、`required_checks`、`topic_key` 与归属 `caller_leader_key`（达到并发预算上限时自动排队）。 |
+| `python3 -m fulcrum worker list [--all] [--agent <id>] [--status <s>] [--project <id>] [--json]` | 查看动态实例列表（支持按主项目或关联项目 `--project` 筛选，含健康灯、已跑/静默秒数、当前工具与 `keep_open`）。 |
 | `python3 -m fulcrum worker read <instance_id> [--since N] [--json]` | 读取实例状态、生命体征、脱敏 `stderr_tail`、最近输出与统一 SQLite `after_id` 增量流式事件。 |
 | `python3 -m fulcrum worker watch <instance_id> [--interval 1.5] [--once] [--json]` | 终端实时滚动观测 Worker 的健康状态、已跑/静默秒数、工具/思考/指导流与 `stderr` 尾部。 |
 | `python3 -m fulcrum worker guide <instance_id> <指导> [--mode auto\|live_inject\|interrupt_resume\|followup] [--interrupt] [--json]` | 直接指导运行中或已暂停的 Worker（Claude 支持 0-Token 实时热注入；Codex/Claude 支持 `--interrupt` 打断并保留工作树续跑；非运行态原地续跑）。 |
@@ -217,6 +219,7 @@ python3 -m fulcrum worker release <instance_id>
 | `/board` | 0-Token 三层工作台实时态势板（Layer 1 队列、Layer 2 多 Leader 占用、Layer 3 总并发与写配额、待拍板 L2 与活跃 Topic；仅负责人可用）。 |
 | `/team` | 0-Token `Leader → Worker` 归属层级树（仅负责人可用）。 |
 | `/done` | 0-Token 今日自主闭环战果台账（已完成委托、Worker 任务、L1 自治记录与 L2 已决项；仅负责人可用）。 |
+| `/projects` | 0-Token 查看所有已注册项目、绑定目录、Git 分支与读写/只读权限（仅负责人可用）。 |
 | `/status` | 查看并发预算、已注册 Agent CLI、活跃动态实例、委托概览、已加载适配器、当前网关与待决事项数。 |
 | `/workers` | 查看并发预算占用（`active/max`、排队数）、已注册 Agent CLI 及活跃动态实例（`instance_id` / `agent_id` / `model` / `status` / `keep_open`）。 |
 | `/agents` / `/agents probe` | 查看已注册 Agent CLI 状态，或触发实时探活。 |
@@ -239,8 +242,9 @@ python3 -m fulcrum worker release <instance_id>
 
 ## Web 驾驶舱与核心 API
 
-本机 Web 驾驶舱（`http://127.0.0.1:7788`）内置 **7 个视图** 并通过 SSE（`/api/events`）实时推送状态：
+本机 Web 驾驶舱（`http://127.0.0.1:7788`）内置 **7 个全局视图** + Orca 风格左侧 **「📁 项目」** 栏与专属 **项目工作空间**，通过 SSE（`/api/events`）实时推送状态：
 
+0. **侧边栏「📁 项目」与专属项目工作空间（`project`）** — 点击 **`+`** 直接弹出本机系统文件夹选择器（macOS Finder / Linux `zenity`/`kdialog`，无桌面环境自动降级为可点击文件夹浏览器），选中任意目录即一键完成注册（零冗余表单）。进入项目空间后，点击目录芯片即可一键切换 `读写 / 只读`，内置 **💬 项目对话**（独占 `owner:project:<id>` 并行分片，不与全局 `owner:main` 排队互卡，且支持实时进度与原对话 L2 签批）、**🤖 本项目 Worker** 与 **🚀 向本项目派发**（支持勾选多个关联项目，单 Worker 自动为每个可写 Git 仓库建立独立隔离 Worktree）。
 1. **助理对话（`chat`）** — 与个人助理的默认对话入口，支持多 Leader 话题分片切换、0-Token 快捷命令、底部 Chief/Worker 实时进度条（一键跳转观测台）、Chief 一步直派 `dispatch`（Git 写任务自动隔离 Worktree + 0-Token 秒级交付）、原对话 L2 签批卡片与自然语言改配置。
 2. **执行记录（`goals`）** — 查看多批次委托、工单工作树与回并状态、按需阅读归档 `report.md`、实时流式日志及 L1 自治审计。
 3. **动态实例（`instances`）** — 三层超级工作台驾驶舱：顶部三层概览条（Layer 2 多 Leader 占用、Layer 3 总并发/写配额、待拍板 L2 `#N` 数量）、Leader 分片与 `Leader → Worker` 归属树卡片（含 Stop 控制与一键跳转观测台）、已注册 Agent CLI 引擎卡片与一键 **探活全部 CLI**、手动动态派发面板（支持角色分层 Prompt Dry-Run 预览），以及带健康灯与计时徽章的实时实例卡片。
@@ -253,6 +257,9 @@ python3 -m fulcrum worker release <instance_id>
 
 | 接口 | 用途 |
 | --- | --- |
+| `GET /api/projects[?inspect_git=1]` · `POST /api/projects` · `POST /api/projects/<id>` · `DELETE /api/projects/<id>` | 列出、一键注册（支持仅传 `path` 自动推导 ID/名称/Git 分支，或传入完整元数据）、更新或移除持久化在 `config.json` 中的一等项目；对 `external_readonly` 返回 `403`。 |
+| `POST\|DELETE /api/projects/<id>/workspaces` · `POST /api/projects/<id>/toggle-workspace` | 为项目追加/解绑关联目录，或一键切换单个工作区目录的 `read_write` ↔ `read_only` 权限；对 `external_readonly` 返回 `403`。 |
+| `POST /api/fs/pick-directory` · `GET /api/fs/browse[?path=...]` | 调起本机系统文件夹选择器（单飞防重入）或浏览非受保护本地目录用于一键建项目；对 `external_readonly` 返回 `403`。 |
 | `GET /api/leaders[?include_stopped=1]` | 列出所有 Layer 2 Leader 分片（`leader_key`、`scope`、`label`、`status`、`ctx_tokens`、`active_turns`、`is_resident`、`last_active_at`）及池容量（`active_count` / `max_active_leaders`）；对 `external_readonly` 返回 `403`。 |
 | `POST /api/leaders/<leader_key>/stop` · `POST /api/leaders/stop` | 安全停止指定非常驻 Leader 分片或中止常驻分片当前活跃回合（支持 URL 编码 `leader_key` 或 body 传入 `{"leader_key": "..."}`）；对 `external_readonly` 返回 `403`。 |
 | `GET /api/workbench/board` · `/team` · `/done` | 分别返回三层实时态势、`Leader → Worker` 归属树、今日自主闭环台账的结构化 JSON 与文本摘要；对 `external_readonly` 返回 `403`。 |

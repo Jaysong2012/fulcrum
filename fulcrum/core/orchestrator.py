@@ -36,6 +36,17 @@ from fulcrum.core.observer import (
     compute_worker_health,
     read_safe_stderr_tail,
 )
+from fulcrum.core.projects import (
+    collect_project_repo_lookup,
+    format_project_leader_charter_block,
+    format_projects_catalog_for_chief,
+    format_worker_project_block,
+    is_path_in_readonly_project,
+    is_path_within_projects,
+    normalize_project_id,
+    resolve_project_execution_plan,
+    validate_project_path,
+)
 from fulcrum.core.guardrails import (
     check_protected_file_path,
     collect_protected_paths,
@@ -148,7 +159,11 @@ class FulcrumKernel:
         self.store = StateStore(config.db_path)
         self._owner_lock = None
         self.gateway = GatewayManager(config, event_bus=self.event_bus)
-        self.worktrees = WorktreeManager(config.workspace_root, config.worktrees_root)
+        self.worktrees = WorktreeManager(
+            config.workspace_root,
+            config.worktrees_root,
+            project_roots=collect_project_repo_lookup(getattr(config, "projects", {}) or {}),
+        )
         self.decisions = DecisionCenter(self.store, self.event_bus, self._publish_outbound)
         self._custom_runtime = runtime is not None
         self.runtime: BaseAgentRuntime = runtime or create_runtime(config, self.gateway)
@@ -252,6 +267,7 @@ class FulcrumKernel:
         *,
         session_scope: str = "owner",
         topic_slug: str = "",
+        project_id: str = "",
         peer_id: str = "",
         is_group: bool = False,
         leader_key: str = "",
@@ -275,10 +291,19 @@ class FulcrumKernel:
                     is_resident=bool(stored.is_resident),
                     adapter=stored.adapter or adapter,
                     channel_id=stored.channel_id or channel_id,
+                    project_id=lk[len("owner:project:"):] if lk.startswith("owner:project:") else "",
                 )
                 return self._register_leader_route(rebuilt)
             if lk == "owner:main":
                 route = resolve_leader_route(adapter or "web", "web:chief", session_scope="owner")
+                return self._register_leader_route(route)
+            if lk.startswith("owner:project:"):
+                route = resolve_leader_route(
+                    adapter or "web",
+                    channel_id,
+                    session_scope="owner",
+                    project_id=lk[len("owner:project:"):],
+                )
                 return self._register_leader_route(route)
             if lk.startswith("owner:topic:"):
                 route = resolve_leader_route(
@@ -295,6 +320,7 @@ class FulcrumKernel:
             channel_id,
             session_scope=session_scope,
             topic_slug=topic_slug,
+            project_id=project_id,
             peer_id=peer_id,
             leader_per_channel=leader_per_channel,
             is_group=is_group,
@@ -855,10 +881,13 @@ class FulcrumKernel:
             and s.seat_id != self.config.chief.id
             and (s.trigger_message_id or s.callback_chief)
         ][:5]
-        if not goals and not pending and not waves and not recent_workers:
+        projects_catalog = format_projects_catalog_for_chief(getattr(self.config, "projects", {}) or {})
+        if not goals and not pending and not waves and not recent_workers and not projects_catalog:
             raw = "\n\nLive Kernel State Snapshot: no goals or pending decisions."
         else:
             lines = ["\n\nLive Kernel State Snapshot (use when owner asks about progress):"]
+            if projects_catalog:
+                lines.append(projects_catalog)
             for g in goals:
                 done_n = sum(1 for t in g.get("tasks", []) if t.get("status") == "done")
                 total_n = len(g.get("tasks", []))
@@ -991,8 +1020,8 @@ class FulcrumKernel:
                     "When the owner asks to dispatch a single self-contained coding, review, research, or audit worker "
                     "(especially when specifying claude/codex, a target folder/repo, or a direct task), skip Goal planning "
                     "and return ONLY this standalone JSON object as your entire final reply (no surrounding prose): "
-                    '{"action":"dispatch","agent":"claude|codex","worker_role":"coding|review|architect|research|audit","workspace":"optional path","repo":"optional git repo path","title":"short title","prompt":"complete actionable work order"}. '
-                    "(The kernel automatically isolates Git write tasks in a fresh worktree; never emit shell required_checks here.) "
+                    '{"action":"dispatch","project":"optional registered project_id","linked_projects":["optional additional project_ids"],"agent":"claude|codex","worker_role":"coding|review|architect|research|audit","workspace":"optional path","repo":"optional git repo path","title":"short title","prompt":"complete actionable work order"}. '
+                    "(When `project` or `linked_projects` are set, the kernel automatically mounts all project workspaces and isolates every writable Git repo in its own worktree; never emit shell required_checks here.) "
                     "For complex multi-stage projects, multi-repo orchestration, or goals requiring staged decisions/integration, "
                     'return exactly {"action":"delegate"} as your entire final reply. The kernel starts a durable goal with the '
                     "owner's original message and scope. Do not invoke the Fulcrum CLI or HTTP API.")
@@ -1029,6 +1058,16 @@ class FulcrumKernel:
 
         meta = msg.metadata if isinstance(msg.metadata, dict) else {}
         topic_slug = str(meta.get("topic_slug") or "").strip()
+        raw_proj = str(meta.get("project_id") or "").strip() if is_owner_scope else ""
+        project_id = ""
+        if raw_proj:
+            try:
+                norm_pid = normalize_project_id(raw_proj)
+                proj_obj = (getattr(self.config, "projects", {}) or {}).get(norm_pid)
+                if proj_obj is not None and proj_obj.enabled:
+                    project_id = norm_pid
+            except ValueError:
+                project_id = ""
         is_group = bool(meta.get("is_group", False)) or str(msg.channel_id or "").strip().lower().startswith(("group:", "room:"))
         is_public = bool(meta.get("is_public", False))
         peer_id = str(meta.get("peer_id") or msg.sender_id or "").strip() if not is_owner_scope else ""
@@ -1037,6 +1076,7 @@ class FulcrumKernel:
             msg.channel_id,
             session_scope=eff_scope,
             topic_slug=topic_slug,
+            project_id=project_id,
             peer_id=peer_id,
             is_group=is_group,
         )
@@ -1055,6 +1095,7 @@ class FulcrumKernel:
                     reply_to=msg.message_id, owner_request=text if seat.is_chief and is_owner_scope else "",
                     conversational=True, callback_chief=False, pending_id=msg.message_id,
                     session_scope=eff_scope, leader_key=route.leader_key, topic_slug=route.topic_slug,
+                    project_id=project_id,
                     is_group=is_group, peer_id=route.peer_id, trigger_message_id=msg.message_id)
         is_slash = text.startswith("/")
         is_shorthand_decision = bool(_commands._SHORTHAND_DECISION_RE.match(text))
@@ -1337,7 +1378,33 @@ class FulcrumKernel:
         ws = os.path.abspath(os.path.expanduser(workspace)) if workspace else (
             self.config.workspace_for(seat) if seat else self.config.workspace_root
         )
-        return WorktreeManager(ws, self.config.worktrees_root)
+        return WorktreeManager(
+            ws,
+            self.config.worktrees_root,
+            project_roots=collect_project_repo_lookup(getattr(self.config, "projects", {}) or {}),
+        )
+
+    def list_projects(self, *, inspect_git: bool = True, session_scope: str = "owner") -> List[Dict[str, Any]]:
+        """Returns registered projects with live Git status and active worker counts (owner-only)."""
+        if normalize_session_scope(session_scope) == "external_readonly":
+            raise PermissionError("external_readonly session cannot list private projects")
+        projects = getattr(self.config, "projects", {}) or {}
+        with self._dispatch_lock:
+            active_recs = list(self._active_worker_tasks.values())
+        active_by_proj: Dict[str, int] = collections.defaultdict(int)
+        for rec in active_recs:
+            if rec.project_id:
+                active_by_proj[rec.project_id] += 1
+            for lp in (rec.linked_projects or []):
+                if lp and lp != rec.project_id:
+                    active_by_proj[lp] += 1
+        out: List[Dict[str, Any]] = []
+        for pid, proj in projects.items():
+            item = proj.to_api_dict(inspect_git=inspect_git)
+            item["active_workers"] = active_by_proj.get(pid, 0)
+            item["leader_key"] = f"owner:project:{pid}"
+            out.append(item)
+        return out
 
     def resolve_dynamic_target(
         self,
@@ -1670,6 +1737,8 @@ class FulcrumKernel:
             base_ref=spec.base_ref,
             prior_review_summary=spec.prior_review_summary,
             verification_evidence=spec.verification_evidence,
+            project_id=spec.project_id,
+            linked_projects=spec.linked_projects,
             allow_zero_static_workers=allow_zero_static_workers,
         )
 
@@ -1713,6 +1782,8 @@ class FulcrumKernel:
         base_ref: str = "",
         prior_review_summary: str = "",
         verification_evidence: str = "",
+        project_id: str = "",
+        linked_projects: Optional[Sequence[str]] = None,
     ) -> Dict[str, Any]:
         """Orca-aligned dynamic worker dispatch backed by `WorkerPool` and `max_concurrent_workers`."""
         return self.dispatch_worker_task(
@@ -1754,6 +1825,8 @@ class FulcrumKernel:
             base_ref=base_ref,
             prior_review_summary=prior_review_summary,
             verification_evidence=verification_evidence,
+            project_id=project_id,
+            linked_projects=linked_projects,
             allow_zero_static_workers=True,
         )
 
@@ -1798,12 +1871,18 @@ class FulcrumKernel:
         base_ref: str = "",
         prior_review_summary: str = "",
         verification_evidence: str = "",
+        project_id: str = "",
+        linked_projects: Optional[Sequence[str]] = None,
         allow_zero_static_workers: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """Dispatches an isolated non-conversational worker task, queuing smoothly at concurrency budget."""
         eff_scope = normalize_session_scope(session_scope)
         if eff_scope == "external_readonly" and not self.is_multi_identity_enabled():
             return {"ok": False, "error": "multi_identity_disabled", "session_scope": eff_scope}
+        raw_proj_id = str(project_id or "").strip()
+        raw_linked = [str(p).strip() for p in (linked_projects or ()) if str(p).strip()]
+        if eff_scope == "external_readonly" and (raw_proj_id or raw_linked):
+            return {"ok": False, "error": "readonly_scope_forbidden", "session_scope": eff_scope}
         clean_topic_key = str(topic_key or "").strip()
         raw_topic_mode = str(topic_mode or "").strip().lower()
         if raw_topic_mode and raw_topic_mode not in ("read", "write"):
@@ -1815,6 +1894,49 @@ class FulcrumKernel:
             raw_topic_mode == "write" or exclusive_write or clean_exec_mode == "write"
         ):
             return {"ok": False, "error": "readonly_scope_cannot_write", "session_scope": eff_scope}
+
+        # Resolve first-class Project & linked multi-workspace execution plan (accounting for profile role/mode!)
+        prof_obj = (getattr(self.config, "profiles", None) or {}).get(profile) if profile else None
+        eff_role_for_plan = str(worker_role or (prof_obj.worker_role if prof_obj else "") or "").strip().lower()
+        eff_exec_for_plan = str(clean_exec_mode or (prof_obj.exec_mode if prof_obj else "") or "").strip().lower()
+        eff_perm_for_plan = str(permission_mode or (prof_obj.permission_mode if prof_obj else "") or "").strip().lower()
+        eff_is_write_intent = not (
+            eff_scope == "external_readonly"
+            or eff_exec_for_plan == "read"
+            or eff_role_for_plan in READONLY_ROLES
+            or eff_perm_for_plan == "read_only"
+        )
+        proj_plan: Optional[Dict[str, Any]] = None
+        if raw_proj_id or raw_linked:
+            try:
+                proj_plan = resolve_project_execution_plan(
+                    getattr(self.config, "projects", {}) or {},
+                    project_id=raw_proj_id,
+                    linked_projects=raw_linked,
+                    is_write_task=eff_is_write_intent,
+                    data_dir=self.config.data_dir,
+                    protected_paths=collect_protected_paths(self.config),
+                )
+            except (KeyError, ValueError) as exc:
+                return {"ok": False, "error": str(exc)}
+            if proj_plan.get("all_readonly"):
+                return {
+                    "ok": False,
+                    "error": "project_readonly",
+                    "project_id": proj_plan["project_id"],
+                    "message": f"项目 `{proj_plan['project_id']}` 仅配置了只读工作区，禁止写模式派发；请切换为 read 只读模式。",
+                }
+            if not agent and proj_plan.get("default_agent"):
+                agent = proj_plan["default_agent"]
+            if not workspace and proj_plan.get("primary_path"):
+                workspace = proj_plan["primary_path"]
+            if proj_plan.get("domains"):
+                domains = list(dict.fromkeys([*proj_plan["domains"], *(domains or [])]))
+            if (required_checks is None or (isinstance(required_checks, (list, tuple)) and len(required_checks) == 0)) and eff_is_write_intent and proj_plan.get("default_checks"):
+                required_checks = list(proj_plan["default_checks"])
+            if not caller_leader_key and proj_plan.get("project_id"):
+                caller_leader_key = f"owner:project:{proj_plan['project_id']}"
+
         clean_checks = [] if eff_scope == "external_readonly" else normalize_required_checks(required_checks)
         eff_check_timeout = max(0.05, float(check_timeout_sec or DEFAULT_CHECK_TIMEOUT_SEC))
         raw_caller_lk = str(caller_leader_key or "").strip()
@@ -2062,6 +2184,8 @@ class FulcrumKernel:
                         domains=list(spec["domains"]),
                         workspace=spec["workspace"] or self.config.workspace_root,
                         required_checks=list(clean_checks),
+                        project_id=(proj_plan["project_id"] if proj_plan else ""),
+                        linked_projects=(list(proj_plan["linked_projects"]) if proj_plan else []),
                         created_at=now,
                         updated_at=now,
                     )
@@ -2092,6 +2216,7 @@ class FulcrumKernel:
                             "seat_qkey": seat_qkey,
                             "required_checks": clean_checks,
                             "check_timeout_sec": eff_check_timeout,
+                            "project_plan": proj_plan,
                         }
                         self._pending_dispatches.append(entry)
                         registered = True
@@ -2165,6 +2290,7 @@ class FulcrumKernel:
             workspace_explicit=bool(workspace),
             required_checks=clean_checks,
             check_timeout_sec=eff_check_timeout,
+            project_plan=proj_plan,
         )
 
     def _launch_dispatched_task(
@@ -2180,6 +2306,7 @@ class FulcrumKernel:
         workspace_explicit: bool = False,
         required_checks: Optional[List[str]] = None,
         check_timeout_sec: float = DEFAULT_CHECK_TIMEOUT_SEC,
+        project_plan: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         work_dir = spec["workspace"]
         wt_strategy = normalize_worktree_strategy(worktree, has_repo=bool(repo))
@@ -2188,7 +2315,102 @@ class FulcrumKernel:
             or rec.worker_role in READONLY_ROLES
             or normalize_session_scope(rec.session_scope) == "external_readonly"
         )
-        if wt_strategy == "existing_path":
+        extra_dirs: List[str] = []
+        writable_extra_dirs: List[str] = []
+
+        # Multi-repo Project isolation: prepare an isolated Worktree for EVERY writable Git repo across linked projects!
+        if project_plan and project_plan.get("project_id"):
+            for rdir, _lbl in project_plan.get("readonly_dirs") or []:
+                if rdir and os.path.isdir(rdir) and rdir not in extra_dirs:
+                    extra_dirs.append(rdir)
+            if not is_readonly_plan and wt_strategy != "existing_path":
+                git_repos = list(project_plan.get("writable_git_repos") or [])
+                if repo:
+                    try:
+                        resolved_explicit = os.path.realpath(self.worktrees_for(seat, work_dir).resolve_repo(repo))
+                    except Exception:
+                        resolved_explicit = ""
+                    if resolved_explicit:
+                        if is_path_in_readonly_project(resolved_explicit, getattr(self.config, "projects", {}) or {}):
+                            err_msg = f"Repository `{repo}` belongs to a read-only project workspace and cannot be written."
+                            self.abort_reserved_goal_turn(seat.id, rec, err_msg)
+                            raise PermissionError(err_msg)
+                        if not any(os.path.realpath(g[0]) == resolved_explicit for g in git_repos):
+                            git_repos.insert(0, (resolved_explicit, "", os.path.basename(resolved_explicit)))
+                if git_repos:
+                    wt_map: Dict[str, Dict[str, str]] = {}
+                    wt_mgr = self.worktrees_for(seat, work_dir)
+                    try:
+                        with self._worktree_lock:
+                            wt_paths: List[str] = []
+                            for idx, (g_root, g_base_ref, _g_lbl) in enumerate(git_repos):
+                                base_name = os.path.basename(os.path.normpath(g_root))
+                                key_name = base_name if base_name not in wt_map else f"{base_name}-{idx}"
+                                rpath, wt_path, br = wt_mgr.prepare(
+                                    rec.task_id, g_root, branch, base_ref=g_base_ref, subdir=key_name
+                                )
+                                wt_map[key_name] = {"repo_path": rpath, "worktree_path": wt_path, "branch": br}
+                                wt_paths.append(wt_path)
+                            with self._dispatch_lock:
+                                if not self.is_session_active(rec):
+                                    if wt_map:
+                                        wt_mgr.cleanup(rec.task_id, wt_map, force=True)
+                                    return {"ok": False, "error": "session_cancelled", "task_id": rec.task_id}
+                                rec.worktrees = wt_map
+                                work_dir = wt_paths[0]
+                                rec.workspace = work_dir
+                                self.store.upsert_session(rec)
+                            for extra_wt in wt_paths[1:]:
+                                if extra_wt not in writable_extra_dirs:
+                                    writable_extra_dirs.append(extra_wt)
+                    except Exception as exc:
+                        if wt_map:
+                            try:
+                                wt_mgr.cleanup(rec.task_id, wt_map, force=True)
+                            except Exception:
+                                pass
+                        self.abort_reserved_goal_turn(seat.id, rec, str(exc))
+                        raise
+                for pdir, _lbl in project_plan.get("writable_plain_dirs") or []:
+                    if pdir and os.path.isdir(pdir):
+                        if not rec.worktrees and not git_repos and os.path.realpath(pdir) == os.path.realpath(work_dir):
+                            continue
+                        if pdir not in writable_extra_dirs and os.path.realpath(pdir) != os.path.realpath(work_dir):
+                            writable_extra_dirs.append(pdir)
+            elif is_readonly_plan:
+                # Read-only project task: inspect primary_path directly and expose ALL other project dirs read-only
+                if project_plan.get("primary_path") and os.path.isdir(project_plan["primary_path"]):
+                    work_dir = project_plan["primary_path"]
+                ro_candidates = [
+                    *(d for d, _ in (project_plan.get("readonly_dirs") or [])),
+                    *(d for d, _ in (project_plan.get("writable_plain_dirs") or [])),
+                    *(g[0] for g in (project_plan.get("writable_git_repos") or [])),
+                ]
+                for rdir in ro_candidates:
+                    if rdir and os.path.isdir(rdir) and os.path.realpath(rdir) != os.path.realpath(work_dir):
+                        if rdir not in extra_dirs:
+                            extra_dirs.append(rdir)
+                with self._dispatch_lock:
+                    if self.is_session_active(rec):
+                        rec.workspace = work_dir
+                        self.store.upsert_session(rec)
+            else:
+                # Explicit `existing_path` write task on project: preserve writable dirs in writable_extra_dirs
+                if project_plan.get("primary_path") and os.path.isdir(project_plan["primary_path"]) and not workspace_explicit:
+                    work_dir = project_plan["primary_path"]
+                w_candidates = [
+                    *(g[0] for g in (project_plan.get("writable_git_repos") or [])),
+                    *(d for d, _ in (project_plan.get("writable_plain_dirs") or [])),
+                ]
+                for wdir in w_candidates:
+                    if wdir and os.path.isdir(wdir) and os.path.realpath(wdir) != os.path.realpath(work_dir):
+                        if wdir not in writable_extra_dirs:
+                            writable_extra_dirs.append(wdir)
+                with self._dispatch_lock:
+                    if self.is_session_active(rec):
+                        rec.workspace = work_dir
+                        self.store.upsert_session(rec)
+        elif wt_strategy == "existing_path":
             if repo and not workspace_explicit:
                 expanded_repo = os.path.abspath(os.path.expanduser(repo))
                 if os.path.isdir(expanded_repo):
@@ -2226,6 +2448,10 @@ class FulcrumKernel:
                     self.store.upsert_session(rec)
 
         eff_prompt = prompt
+        if project_plan and project_plan.get("project_id"):
+            proj_block = format_worker_project_block(project_plan, worktrees=rec.worktrees)
+            if proj_block:
+                eff_prompt = f"{proj_block}\n\n{eff_prompt}"
         checks_block = format_required_checks_prompt_block(spec.get("required_checks"))
         if checks_block:
             eff_prompt = f"{eff_prompt}{checks_block}"
@@ -2283,6 +2509,8 @@ class FulcrumKernel:
             required_checks=required_checks,
             check_timeout_sec=check_timeout_sec,
             role_ctx=role_ctx,
+            extra_dirs=extra_dirs,
+            writable_extra_dirs=writable_extra_dirs,
         )
 
     def _drain_pending_dispatches(self) -> None:
@@ -2351,6 +2579,7 @@ class FulcrumKernel:
                 workspace_explicit=bool(entry.get("workspace_explicit", False)),
                 required_checks=entry.get("required_checks") or [],
                 check_timeout_sec=float(entry.get("check_timeout_sec") or DEFAULT_CHECK_TIMEOUT_SEC),
+                project_plan=entry.get("project_plan"),
             )
         except Exception as exc:
             self.abort_reserved_goal_turn(entry["seat"].id, entry["session"], str(exc))
@@ -2373,6 +2602,7 @@ class FulcrumKernel:
         leader_key: str = "",
         leader_route: Optional[LeaderRoute] = None,
         topic_slug: str = "",
+        project_id: str = "",
         is_group: bool = False,
         peer_id: str = "",
         trigger_message_id: str = "",
@@ -2386,12 +2616,16 @@ class FulcrumKernel:
         ch = channel_id or f"seat:{seat.id}"
         eff_route: Optional[LeaderRoute] = None
         eff_leader_key = str(leader_key or "").strip()
+        eff_project_id = str(project_id or "").strip() if eff_scope == "owner" else ""
+        if not eff_project_id and eff_leader_key.startswith("owner:project:"):
+            eff_project_id = eff_leader_key[len("owner:project:"):]
         if seat.is_chief and conversational:
             eff_route = self._resolve_leader_route(
                 source_adapter,
                 ch,
                 session_scope=eff_scope,
                 topic_slug=topic_slug,
+                project_id=eff_project_id,
                 peer_id=peer_id,
                 is_group=is_group,
                 leader_key=eff_leader_key,
@@ -2439,6 +2673,7 @@ class FulcrumKernel:
                     "session_scope": eff_scope,
                     "leader_key": eff_leader_key,
                     "topic_slug": topic_slug,
+                    "project_id": eff_project_id,
                     "is_group": bool(is_group),
                     "peer_id": peer_id,
                     "trigger_message_id": eff_trigger_mid,
@@ -2499,12 +2734,29 @@ class FulcrumKernel:
             session.session_scope = eff_scope
             if eff_leader_key:
                 session.leader_key = eff_leader_key
+            if eff_project_id:
+                session.project_id = eff_project_id
             if eff_trigger_mid:
                 session.trigger_message_id = eff_trigger_mid
             session.status = "running"
             session.source_adapter = source_adapter
             session.channel_id = ch
             session.callback_chief = callback_chief or session.callback_chief
+            eff_work_dir = paths[0]
+            leader_extra_dirs: List[str] = []
+            if eff_project_id:
+                proj_obj = (getattr(self.config, "projects", {}) or {}).get(eff_project_id)
+                if proj_obj and proj_obj.enabled:
+                    if proj_obj.primary_workspace:
+                        p_ws = proj_obj.primary_workspace.resolved_path
+                        if os.path.isdir(p_ws):
+                            eff_work_dir = p_ws
+                    for ws_item in proj_obj.workspaces:
+                        wp = ws_item.resolved_path
+                        if wp and os.path.isdir(wp) and os.path.realpath(wp) != os.path.realpath(eff_work_dir):
+                            if wp not in leader_extra_dirs:
+                                leader_extra_dirs.append(wp)
+            session.workspace = eff_work_dir
             session.last_step = f"Processing: {prompt[:60]}"
             session.updated_at = time.time()
             self.store.upsert_session(session, continuation_id=continuation_id, pending_chat=pending_id)
@@ -2517,7 +2769,7 @@ class FulcrumKernel:
             memo_text = self._run_hot_handoff_rollover(
                 seat=seat,
                 prev_session=prev_rec,
-                work_dir=paths[0],
+                work_dir=eff_work_dir,
                 source_adapter=source_adapter,
                 channel_id=ch,
                 scope_key=scope_key,
@@ -2537,10 +2789,11 @@ class FulcrumKernel:
             seat,
             session,
             final_prompt,
-            work_dir=paths[0],
+            work_dir=eff_work_dir,
             reply_to=reply_to,
             owner_request=owner_request,
             leader_route=eff_route,
+            extra_dirs=leader_extra_dirs,
         )
 
     def evaluate_session_waterline(
@@ -2826,7 +3079,10 @@ class FulcrumKernel:
             # 3. Within sticky window: check hot_compact or legacy explicit runtime limits
             elif idle_sec <= sticky_window:
                 run_dir = os.path.join(self.config.tasks_dir, rec.task_id)
-                cwd = next((w["worktree_path"] for w in rec.worktrees.values()), self.config.workspace_for(seat))
+                cwd = next(
+                    (w["worktree_path"] for w in rec.worktrees.values()),
+                    rec.workspace or self.config.workspace_for(seat),
+                )
                 sz_mb = max(claude_session_size_mb(path, rec.session_id) for path in (cwd, run_dir))
 
                 # Honor explicit lower legacy runtime.max_turns / runtime.max_session_mb overrides
@@ -3067,53 +3323,30 @@ class FulcrumKernel:
                 return False
         return False
 
-    def _validate_chat_dispatch_path(self, raw_path: str, owner_request: str) -> str:
-        """Validates LLM-supplied workspace/repo paths against protected paths & workspace boundaries."""
+    def _validate_chat_dispatch_path(self, raw_path: str, owner_request: str, *, require_writable: bool = False) -> str:
+        """Validates LLM-supplied workspace/repo paths against protected paths, ancestor dirs & workspace boundaries."""
         cleaned = str(raw_path or "").strip()
         if not cleaned:
             return ""
-        expanded = os.path.abspath(os.path.expanduser(cleaned))
-        real_p = os.path.realpath(expanded)
-        home_real = os.path.realpath(os.path.expanduser("~"))
-        forbidden_roots = {
-            "/",
-            home_real,
-            os.path.realpath(self.config.data_dir),
-            os.path.realpath(os.path.expanduser("~/.fulcrum")),
-            os.path.realpath(os.path.expanduser("~/.ssh")),
-            os.path.realpath(os.path.expanduser("~/.aws")),
-            os.path.realpath(os.path.expanduser("~/.gnupg")),
-            os.path.realpath(os.path.expanduser("~/.claude")),
-            os.path.realpath(os.path.expanduser("~/.codex")),
-            "/etc",
-            "/var",
-            "/usr",
-            "/System",
-            "/private/etc",
-        }
-        for bad in forbidden_roots:
-            if not bad:
-                continue
-            if bad in ("/", home_real):
-                if real_p == bad:
-                    raise ValueError(f"安全策略禁止将工作目录设为系统根目录或主目录：{cleaned}")
-            else:
-                try:
-                    if os.path.commonpath([bad, real_p]) == bad:
-                        raise ValueError(f"安全策略禁止访问受保护路径：{cleaned}")
-                except ValueError:
-                    pass
-        hit = check_protected_file_path(real_p, collect_protected_paths(self.config))
-        if hit:
-            raise ValueError(f"安全策略拦截受保护路径（{hit[0]}）：{cleaned}")
+        validated = validate_project_path(
+            cleaned,
+            data_dir=self.config.data_dir,
+            protected_paths=collect_protected_paths(self.config),
+            require_exists=False,
+        )
+        real_p = os.path.realpath(validated)
+        projects = getattr(self.config, "projects", {}) or {}
+        if require_writable and is_path_in_readonly_project(real_p, projects):
+            raise ValueError(f"安全策略禁止写任务修改只读项目目录：{cleaned}")
 
         ws_root = os.path.realpath(self.config.workspace_root)
         try:
             in_ws = os.path.commonpath([ws_root, real_p]) == ws_root
         except ValueError:
             in_ws = False
+        if not in_ws and is_path_within_projects(real_p, projects, require_writable=require_writable):
+            in_ws = True
         if not in_ws:
-            # Allow an out-of-workspace path ONLY if the owner explicitly wrote that path in their message.
             explicit_match = False
             for tok in re.findall(r"(?:~/|/)[^\s`'\"，。,;；)）]+", owner_request or ""):
                 try:
@@ -3161,6 +3394,8 @@ class FulcrumKernel:
         required_checks: Optional[List[str]] = None,
         check_timeout_sec: float = DEFAULT_CHECK_TIMEOUT_SEC,
         role_ctx: Optional[Dict[str, Any]] = None,
+        extra_dirs: Optional[List[str]] = None,
+        writable_extra_dirs: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         last_checkpoint = 0.0
         clean_checks = normalize_required_checks(required_checks)
@@ -3491,7 +3726,7 @@ class FulcrumKernel:
                         with self._dispatch_lock:
                             if self._closing or not self.is_session_active(done_session):
                                 return
-                        self.runtime.submit(
+                        repair_kwargs: Dict[str, Any] = dict(
                             seat=runtime_ctx["exec_seat"],
                             session=done_session,
                             prompt=repair_prompt,
@@ -3500,6 +3735,11 @@ class FulcrumKernel:
                             on_event=_on_event,
                             on_complete=_on_complete,
                         )
+                        if extra_dirs:
+                            repair_kwargs["extra_dirs"] = list(extra_dirs)
+                        if writable_extra_dirs:
+                            repair_kwargs["writable_extra_dirs"] = list(writable_extra_dirs)
+                        self.runtime.submit(**repair_kwargs)
                     return
 
                 if bool(getattr(self.config.execution, "check_fail_auto_l2", True)):
@@ -3569,21 +3809,24 @@ class FulcrumKernel:
                 d_role = str(action.get("worker_role") or action.get("role") or "").strip()
                 d_exec = str(action.get("exec_mode") or "").strip()
                 d_tier = str(action.get("tier") or "").strip()
+                d_project = str(action.get("project") or action.get("project_id") or done_session.project_id or "").strip()
+                raw_lp = action.get("linked_projects")
+                d_linked = [str(p).strip() for p in raw_lp if str(p).strip()] if isinstance(raw_lp, list) else []
+                eff_is_read = d_exec.lower() in ("read", "readonly", "read_only") or d_role.lower() in READONLY_ROLES
                 raw_ws = str(action.get("workspace") or "").strip()
                 raw_repo = str(action.get("repo") or "").strip()
-                d_ws = self._validate_chat_dispatch_path(raw_ws, owner_request) if raw_ws else ""
-                d_repo = self._validate_chat_dispatch_path(raw_repo, owner_request) if raw_repo else ""
+                d_ws = self._validate_chat_dispatch_path(raw_ws, owner_request, require_writable=not eff_is_read) if raw_ws else ""
+                d_repo = self._validate_chat_dispatch_path(raw_repo, owner_request, require_writable=not eff_is_read) if raw_repo else ""
                 # Security boundary: NEVER accept arbitrary shell required_checks from LLM JSON; allow built-in read-only @presets only.
                 d_checks_raw = action.get("required_checks")
                 d_checks = (
                     [str(c).strip() for c in d_checks_raw if isinstance(c, str) and str(c).strip().startswith("@")]
-                    if isinstance(d_checks_raw, list)
-                    else []
+                    if isinstance(d_checks_raw, list) and d_checks_raw
+                    else None
                 )
                 # Git worktree isolation invariant: any write task targeting a Git repo MUST run in an isolated `new_child` worktree.
-                eff_is_read = d_exec.lower() in ("read", "readonly", "read_only") or d_role.lower() in READONLY_ROLES
                 d_wt = ""
-                if not eff_is_read:
+                if not eff_is_read and not d_project:
                     git_top = self._detect_git_toplevel(d_repo or d_ws)
                     if git_top:
                         d_repo = git_top
@@ -3599,6 +3842,8 @@ class FulcrumKernel:
                     repo=d_repo,
                     worktree=d_wt,
                     required_checks=d_checks,
+                    project_id=d_project,
+                    linked_projects=d_linked,
                     source_adapter=done_session.source_adapter,
                     channel_id=done_session.channel_id,
                     callback_chief=False,
@@ -3607,14 +3852,15 @@ class FulcrumKernel:
                     session_scope=eff_scope,
                 )
                 if not res.get("ok"):
-                    raise ValueError(str(res.get("error") or "dispatch failed"))
+                    raise ValueError(str(res.get("message") or res.get("error") or "dispatch failed"))
                 iid = res.get("instance_id") or res.get("task_id") or ""
                 ag = res.get("agent_id") or d_agent or self.config.execution.default_agent
                 mode_note = "（当前并发已满，已进入队列等待启动）" if res.get("mode") == "queued" else "（已启动执行）"
-                wt_note = " · 隔离 Git Worktree" if d_wt == "new_child" else ""
+                proj_lbl = f" · 📁 {d_project}" if d_project else ""
+                wt_note = " · 隔离 Git Worktree" if (not eff_is_read and (d_wt == "new_child" or d_project)) else ""
                 metadata["dispatched_instance_id"] = iid
                 return (
-                    f"🚀 已直派 Worker **`{iid}`**（`{ag}` · {d_title}{wt_note}）{mode_note}\n"
+                    f"🚀 已直派 Worker **`{iid}`**（`{ag}`{proj_lbl} · {d_title}{wt_note}）{mode_note}\n"
                     f"- 可切到左侧 **「👁️ Worker 观测台」** 实时查看步骤并直接指导，完成后我会第一时间在这里向你汇报。"
                 )
             if action and action["action"] in ("note_goal", "answer_decision"):
@@ -3899,6 +4145,10 @@ class FulcrumKernel:
                     self._config_fingerprints[session.session_id] = cfg_fp
                     if int(session.turn_count or 0) == 0 or prev_cfg_fp != cfg_fp:
                         prompt += "\nCurrent configuration (reference data): " + cfg_json
+                if session.project_id and eff_scope == "owner":
+                    p_obj = (getattr(self.config, "projects", {}) or {}).get(session.project_id)
+                    if p_obj and p_obj.enabled:
+                        sys_prompt += format_project_leader_charter_block(p_obj)
             with self._launch_locks[session.execution_slot]:
                 with self._dispatch_lock:
                     if self._worktree_being_removed(work_dir):
@@ -3912,7 +4162,7 @@ class FulcrumKernel:
                     self._release_active_leader(session.task_id, session)
                     return {"ok": False, "error": "session_cancelled", "task_id": session.task_id}
                 try:
-                    mode = self.runtime.submit(
+                    submit_kwargs: Dict[str, Any] = dict(
                         seat=exec_seat,
                         session=session,
                         prompt=prompt,
@@ -3921,6 +4171,11 @@ class FulcrumKernel:
                         on_event=_on_event,
                         on_complete=_on_complete,
                     )
+                    if extra_dirs:
+                        submit_kwargs["extra_dirs"] = list(extra_dirs)
+                    if writable_extra_dirs:
+                        submit_kwargs["writable_extra_dirs"] = list(writable_extra_dirs)
+                    mode = self.runtime.submit(**submit_kwargs)
                 finally:
                     if transient_chief_effort:
                         session.effort = ""
@@ -3958,6 +4213,8 @@ class FulcrumKernel:
             "max_cr_rounds": session.max_cr_rounds,
             "cr_scope": session.cr_scope,
             "domains": list(session.domains),
+            "project_id": session.project_id,
+            "linked_projects": list(session.linked_projects or []),
         }
 
     # ── Seat & Dynamic Instance Controls & Snapshots ──────────────────────────
@@ -4784,6 +5041,8 @@ class FulcrumKernel:
                 "max_cr_rounds": rec.max_cr_rounds,
                 "cr_scope": rec.cr_scope,
                 "domains": list(rec.domains),
+                "project_id": rec.project_id,
+                "linked_projects": list(rec.linked_projects or []),
                 "cr_verdict": rec.cr_verdict,
                 "architect_status": rec.architect_status,
                 "status": status,
@@ -4827,6 +5086,8 @@ class FulcrumKernel:
                 "last_result": pool_inst.last_result,
                 "last_error": pool_inst.last_error,
                 "gateway_slot": pool_inst.gateway_slot,
+                "project_id": "",
+                "linked_projects": [],
                 "worktrees": [],
                 "created_at": pool_inst.created_at,
                 "updated_at": pool_inst.last_active_at,
@@ -4850,6 +5111,8 @@ class FulcrumKernel:
             "max_cr_rounds": rec.max_cr_rounds,
             "cr_scope": rec.cr_scope,
             "domains": list(rec.domains),
+            "project_id": rec.project_id,
+            "linked_projects": list(rec.linked_projects or []),
             "cr_verdict": rec.cr_verdict,
             "architect_status": rec.architect_status,
             "status": rec.status,
@@ -4877,10 +5140,12 @@ class FulcrumKernel:
         include_released: bool = True,
         agent_id: str = "",
         status: str = "",
+        project_id: str = "",
         limit: int = 50,
     ) -> List[Dict[str, Any]]:
         norm_agent = self.worker_pool.registry.canonical_id(agent_id) if agent_id else ""
         norm_status = (status or "").strip().lower()
+        norm_proj = normalize_project_id(project_id) if str(project_id or "").strip() else ""
         pool_map = {inst.instance_id: inst for inst in self.worker_pool.list_instances(include_released=True)}
         sessions_by_iid: Dict[str, SessionRecord] = {}
         with self._dispatch_lock:
@@ -4901,7 +5166,7 @@ class FulcrumKernel:
                 rec = entry["session"]
                 key = rec.instance_id or rec.task_id
                 sessions_by_iid.setdefault(key, rec)
-        for rec in self.store.list_sessions(limit=max(limit * 2, 60), include_planners=False):
+        for rec in self.store.list_sessions(limit=max(limit * 2, 60), include_planners=False, project_id=norm_proj or None):
             if rec.conversational and rec.seat_id == self.config.chief.id:
                 continue
             key = rec.instance_id or rec.task_id
@@ -4918,6 +5183,8 @@ class FulcrumKernel:
             if norm_agent and item["agent_id"] != norm_agent:
                 continue
             if norm_status and item["status"] != norm_status:
+                continue
+            if norm_proj and item.get("project_id") != norm_proj and norm_proj not in (item.get("linked_projects") or []):
                 continue
             out.append(item)
         out.sort(key=lambda x: x["updated_at"], reverse=True)
@@ -5403,6 +5670,7 @@ class FulcrumKernel:
             "missing": pf["missing"],
             "seats": [self.seat_snapshot(s.id) for s in self.config.all_seats()],
             "agents": self.list_agents(probe=False),
+            "projects": self.list_projects(inspect_git=False),
             "profiles": {pid: pc.to_dict() for pid, pc in (self.config.profiles or {}).items()},
             "execution": self.config.execution.to_dict() if getattr(self.config, "execution", None) else {},
             "instances": self.list_instances(include_released=False, limit=50),
@@ -6366,6 +6634,29 @@ class FulcrumKernel:
         }
 
         def _launch_guided() -> None:
+            guided_extra: List[str] = []
+            guided_writable: List[str] = []
+            for wt in (rec.worktrees or {}).values():
+                wp = wt.get("worktree_path", "") if isinstance(wt, dict) else ""
+                if wp and os.path.isdir(wp) and os.path.realpath(wp) != os.path.realpath(work_dir):
+                    if wp not in guided_writable:
+                        guided_writable.append(wp)
+            if rec.project_id or rec.linked_projects:
+                try:
+                    gp = resolve_project_execution_plan(
+                        getattr(self.config, "projects", {}) or {},
+                        project_id=rec.project_id,
+                        linked_projects=rec.linked_projects,
+                        is_write_task=(eff_exec_mode != "read"),
+                    )
+                    for rdir, _lbl in gp.get("readonly_dirs") or []:
+                        if rdir and os.path.isdir(rdir) and os.path.realpath(rdir) != os.path.realpath(work_dir) and rdir not in guided_extra:
+                            guided_extra.append(rdir)
+                    for pdir, _lbl in gp.get("writable_plain_dirs") or []:
+                        if pdir and os.path.isdir(pdir) and os.path.realpath(pdir) != os.path.realpath(work_dir) and pdir not in guided_writable:
+                            guided_writable.append(pdir)
+                except Exception:
+                    pass
             try:
                 run_res = self._run_session(
                     seat,
@@ -6374,6 +6665,8 @@ class FulcrumKernel:
                     work_dir=work_dir,
                     required_checks=eff_checks,
                     role_ctx=role_ctx,
+                    extra_dirs=guided_extra,
+                    writable_extra_dirs=guided_writable,
                 )
                 if isinstance(run_res, dict) and not run_res.get("ok"):
                     self.abort_reserved_goal_turn(seat.id, rec, str(run_res.get("error") or "guided_launch_failed"))
