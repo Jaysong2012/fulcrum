@@ -299,6 +299,7 @@ class ExecutionConfig:
     max_active_leaders: int = 6
     leader_idle_sec: int = 300
     leader_per_channel: bool = False
+    chief_effort: str = ""  # "" / "default" = inherit CLI default | "low" | "medium" | "high" | "max" (opt-in fast routing)
     model_routing: Dict[str, Dict[str, str]] = field(default_factory=dict)
     auto_check_presets: bool = False
     check_fail_auto_l2: bool = True
@@ -322,6 +323,7 @@ class ExecutionConfig:
             "max_active_leaders": self.max_active_leaders,
             "leader_idle_sec": self.leader_idle_sec,
             "leader_per_channel": self.leader_per_channel,
+            "chief_effort": self.chief_effort,
             "waterline": self.waterline.to_dict(),
         }
         if self.model_routing:
@@ -983,6 +985,9 @@ def _parse_execution(
     gc_worktree_max_age_hours = max(1.0, float(raw_gc_wt)) if raw_gc_wt is not None else 72.0
     raw_gc_st = data.get("gc_stream_max_age_days")
     gc_stream_max_age_days = max(0.1, float(raw_gc_st)) if raw_gc_st is not None else 3.0
+    raw_chief_effort = str(data.get("chief_effort") or "").strip().lower()
+    if raw_chief_effort not in ("", "default", "low", "medium", "high", "max"):
+        raise ValueError(f"Invalid execution.chief_effort: {raw_chief_effort!r}")
     waterline = TokenWaterlineConfig.from_dict(data.get("waterline"))
     return ExecutionConfig(
         max_concurrent_workers=max_workers,
@@ -997,6 +1002,7 @@ def _parse_execution(
         max_active_leaders=max_active_leaders,
         leader_idle_sec=leader_idle_sec,
         leader_per_channel=leader_per_channel,
+        chief_effort=raw_chief_effort,
         model_routing=model_routing,
         auto_check_presets=auto_check_presets,
         check_fail_auto_l2=check_fail_auto_l2,

@@ -30,6 +30,12 @@ from fulcrum.core.goals import GoalEngine, normalize_worktree_strategy, parse_ch
 from fulcrum.core.items import ItemManager
 from fulcrum.core.leader_pool import LeaderPool, format_leader_role_prompt
 from fulcrum.core.leader_routing import GroupContextWindow, LeaderRoute, resolve_leader_route
+from fulcrum.core.observer import (
+    RESUMABLE_IDLE_STATUSES,
+    RUNNING_STATUSES,
+    compute_worker_health,
+    read_safe_stderr_tail,
+)
 from fulcrum.core.guardrails import (
     check_protected_file_path,
     collect_protected_paths,
@@ -66,6 +72,7 @@ from fulcrum.core.runtime import (
     ClaudeCodeRuntime,
     CodexRuntime,
     CompositeRuntime,
+    WorkerCapacityError,
     WorkerInstance,
     WorkerPool,
     claude_session_size_mb,
@@ -840,7 +847,15 @@ class FulcrumKernel:
         goals = self.store.list_goals(limit=8)
         pending = self.store.list_decisions(status="pending", limit=8)
         waves = self.store.list_project_waves(include_done=False, limit=6)
-        if not goals and not pending and not waves:
+        recent_workers = [
+            s
+            for s in self.store.list_sessions(limit=20, include_planners=False)
+            if not s.conversational
+            and s.source_adapter not in ("kernel", "internal")
+            and s.seat_id != self.config.chief.id
+            and (s.trigger_message_id or s.callback_chief)
+        ][:5]
+        if not goals and not pending and not waves and not recent_workers:
             raw = "\n\nLive Kernel State Snapshot: no goals or pending decisions."
         else:
             lines = ["\n\nLive Kernel State Snapshot (use when owner asks about progress):"]
@@ -852,6 +867,15 @@ class FulcrumKernel:
                     f"(tasks: {done_n}/{total_n} done"
                     + (f", result: {str(g.get('result'))[:120]}" if g.get("result") else "")
                     + ")"
+                )
+            for w_rec in recent_workers:
+                wt_info = next(iter((w_rec.worktrees or {}).values()), None)
+                loc = f", branch={wt_info.get('branch')}" if isinstance(wt_info, dict) and wt_info.get("branch") else (f", workspace={w_rec.workspace}" if w_rec.workspace else "")
+                prev = (w_rec.last_result_preview or w_rec.last_step or "").replace("\n", " ")[:180]
+                lines.append(
+                    f"- Direct Worker `{w_rec.instance_id or w_rec.task_id}` [{w_rec.agent_id}/{w_rec.status}]: "
+                    f"{w_rec.title[:80]}{loc}"
+                    + (f" — {prev}" if prev else "")
                 )
             for d in pending:
                 tag = f"#{d.short_no} " if d.short_no > 0 else ""
@@ -963,8 +987,14 @@ class FulcrumKernel:
                     '{"action":"note_goal","goal_id":"..."}; the kernel adds the original words to that goal. '
                     'If the owner clearly answers an open business decision, return {"action":"answer_decision","id":"..."}. '
                     'For authorization, direct the owner to the authorization card. Ask which item they mean when ambiguous. '
-                    f"{PROTOCOL}For other new owner requests that require execution, delegation or authorization, return exactly "
-                    '{"action":"delegate"} as your entire final reply. The kernel starts a durable goal with the '
+                    f"{PROTOCOL}"
+                    "When the owner asks to dispatch a single self-contained coding, review, research, or audit worker "
+                    "(especially when specifying claude/codex, a target folder/repo, or a direct task), skip Goal planning "
+                    "and return ONLY this standalone JSON object as your entire final reply (no surrounding prose): "
+                    '{"action":"dispatch","agent":"claude|codex","worker_role":"coding|review|architect|research|audit","workspace":"optional path","repo":"optional git repo path","title":"short title","prompt":"complete actionable work order"}. '
+                    "(The kernel automatically isolates Git write tasks in a fresh worktree; never emit shell required_checks here.) "
+                    "For complex multi-stage projects, multi-repo orchestration, or goals requiring staged decisions/integration, "
+                    'return exactly {"action":"delegate"} as your entire final reply. The kernel starts a durable goal with the '
                     "owner's original message and scope. Do not invoke the Fulcrum CLI or HTTP API.")
 
         return (
@@ -1944,6 +1974,7 @@ class FulcrumKernel:
 
         registered = False
         cr_limit_exceeded_spec: Optional[Dict[str, Any]] = None
+        queued_resp: Optional[Dict[str, Any]] = None
         try:
             with self._dispatch_lock:
                 if self._closing:
@@ -2029,6 +2060,8 @@ class FulcrumKernel:
                         max_cr_rounds=spec["max_cr_rounds"] if spec["worker_role"] in REVIEW_ROLES else 0,
                         cr_scope=spec["cr_scope"] if spec["worker_role"] in REVIEW_ROLES else "",
                         domains=list(spec["domains"]),
+                        workspace=spec["workspace"] or self.config.workspace_root,
+                        required_checks=list(clean_checks),
                         created_at=now,
                         updated_at=now,
                     )
@@ -2063,8 +2096,7 @@ class FulcrumKernel:
                         self._pending_dispatches.append(entry)
                         registered = True
                         qpos = len(self._pending_dispatches)
-                        self.event_bus.publish("instance.updated", self._session_to_instance_dict(rec))
-                        return {
+                        queued_resp = {
                             "ok": True,
                             "mode": "queued",
                             "seat_id": seat.id,
@@ -2086,19 +2118,24 @@ class FulcrumKernel:
                             "domains": list(spec["domains"]),
                             "queue_position": qpos,
                         }
-
-                    self.store.upsert_session(rec)
-                    self._active_sessions[tid] = rec
-                    self._active_worker_tasks[tid] = rec
-                    if seat_qkey:
-                        self._active_by_queue[seat_qkey] = rec
-                    registered = True
+                    else:
+                        queued_resp = None
+                        self.store.upsert_session(rec)
+                        self._active_sessions[tid] = rec
+                        self._active_worker_tasks[tid] = rec
+                        if seat_qkey:
+                            self._active_by_queue[seat_qkey] = rec
+                        registered = True
         finally:
             if coord_acquired and not registered:
                 try:
                     self.topics.release_holder(iid, is_error=True)
                 except Exception:
                     pass
+
+        if queued_resp is not None:
+            self.event_bus.publish("instance.updated", self._session_to_instance_dict(rec))
+            return queued_resp
 
         if cr_limit_exceeded_spec is not None:
             return self._escalate_cr_round_limit_l2(
@@ -2176,11 +2213,17 @@ class FulcrumKernel:
                             return {"ok": False, "error": "session_cancelled", "task_id": rec.task_id}
                         rname = os.path.basename(rpath)
                         rec.worktrees = {rname: {"repo_path": rpath, "worktree_path": wt_path, "branch": br}}
+                        rec.workspace = wt_path
                         work_dir = wt_path
                         self.store.upsert_session(rec)
             except Exception as exc:
                 self.abort_reserved_goal_turn(seat.id, rec, str(exc))
                 raise
+        elif work_dir and rec.workspace != work_dir:
+            with self._dispatch_lock:
+                if self.is_session_active(rec):
+                    rec.workspace = work_dir
+                    self.store.upsert_session(rec)
 
         eff_prompt = prompt
         checks_block = format_required_checks_prompt_block(spec.get("required_checks"))
@@ -3024,6 +3067,86 @@ class FulcrumKernel:
                 return False
         return False
 
+    def _validate_chat_dispatch_path(self, raw_path: str, owner_request: str) -> str:
+        """Validates LLM-supplied workspace/repo paths against protected paths & workspace boundaries."""
+        cleaned = str(raw_path or "").strip()
+        if not cleaned:
+            return ""
+        expanded = os.path.abspath(os.path.expanduser(cleaned))
+        real_p = os.path.realpath(expanded)
+        home_real = os.path.realpath(os.path.expanduser("~"))
+        forbidden_roots = {
+            "/",
+            home_real,
+            os.path.realpath(self.config.data_dir),
+            os.path.realpath(os.path.expanduser("~/.fulcrum")),
+            os.path.realpath(os.path.expanduser("~/.ssh")),
+            os.path.realpath(os.path.expanduser("~/.aws")),
+            os.path.realpath(os.path.expanduser("~/.gnupg")),
+            os.path.realpath(os.path.expanduser("~/.claude")),
+            os.path.realpath(os.path.expanduser("~/.codex")),
+            "/etc",
+            "/var",
+            "/usr",
+            "/System",
+            "/private/etc",
+        }
+        for bad in forbidden_roots:
+            if not bad:
+                continue
+            if bad in ("/", home_real):
+                if real_p == bad:
+                    raise ValueError(f"安全策略禁止将工作目录设为系统根目录或主目录：{cleaned}")
+            else:
+                try:
+                    if os.path.commonpath([bad, real_p]) == bad:
+                        raise ValueError(f"安全策略禁止访问受保护路径：{cleaned}")
+                except ValueError:
+                    pass
+        hit = check_protected_file_path(real_p, collect_protected_paths(self.config))
+        if hit:
+            raise ValueError(f"安全策略拦截受保护路径（{hit[0]}）：{cleaned}")
+
+        ws_root = os.path.realpath(self.config.workspace_root)
+        try:
+            in_ws = os.path.commonpath([ws_root, real_p]) == ws_root
+        except ValueError:
+            in_ws = False
+        if not in_ws:
+            # Allow an out-of-workspace path ONLY if the owner explicitly wrote that path in their message.
+            explicit_match = False
+            for tok in re.findall(r"(?:~/|/)[^\s`'\"，。,;；)）]+", owner_request or ""):
+                try:
+                    tok_real = os.path.realpath(os.path.abspath(os.path.expanduser(tok)))
+                    if tok_real == real_p or os.path.commonpath([tok_real, real_p]) == tok_real:
+                        explicit_match = True
+                        break
+                except (OSError, ValueError):
+                    continue
+            if not explicit_match:
+                raise ValueError(f"直派路径超出允许工作区范围且未由负责人明确指定：{cleaned}")
+        return real_p
+
+    @staticmethod
+    def _detect_git_toplevel(path: str) -> str:
+        """Returns the Git repository top-level directory if `path` is inside a Git checkout, else ''."""
+        if not path or not os.path.isdir(path):
+            return ""
+        try:
+            proc = subprocess.run(
+                ["git", "-C", path, "rev-parse", "--show-toplevel"],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+            )
+            if proc.returncode == 0:
+                top = proc.stdout.strip()
+                if top and os.path.isdir(top):
+                    return os.path.realpath(top)
+        except Exception:
+            pass
+        return ""
+
     def _run_session(
         self,
         seat: AgentSeatConfig,
@@ -3054,8 +3177,10 @@ class FulcrumKernel:
             nonlocal last_checkpoint
             if self._closing or not self.is_session_active(session):
                 return
+            if not ev.instance_id:
+                ev.instance_id = session.instance_id or session.task_id
             now = time.monotonic()
-            checkpoint = now - last_checkpoint >= 1
+            checkpoint = (now - last_checkpoint >= 1) or (ev.kind in ("tool_use", "owner_guidance", "error", "l3_blocked"))
             if checkpoint:
                 with self._dispatch_lock:
                     if not self.is_session_active(session) or session.status == "interrupted":
@@ -3074,9 +3199,15 @@ class FulcrumKernel:
                         ev.detail["commit"] = self.worktrees.observed_revision(work_dir)
                     except (OSError, subprocess.TimeoutExpired):
                         pass
-            self.store.append_stream_event(ev, checkpoint=checkpoint,
-                                          goal_id=session.channel_id if session.source_adapter == "kernel" else "")
-            self.event_bus.publish("stream.event", ev.to_dict())
+            row_id = self.store.append_stream_event(
+                ev,
+                checkpoint=checkpoint,
+                goal_id=session.channel_id if session.source_adapter == "kernel" else "",
+            )
+            ev_payload = ev.to_dict()
+            if row_id:
+                ev_payload["id"] = row_id
+            self.event_bus.publish("stream.event", ev_payload)
             if ev.kind == "l3_match":
                 self.decisions.log_l1(title=ev.summary, action="Claude PreToolUse policy matched proposed tool",
                                       reason=(ev.detail or {}).get("snippet", ""), seat_id=seat.id, level="L3")
@@ -3118,6 +3249,7 @@ class FulcrumKernel:
                 with self._dispatch_lock:
                     for qkey in freed_queues:
                         self._start_next_queued(qkey)
+            was_planner_task = bool(done_session.source_adapter == "kernel" and seat.is_chief and done_session.instance_id)
             if was_worker_task:
                 icon = "❌" if is_error else "✅"
                 st_label = "失败" if is_error else "已完成"
@@ -3136,6 +3268,11 @@ class FulcrumKernel:
                 )
                 self._drain_pending_dispatches()
                 self.goals.wake.set()
+            elif was_planner_task:
+                self.event_bus.publish(
+                    "instance.updated",
+                    self._session_to_instance_dict(done_session, None),
+                )
             if done_session.instance_id:
                 try:
                     self.topics.release_holder(done_session.instance_id, summary=safe_text, is_error=is_error)
@@ -3423,6 +3560,63 @@ class FulcrumKernel:
                                          channel_id=done_session.channel_id, request_id=request_id)
                 return ("我来处理，完成后在这里告诉你。" if done_session.source_adapter == "web" else
                         f"已创建委托 `{goal['id']}`，助理将按你的原始要求执行。")
+            if action and action.get("action") == "dispatch":
+                if not owner_request or eff_scope == "external_readonly":
+                    return "直派执行 Worker 需要来自负责人的明确请求。"
+                d_title = str(action.get("title") or owner_request[:60]).strip()[:120]
+                d_prompt = str(action.get("prompt") or owner_request).strip()
+                d_agent = str(action.get("agent") or "").strip()
+                d_role = str(action.get("worker_role") or action.get("role") or "").strip()
+                d_exec = str(action.get("exec_mode") or "").strip()
+                d_tier = str(action.get("tier") or "").strip()
+                raw_ws = str(action.get("workspace") or "").strip()
+                raw_repo = str(action.get("repo") or "").strip()
+                d_ws = self._validate_chat_dispatch_path(raw_ws, owner_request) if raw_ws else ""
+                d_repo = self._validate_chat_dispatch_path(raw_repo, owner_request) if raw_repo else ""
+                # Security boundary: NEVER accept arbitrary shell required_checks from LLM JSON; allow built-in read-only @presets only.
+                d_checks_raw = action.get("required_checks")
+                d_checks = (
+                    [str(c).strip() for c in d_checks_raw if isinstance(c, str) and str(c).strip().startswith("@")]
+                    if isinstance(d_checks_raw, list)
+                    else []
+                )
+                # Git worktree isolation invariant: any write task targeting a Git repo MUST run in an isolated `new_child` worktree.
+                eff_is_read = d_exec.lower() in ("read", "readonly", "read_only") or d_role.lower() in READONLY_ROLES
+                d_wt = ""
+                if not eff_is_read:
+                    git_top = self._detect_git_toplevel(d_repo or d_ws)
+                    if git_top:
+                        d_repo = git_top
+                        d_wt = "new_child"
+                res = self.dispatch_worker_task(
+                    title=d_title,
+                    prompt=d_prompt,
+                    agent=d_agent,
+                    worker_role=d_role,
+                    exec_mode=d_exec,
+                    tier=d_tier,
+                    workspace=d_ws,
+                    repo=d_repo,
+                    worktree=d_wt,
+                    required_checks=d_checks,
+                    source_adapter=done_session.source_adapter,
+                    channel_id=done_session.channel_id,
+                    callback_chief=False,
+                    caller_leader_key=done_session.leader_key or "owner:main",
+                    trigger_message_id=reply_to or new_id("chatdisp"),
+                    session_scope=eff_scope,
+                )
+                if not res.get("ok"):
+                    raise ValueError(str(res.get("error") or "dispatch failed"))
+                iid = res.get("instance_id") or res.get("task_id") or ""
+                ag = res.get("agent_id") or d_agent or self.config.execution.default_agent
+                mode_note = "（当前并发已满，已进入队列等待启动）" if res.get("mode") == "queued" else "（已启动执行）"
+                wt_note = " · 隔离 Git Worktree" if d_wt == "new_child" else ""
+                metadata["dispatched_instance_id"] = iid
+                return (
+                    f"🚀 已直派 Worker **`{iid}`**（`{ag}` · {d_title}{wt_note}）{mode_note}\n"
+                    f"- 可切到左侧 **「👁️ Worker 观测台」** 实时查看步骤并直接指导，完成后我会第一时间在这里向你汇报。"
+                )
             if action and action["action"] in ("note_goal", "answer_decision"):
                 if not owner_request or eff_scope == "external_readonly":
                     raise ValueError("这项操作需要负责人的明确回复。")
@@ -3514,9 +3708,13 @@ class FulcrumKernel:
                 kind="error" if is_error else "done",
                 summary=done_session.last_step,
                 detail=done_detail,
+                instance_id=done_session.instance_id or done_session.task_id,
             )
-            self.store.append_stream_event(done_ev)
-            self.event_bus.publish("stream.event", done_ev.to_dict())
+            done_row_id = self.store.append_stream_event(done_ev)
+            done_payload = done_ev.to_dict()
+            if done_row_id:
+                done_payload["id"] = done_row_id
+            self.event_bus.publish("stream.event", done_payload)
 
             goal_callback = self._goal_callbacks.pop(done_session.task_id, None)
             if not goal_callback and done_session.source_adapter != "kernel":
@@ -3536,7 +3734,49 @@ class FulcrumKernel:
                     internal=not done_session.conversational or done_session.source_adapter == "internal",
                 )
 
-            # Auto-callback originating Leader shard when a worker finishes (with unambiguous failure notice!)
+            # 0-Token instant delivery back to originating user chat channel (exact source_adapter + channel_id!)
+            if (
+                not goal_callback
+                and not seat.is_chief
+                and done_session.source_adapter not in ("kernel", "internal")
+                and done_session.channel_id
+                and (done_session.callback_chief or done_session.trigger_message_id)
+            ):
+                icon = "❌" if is_error else "✅"
+                title_lbl = done_session.title or done_session.instance_id or done_session.task_id
+                iid_lbl = done_session.instance_id or done_session.task_id
+                ag_lbl = done_session.agent_id or seat.id
+                wt_lines = []
+                for wt in (done_session.worktrees or {}).values():
+                    if isinstance(wt, dict) and wt.get("worktree_path"):
+                        wt_lines.append(f"- 隔离工作树：`{wt['worktree_path']}`（分支 `{wt.get('branch', '')}`）")
+                wt_block = ("\n" + "\n".join(wt_lines) + "\n") if wt_lines else "\n"
+                delivery_header = f"{icon} **Worker `{iid_lbl}`（`{ag_lbl}` · {title_lbl}）{'执行失败' if is_error else '已完成'}**"
+                delivery_body = (safe_text or "(no output)").strip()
+                if len(delivery_body) > 3600:
+                    delivery_body = delivery_body[:3600] + "\n\n…（输出较长，完整内容请前往「👁️ Worker 观测台」查看）"
+                self._emit_outbound(
+                    OutboundMessage(
+                        target_adapter=done_session.source_adapter,
+                        channel_id=done_session.channel_id,
+                        seat_id=self.config.chief.id,
+                        seat_name=self.config.chief.name,
+                        text=f"{delivery_header}{wt_block}\n{delivery_body}",
+                        reply_to=done_session.trigger_message_id if done_session.trigger_message_id and not done_session.trigger_message_id.startswith("chatdisp_") else reply_to,
+                        session_id=done_session.session_id,
+                        task_id=done_session.task_id,
+                        kind="error" if is_error else "reply",
+                        metadata={
+                            "worker_delivery": True,
+                            "instance_id": iid_lbl,
+                            "task_id": done_session.task_id,
+                            "agent_id": ag_lbl,
+                        },
+                    ),
+                    internal=False,
+                )
+
+            # Auto-callback originating Leader shard ONLY when explicitly requested (`callback_chief=True`)
             if not seat.is_chief and done_session.callback_chief:
                 target_lk = done_session.caller_leader_key or "owner:main"
                 target_route = self._resolve_leader_route(
@@ -3572,7 +3812,14 @@ class FulcrumKernel:
                 exec_seat = copy.copy(seat)
                 exec_seat.permission_mode = "read_only"
             eff_route: Optional[LeaderRoute] = None
+            transient_chief_effort = False
             if seat.is_chief and session.conversational:
+                # Dynamic opt-in chief_effort per turn (never permanently locked into persisted SessionRecord)
+                if not session.effort:
+                    cfg_ce = str(getattr(getattr(self.config, "execution", None), "chief_effort", "") or "").strip().lower()
+                    if cfg_ce and cfg_ce != "default":
+                        session.effort = cfg_ce
+                        transient_chief_effort = True
                 eff_route = self._resolve_leader_route(
                     session.source_adapter,
                     session.channel_id,
@@ -3664,22 +3911,26 @@ class FulcrumKernel:
                 if cancelled:
                     self._release_active_leader(session.task_id, session)
                     return {"ok": False, "error": "session_cancelled", "task_id": session.task_id}
-                mode = self.runtime.submit(
-                    seat=exec_seat,
-                    session=session,
-                    prompt=prompt,
-                    system_prompt=sys_prompt,
-                    work_dir=work_dir,
-                    on_event=_on_event,
-                    on_complete=_on_complete,
-                )
+                try:
+                    mode = self.runtime.submit(
+                        seat=exec_seat,
+                        session=session,
+                        prompt=prompt,
+                        system_prompt=sys_prompt,
+                        work_dir=work_dir,
+                        on_event=_on_event,
+                        on_complete=_on_complete,
+                    )
+                finally:
+                    if transient_chief_effort:
+                        session.effort = ""
         except Exception as exc:
             _complete_final(session, str(exc), True)
             self._release_active_leader(session.task_id, session)
             return {"ok": False, "error": str(exc), "task_id": session.task_id}
         if self.config.get_seat(seat.id):
             self.event_bus.publish("seat.updated", self.seat_snapshot(seat.id))
-        if not seat.is_chief and session.instance_id:
+        if (not seat.is_chief or session.source_adapter == "kernel") and session.instance_id:
             self.event_bus.publish(
                 "instance.updated",
                 self._session_to_instance_dict(session, self.worker_pool.get_instance(session.instance_id)),
@@ -4330,6 +4581,184 @@ class FulcrumKernel:
             )
         return out
 
+    def _probe_instance_telemetry(
+        self,
+        iid: str,
+        rec: Optional[SessionRecord] = None,
+        pool_inst: Optional[WorkerInstance] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Collects best-effort live telemetry from WorkerPool and active Runtime handles."""
+        if pool_inst is not None:
+            tel = self.worker_pool.get_live_telemetry(pool_inst.instance_id)
+            if tel is not None:
+                return tel
+        if iid:
+            tel = self.worker_pool.get_live_telemetry(iid)
+            if tel is not None:
+                return tel
+        rt_probe = getattr(self.runtime, "get_live_telemetry", None)
+        if callable(rt_probe):
+            keys: List[str] = []
+            if rec is not None:
+                for k in (rec.execution_slot, rec.instance_id, rec.task_id):
+                    if k and k not in keys:
+                        keys.append(k)
+            if iid and iid not in keys:
+                keys.append(iid)
+            for key in keys:
+                tel = rt_probe(key)
+                if tel is not None:
+                    return tel
+        return None
+
+    def _attach_observer_telemetry(
+        self,
+        item: Dict[str, Any],
+        rec: Optional[SessionRecord] = None,
+        pool_inst: Optional[WorkerInstance] = None,
+    ) -> Dict[str, Any]:
+        iid = str(item.get("instance_id") or "")
+        task_id = str(item.get("task_id") or "")
+        status = str(item.get("status") or "idle").strip().lower()
+        agent_id = str(item.get("agent_id") or "")
+        tel = self._probe_instance_telemetry(iid, rec=rec, pool_inst=pool_inst)
+
+        with self._active_checks_lock:
+            verifying = bool(task_id and task_id in self._active_checks)
+
+        waiting_perm = bool(tel.get("waiting_permission")) if tel else False
+        pending_n = int(tel.get("pending_permissions") or 0) if tel else 0
+        if not waiting_perm and self.tool_permissions is not None:
+            chk_disp = getattr(self.tool_permissions, "has_pending_for_dispatch", None)
+            if callable(chk_disp) and iid and chk_disp(iid):
+                waiting_perm = True
+                pending_n = max(1, pending_n)
+            chk_task = getattr(self.tool_permissions, "has_pending_for_task", None)
+            if not waiting_perm and callable(chk_task) and task_id and chk_task(task_id):
+                waiting_perm = True
+                pending_n = max(1, pending_n)
+
+        adapter = self.worker_pool.registry.get(agent_id) if agent_id else None
+        supports_stdin = (
+            bool(tel["supports_stream_stdin"])
+            if (tel and "supports_stream_stdin" in tel)
+            else bool(adapter.capabilities.supports_stream_stdin if adapter is not None else (agent_id == "claude"))
+        )
+        is_planner = bool(
+            rec is not None
+            and rec.source_adapter == "kernel"
+            and rec.seat_id == self.config.chief.id
+            and not rec.conversational
+        )
+        is_running = status in RUNNING_STATUSES
+        supports_live_inject = bool(
+            (not is_planner)
+            and (
+                tel.get("supports_live_inject")
+                if (tel and is_running and "supports_live_inject" in tel)
+                else (supports_stdin and is_running)
+            )
+        )
+        can_interrupt_resume = bool((not is_planner) and is_running and status != "released")
+        can_followup = bool((not is_planner) and status in RESUMABLE_IDLE_STATUSES)
+
+        started_at = float(tel["started_at"]) if (tel and tel.get("started_at")) else float(item.get("created_at") or 0.0)
+        last_output_at = (
+            float(tel["last_output_at"])
+            if (tel and tel.get("last_output_at"))
+            else float(item.get("updated_at") or started_at)
+        )
+        last_heartbeat_at = (
+            float(tel["last_heartbeat_at"])
+            if (tel and tel.get("last_heartbeat_at"))
+            else last_output_at
+        )
+        current_tool = str(tel.get("current_tool") or "") if tel else ""
+        tool_calls_count = int(tel.get("tool_calls_count") or 0) if tel else 0
+        child_pid = tel.get("child_pid") if tel else None
+        child_alive = tel.get("child_alive") if tel else None
+
+        health = compute_worker_health(
+            status=status,
+            started_at=started_at,
+            last_output_at=last_output_at,
+            waiting_permission=waiting_perm,
+            pending_permissions=pending_n,
+            verifying=verifying,
+            child_pid=child_pid,
+            child_alive=child_alive,
+            agent_id=agent_id,
+            supports_live_inject=supports_live_inject,
+            can_interrupt_resume=can_interrupt_resume,
+            can_followup=can_followup,
+            is_planner=is_planner,
+            current_tool=current_tool,
+        )
+        item.update(
+            {
+                "is_planner": is_planner,
+                **({"worker_role": "planner"} if (is_planner and not item.get("worker_role")) else {}),
+                "started_at": started_at,
+                "last_output_at": last_output_at,
+                "last_heartbeat_at": last_heartbeat_at,
+                "waiting_permission": waiting_perm,
+                "pending_permissions": pending_n,
+                "verifying": verifying,
+                "child_pid": child_pid,
+                "child_alive": child_alive,
+                "current_tool": current_tool,
+                "tool_calls_count": tool_calls_count,
+                "supports_stream_stdin": supports_stdin,
+                "supports_live_inject": supports_live_inject,
+                "can_interrupt_resume": can_interrupt_resume,
+                "can_followup": can_followup,
+                **health,
+            }
+        )
+        return item
+
+    def _read_instance_stderr_tail(
+        self,
+        iid: str,
+        rec: Optional[SessionRecord] = None,
+        pool_inst: Optional[WorkerInstance] = None,
+    ) -> str:
+        secrets = collect_runtime_secrets(self.config) if self.config.runtime.get("l3_guardrails", True) else []
+        tel = self._probe_instance_telemetry(iid, rec=rec, pool_inst=pool_inst)
+        if tel and tel.get("run_dir"):
+            txt = read_safe_stderr_tail(
+                str(tel["run_dir"]),
+                secrets=secrets,
+                filename=str(tel.get("stderr_filename") or "stderr.log"),
+            )
+            if txt:
+                return txt
+        candidates: List[Tuple[str, str]] = []
+        runs_root = getattr(self.config, "runs_dir", None) or os.path.join(self.config.data_dir, "runs")
+        if iid and self._is_safe_instance_id(iid):
+            candidates.append((os.path.join(runs_root, iid), "stderr.log"))
+        tid = rec.task_id if rec is not None else (pool_inst.task_id if pool_inst is not None else "")
+        agent_id = (
+            (pool_inst.agent_id if pool_inst is not None else "")
+            or (rec.agent_id if rec is not None else "")
+        ).strip().lower()
+        if tid and self._is_safe_instance_id(tid):
+            task_dir = os.path.join(self.config.tasks_dir, tid)
+            if agent_id and re.fullmatch(r"[a-z0-9_-]{1,32}", agent_id):
+                candidates.append((task_dir, f"{agent_id}_stderr.log"))
+            candidates.extend(
+                [
+                    (task_dir, "claude_stderr.log"),
+                    (task_dir, "codex_stderr.log"),
+                    (task_dir, "stderr.log"),
+                ]
+            )
+        for directory, fname in candidates:
+            txt = read_safe_stderr_tail(directory, secrets=secrets, filename=fname)
+            if txt:
+                return txt
+        return ""
+
     def _session_to_instance_dict(
         self,
         rec: Optional[SessionRecord] = None,
@@ -4339,7 +4768,7 @@ class FulcrumKernel:
             status = pool_inst.status
             if rec.status in ("released", "stopped") and pool_inst.status not in ("running", "starting"):
                 status = rec.status
-            return {
+            item = {
                 "instance_id": pool_inst.instance_id or rec.instance_id,
                 "task_id": rec.task_id or pool_inst.task_id,
                 "seat_id": rec.seat_id,
@@ -4350,7 +4779,6 @@ class FulcrumKernel:
                 "effort": pool_inst.effort or rec.effort,
                 "profile_id": pool_inst.profile_id or rec.profile_id,
                 "worker_role": rec.worker_role,
-                "exec_mode": rec.exec_mode,
                 "tier": rec.tier,
                 "cr_round": rec.cr_round,
                 "max_cr_rounds": rec.max_cr_rounds,
@@ -4364,7 +4792,7 @@ class FulcrumKernel:
                 "leader_key": rec.leader_key or "owner:main",
                 "caller_leader_key": rec.caller_leader_key or rec.leader_key or "owner:main",
                 "trigger_message_id": rec.trigger_message_id,
-                "workspace": pool_inst.workspace or self.config.workspace_root,
+                "workspace": pool_inst.workspace or rec.workspace or self.config.workspace_root,
                 "turn_count": max(int(pool_inst.turn_count), int(rec.turn_count)),
                 "last_step": rec.last_step or (pool_inst.last_error[:100] if pool_inst.last_error else ""),
                 "last_result": pool_inst.last_result or rec.last_result_preview,
@@ -4375,8 +4803,9 @@ class FulcrumKernel:
                 "updated_at": max(pool_inst.last_active_at, rec.updated_at),
                 "in_pool": True,
             }
+            return self._attach_observer_telemetry(item, rec, pool_inst)
         if pool_inst is not None:
-            return {
+            item = {
                 "instance_id": pool_inst.instance_id,
                 "task_id": pool_inst.task_id,
                 "seat_id": pool_inst.profile_id or pool_inst.agent_id,
@@ -4403,8 +4832,9 @@ class FulcrumKernel:
                 "updated_at": pool_inst.last_active_at,
                 "in_pool": True,
             }
+            return self._attach_observer_telemetry(item, None, pool_inst)
         assert rec is not None
-        return {
+        item = {
             "instance_id": rec.instance_id or rec.task_id,
             "task_id": rec.task_id,
             "seat_id": rec.seat_id,
@@ -4415,7 +4845,6 @@ class FulcrumKernel:
             "effort": rec.effort,
             "profile_id": rec.profile_id,
             "worker_role": rec.worker_role,
-            "exec_mode": rec.exec_mode,
             "tier": rec.tier,
             "cr_round": rec.cr_round,
             "max_cr_rounds": rec.max_cr_rounds,
@@ -4429,7 +4858,7 @@ class FulcrumKernel:
             "leader_key": rec.leader_key or "owner:main",
             "caller_leader_key": rec.caller_leader_key or rec.leader_key or "owner:main",
             "trigger_message_id": rec.trigger_message_id,
-            "workspace": next((w.get("worktree_path", "") for w in (rec.worktrees or {}).values()), self.config.workspace_root),
+            "workspace": next((w.get("worktree_path", "") for w in (rec.worktrees or {}).values() if w.get("worktree_path")), "") or rec.workspace or self.config.workspace_root,
             "turn_count": int(rec.turn_count),
             "last_step": rec.last_step,
             "last_result": rec.last_result_preview,
@@ -4440,6 +4869,7 @@ class FulcrumKernel:
             "updated_at": rec.updated_at,
             "in_pool": False,
         }
+        return self._attach_observer_telemetry(item, rec, None)
 
     def list_instances(
         self,
@@ -4457,6 +4887,16 @@ class FulcrumKernel:
             for rec in self._active_worker_tasks.values():
                 key = rec.instance_id or rec.task_id
                 sessions_by_iid[key] = rec
+            # Also surface currently running Goal Planners so the Observer never goes blind during planning/synthesis
+            for rec in self._active_sessions.values():
+                if (
+                    rec.source_adapter == "kernel"
+                    and rec.seat_id == self.config.chief.id
+                    and not rec.conversational
+                    and rec.status in ("starting", "running")
+                ):
+                    key = rec.instance_id or rec.task_id
+                    sessions_by_iid.setdefault(key, rec)
             for entry in self._pending_dispatches:
                 rec = entry["session"]
                 key = rec.instance_id or rec.task_id
@@ -4503,32 +4943,58 @@ class FulcrumKernel:
             pool_inst = self.worker_pool.get_instance(rec.instance_id)
         return pool_inst, rec
 
-    def read_instance(self, instance_id: str, *, since: int = 0) -> Dict[str, Any]:
+    def read_instance(self, instance_id: str, *, since: int = 0, include_stderr: bool = True) -> Dict[str, Any]:
         pool_inst, rec = self._find_instance_records(instance_id)
         if pool_inst is None and rec is None:
             raise KeyError(f"Unknown worker instance: {instance_id}")
-        if pool_inst is not None:
-            data = self.worker_pool.read(pool_inst.instance_id, since=since)
-            merged = self._session_to_instance_dict(rec, pool_inst)
+        cursor = max(0, int(since))
+        # Pure pool-only instance without a persisted SessionRecord (e.g. direct WorkerPool.spawn())
+        if rec is None:
+            assert pool_inst is not None
+            data = self.worker_pool.read(pool_inst.instance_id, since=cursor, include_stderr=include_stderr)
+            merged = self._session_to_instance_dict(None, pool_inst)
             data["instance"] = merged
             data["status"] = merged["status"]
+            iid_val = merged["instance_id"]
+            for ev in data.get("events") or []:
+                if isinstance(ev, dict) and not ev.get("instance_id"):
+                    ev["instance_id"] = iid_val
+            if include_stderr and not data.get("stderr_tail"):
+                data["stderr_tail"] = self._read_instance_stderr_tail(iid_val, rec=None, pool_inst=pool_inst)
             return data
-        assert rec is not None
-        events = self.store.list_stream_events(task_id=rec.task_id, limit=200)
-        start = max(0, int(since))
-        merged = self._session_to_instance_dict(rec, None)
-        return {
+
+        # Single source of truth: persisted SQLite `stream_events` monotonic row id cursor (`after_id`).
+        # Eliminates cursor divergence across WorkerPool memory handles, detached reconnects, and reap_idle.
+        events = self.store.list_stream_events(task_id=rec.task_id, limit=200, after_id=cursor)
+        merged = self._session_to_instance_dict(rec, pool_inst)
+        iid_val = merged["instance_id"]
+        if not merged.get("tool_calls_count") and events:
+            merged["tool_calls_count"] = sum(1 for e in events if isinstance(e, dict) and e.get("kind") == "tool_use")
+        for ev in events:
+            if isinstance(ev, dict) and not ev.get("instance_id"):
+                ev["instance_id"] = iid_val
+        next_cursor = int(events[-1]["id"]) if events and events[-1].get("id") is not None else cursor
+        out: Dict[str, Any] = {
             "instance": merged,
             "status": merged["status"],
             "turn_count": merged["turn_count"],
             "last_result": merged["last_result"],
             "last_error": merged["last_error"],
-            "pending_permissions": 0,
-            "events": events[start:],
-            "next_offset": len(events),
+            "pending_permissions": int(merged.get("pending_permissions") or 0),
+            "events": events,
+            "next_offset": next_cursor,
         }
+        if include_stderr:
+            out["stderr_tail"] = self._read_instance_stderr_tail(iid_val, rec=rec, pool_inst=pool_inst)
+        return out
 
-    def stop_instance(self, instance_id: str) -> Dict[str, Any]:
+    def stop_instance(
+        self,
+        instance_id: str,
+        *,
+        _drain_pending: bool = True,
+        _release_topic: bool = True,
+    ) -> Dict[str, Any]:
         pool_inst, rec = self._find_instance_records(instance_id)
         if pool_inst is None and rec is None:
             raise KeyError(f"Unknown worker instance: {instance_id}")
@@ -4585,16 +5051,18 @@ class FulcrumKernel:
 
         if target_iid:
             self.worker_pool.stop(target_iid)
-            try:
-                self.topics.release_holder(target_iid, summary="Stopped by owner", is_error=True)
-            except Exception:
-                pass
+            if _release_topic:
+                try:
+                    self.topics.release_holder(target_iid, summary="Stopped by owner", is_error=True)
+                except Exception:
+                    pass
 
         if worker_goal_cb is not None:
             worker_goal_cb("Stopped by owner", True)
 
-        self._drain_pending_dispatches()
-        self.goals.wake.set()
+        if _drain_pending:
+            self._drain_pending_dispatches()
+            self.goals.wake.set()
         pool_after, rec_after = self._find_instance_records(target_iid or instance_id)
         item = self._session_to_instance_dict(rec_after, pool_after)
         self.event_bus.publish("instance.updated", item)
@@ -5297,6 +5765,63 @@ class FulcrumKernel:
         res["resolved"]["workspace"] = "" if eff_scope == "external_readonly" else spec["workspace"]
         return res
 
+    def _scrub_for_telemetry(self, text: str) -> str:
+        if not self.config.runtime.get("l3_guardrails", True):
+            return text
+        return redact_secrets(text, collect_runtime_secrets(self.config))
+
+    def _emit_owner_guidance_event(
+        self,
+        *,
+        instance_id: str,
+        task_id: str,
+        seat_id: str,
+        seat_name: str,
+        mode: str,
+        method: str,
+        sender: str,
+        instruction: str,
+    ) -> None:
+        """Persists and broadcasts a secret-scrubbed `owner_guidance` StreamEvent for observer timelines."""
+        label_map = {
+            "live_inject": "实时热注入",
+            "interrupt_resume": "打断并改向续跑",
+            "followup": "追单续跑",
+        }
+        mode_label = label_map.get(mode, mode)
+        safe_instruction = self._scrub_for_telemetry(instruction)
+        ev = StreamEvent(
+            seat_id=seat_id or instance_id,
+            seat_name=seat_name or instance_id,
+            task_id=task_id or instance_id,
+            kind="owner_guidance",
+            summary=f"负责人指导 [{mode_label}]: {safe_instruction[:160]}",
+            detail={
+                "mode": mode,
+                "method": method,
+                "sender": sender,
+                "instruction": safe_instruction[:1500],
+                "instance_id": instance_id,
+            },
+            instance_id=instance_id,
+        )
+        row_id = 0
+        try:
+            row_id = self.store.append_stream_event(ev)
+        except Exception:
+            pass
+        # Also mirror into in-memory WorkerPool handle events if present so pool-only read() includes it immediately
+        with self.worker_pool._lock:
+            h = self.worker_pool._handles.get(instance_id)
+        if h is not None:
+            with h.lock:
+                h.events.append(ev)
+                h.last_output_wall = max(h.last_output_wall, ev.timestamp)
+        payload = ev.to_dict()
+        if row_id:
+            payload["id"] = row_id
+        self.event_bus.publish("stream.event", payload)
+
     def inject_worker_live(
         self,
         instance_id: str,
@@ -5308,7 +5833,7 @@ class FulcrumKernel:
         domains: Optional[Sequence[str]] = None,
         required_checks: Optional[Sequence[str]] = None,
     ) -> Dict[str, Any]:
-        """0-Token direct hot injection into an active worker's `live_inbox.jsonl` or streaming stdin.
+        """0-Token direct hot injection into an active streaming worker's stdin or `live_inbox.jsonl`.
 
         Optionally updates live governance (`tier`, `domains`, `required_checks`) by prepending a compact
         incremental delta block (`format_live_role_delta_block`) and persisting updated metadata to SQLite.
@@ -5393,17 +5918,25 @@ class FulcrumKernel:
                 rec.updated_at = time.time()
                 self.store.upsert_session(rec)
 
-        # 1. Try active WorkerPool handle (handles both detached live_inbox.jsonl and in-process stream stdin)
-        ok, method, detail = self.worker_pool.send_live(target_iid, effective_text, sender=sender)
-        if ok:
+        def _finish_injected(method_used: str, detail_used: str) -> Dict[str, Any]:
             _persist_live_role_updates()
+            self._emit_owner_guidance_event(
+                instance_id=target_iid,
+                task_id=rec.task_id if rec is not None else (pool_inst.task_id if pool_inst is not None else target_iid),
+                seat_id=rec.seat_id if rec is not None else target_iid,
+                seat_name=rec.seat_name if rec is not None else (pool_inst.profile_id or pool_inst.agent_id if pool_inst is not None else target_iid),
+                mode="live_inject",
+                method=method_used,
+                sender=sender,
+                instruction=effective_text,
+            )
             self.event_bus.publish(
                 "worker.injected",
                 {
                     "instance_id": target_iid,
-                    "method": method,
+                    "method": method_used,
                     "sender": sender,
-                    "instruction": effective_text[:500],
+                    "instruction": self._scrub_for_telemetry(effective_text)[:500],
                     "tier": clean_tier or old_tier,
                     "added_domains": added_domains,
                 },
@@ -5412,8 +5945,8 @@ class FulcrumKernel:
                 "ok": True,
                 "mode": "live_inject",
                 "instance_id": target_iid,
-                "method": method,
-                "detail": detail,
+                "method": method_used,
+                "detail": detail_used,
                 "tier": clean_tier or old_tier,
                 "added_domains": added_domains,
             }
@@ -5422,7 +5955,43 @@ class FulcrumKernel:
                 out["cr_round_exceeds_new_tier_cap"] = cr_exceeds_cap
             return out
 
-        # 2. Direct fallback to verified detached run directory strictly inside `<data_dir>/runs/<instance_id>/`
+        # 1. Try active WorkerPool handle (handles both detached live_inbox.jsonl and in-process stream stdin)
+        ok, method, detail = self.worker_pool.send_live(target_iid, effective_text, sender=sender)
+        if ok:
+            return _finish_injected(method, detail)
+        if detail == "live_inject_not_supported":
+            return {
+                "ok": False,
+                "error": "live_inject_not_supported",
+                "suggested_mode": "interrupt_resume",
+                "instance_id": target_iid,
+                "message": "当前 Worker 引擎运行中不支持实时热注入，请使用「打断并改向续跑」(interrupt_resume)。",
+            }
+
+        # 2. Try active CompositeRuntime / ClaudeCodeRuntime handle directly
+        rt_send = getattr(self.runtime, "send_live", None)
+        if callable(rt_send):
+            rt_keys: List[str] = []
+            if rec is not None:
+                for k in (rec.execution_slot, rec.instance_id, rec.task_id):
+                    if k and k not in rt_keys:
+                        rt_keys.append(k)
+            if target_iid not in rt_keys:
+                rt_keys.append(target_iid)
+            for rk in rt_keys:
+                rt_ok, rt_method, rt_detail = rt_send(rk, effective_text, sender=sender)
+                if rt_ok:
+                    return _finish_injected(rt_method, rt_detail)
+                if rt_detail == "live_inject_not_supported":
+                    return {
+                        "ok": False,
+                        "error": "live_inject_not_supported",
+                        "suggested_mode": "interrupt_resume",
+                        "instance_id": target_iid,
+                        "message": "当前 Worker 引擎运行中不支持实时热注入，请使用「打断并改向续跑」(interrupt_resume)。",
+                    }
+
+        # 3. Direct fallback to verified detached run directory strictly inside `<data_dir>/runs/<instance_id>/`
         runs_root = os.path.realpath(
             getattr(self.config, "runs_dir", None) or os.path.join(self.config.data_dir, "runs")
         )
@@ -5439,7 +6008,16 @@ class FulcrumKernel:
 
         if os.path.isdir(real_run_dir) and not os.path.exists(os.path.join(real_run_dir, RESULT_FILE)):
             meta = read_json_file(os.path.join(real_run_dir, META_FILE))
-            has_spec = os.path.isfile(os.path.join(real_run_dir, SPEC_FILE))
+            spec_data = read_json_file(os.path.join(real_run_dir, SPEC_FILE))
+            has_spec = spec_data is not None
+            if spec_data is not None and spec_data.get("supports_stream_stdin") is False:
+                return {
+                    "ok": False,
+                    "error": "live_inject_not_supported",
+                    "suggested_mode": "interrupt_resume",
+                    "instance_id": target_iid,
+                    "message": "当前 Worker 引擎运行中不支持实时热注入，请使用「打断并改向续跑」(interrupt_resume)。",
+                }
             with self._progress_lock:
                 tracked_by_card = target_iid in self._progress_msg_to_instance.values()
             terminal_states = ("done", "failed", "stopped", "interrupted", "released", "timeout")
@@ -5463,31 +6041,7 @@ class FulcrumKernel:
                         "source": "owner_inject",
                     },
                 )
-                _persist_live_role_updates()
-                self.event_bus.publish(
-                    "worker.injected",
-                    {
-                        "instance_id": target_iid,
-                        "method": "live_inbox",
-                        "sender": sender,
-                        "instruction": effective_text[:500],
-                        "tier": clean_tier or old_tier,
-                        "added_domains": added_domains,
-                    },
-                )
-                out_fb: Dict[str, Any] = {
-                    "ok": True,
-                    "mode": "live_inject",
-                    "instance_id": target_iid,
-                    "method": "live_inbox",
-                    "detail": inbox_path,
-                    "tier": clean_tier or old_tier,
-                    "added_domains": added_domains,
-                }
-                if new_max_cr is not None:
-                    out_fb["max_cr_rounds"] = new_max_cr
-                    out_fb["cr_round_exceeds_new_tier_cap"] = cr_exceeds_cap
-                return out_fb
+                return _finish_injected("live_inbox", inbox_path)
             except OSError as exc:
                 return {"ok": False, "error": str(exc), "instance_id": target_iid}
 
@@ -5495,6 +6049,352 @@ class FulcrumKernel:
             "ok": False,
             "error": detail or "instance_not_injectable",
             "instance_id": target_iid,
+        }
+
+    def guide_worker(
+        self,
+        instance_id: str,
+        instruction: str,
+        *,
+        mode: str = "auto",
+        sender: str = "owner",
+        session_scope: str = "owner",
+        tier: str = "",
+        domains: Optional[Sequence[str]] = None,
+        required_checks: Optional[Sequence[str]] = None,
+    ) -> Dict[str, Any]:
+        """Unified observer direct-steering entry point for any Worker instance.
+
+        Modes:
+        - `auto`: running + supports_stream_stdin -> `live_inject`;
+                  running + non-streaming (e.g. Codex) -> returns explicit `live_inject_not_supported` with `suggested_mode="interrupt_resume"`;
+                  idle / warm_standby / done / failed / stopped -> `followup` in-place continuation preserving session & worktree.
+        - `live_inject`: 0-Token non-interrupting stdin injection.
+        - `interrupt_resume`: gracefully stops active run (keeping worktree + session_id) and resumes immediately with guidance.
+        - `followup`: resumes a non-running, non-released worker in-place with guidance.
+        """
+        if normalize_session_scope(session_scope) == "external_readonly":
+            return {"ok": False, "error": "readonly_scope_forbidden", "instance_id": str(instance_id or "")}
+
+        raw_iid = str(instance_id or "").strip()
+        if not self._is_safe_instance_id(raw_iid):
+            return {"ok": False, "error": "invalid_instance_id", "instance_id": raw_iid}
+
+        eff_mode = str(mode or "auto").strip().lower()
+        if eff_mode not in ("auto", "live_inject", "interrupt_resume", "followup"):
+            return {"ok": False, "error": "invalid_guide_mode", "instance_id": raw_iid}
+
+        text = str(instruction or "").strip()
+        prompts_cfg = getattr(self.config, "prompts", None)
+        clean_tier = normalize_tier(tier, default="", strict=True) if str(tier or "").strip() else ""
+        clean_domains = normalize_domains(domains, prompts_config=prompts_cfg, strict=True) if domains else []
+        clean_checks = sanitize_required_checks(required_checks, strict=True) if required_checks else []
+        if not text and not clean_tier and not clean_domains and not clean_checks:
+            return {"ok": False, "error": "empty_instruction", "instance_id": raw_iid}
+
+        pool_inst, rec = self._find_instance_records(raw_iid)
+        if pool_inst is None and rec is None:
+            return {"ok": False, "error": "instance_not_found", "instance_id": raw_iid}
+
+        target_iid = (
+            pool_inst.instance_id
+            if pool_inst is not None
+            else (rec.instance_id if (rec is not None and rec.instance_id) else raw_iid)
+        )
+        cur_item = self._session_to_instance_dict(rec, pool_inst)
+        cur_status = str(cur_item.get("status") or "idle").strip().lower()
+        if cur_status == "released":
+            return {"ok": False, "error": "instance_released", "instance_id": target_iid}
+        if cur_status == "queued":
+            return {"ok": False, "error": "instance_queued", "instance_id": target_iid}
+        if cur_status == "waiting_gate":
+            return {
+                "ok": False,
+                "error": "instance_waiting_gate",
+                "instance_id": target_iid,
+                "message": "该 Worker 正在等待 L2 决策卡签批，请先前往「决策与授权」处理后再继续。",
+            }
+        if rec is not None and rec.conversational and rec.seat_id == self.config.chief.id:
+            return {
+                "ok": False,
+                "error": "cannot_guide_chief_session",
+                "instance_id": target_iid,
+                "message": "主控对话请直接在「助理对话」视图交互，无需通过 Worker 观测台指导。",
+            }
+
+        is_running = cur_status in RUNNING_STATUSES
+        supports_stdin = bool(cur_item.get("supports_stream_stdin"))
+
+        if eff_mode == "live_inject":
+            return self.inject_worker_live(
+                target_iid,
+                text,
+                sender=sender,
+                session_scope=session_scope,
+                tier=clean_tier,
+                domains=clean_domains,
+                required_checks=clean_checks,
+            )
+
+        if eff_mode == "auto" and is_running:
+            if supports_stdin:
+                return self.inject_worker_live(
+                    target_iid,
+                    text,
+                    sender=sender,
+                    session_scope=session_scope,
+                    tier=clean_tier,
+                    domains=clean_domains,
+                    required_checks=clean_checks,
+                )
+            return {
+                "ok": False,
+                "error": "live_inject_not_supported",
+                "suggested_mode": "interrupt_resume",
+                "instance_id": target_iid,
+                "message": "当前 Worker 引擎运行中不支持中途热注入，请点击「打断并改向续跑」(interrupt_resume) 保留工作树与上下文立刻按新指导继续。",
+            }
+
+        if eff_mode == "followup" and is_running:
+            return {
+                "ok": False,
+                "error": "instance_is_running",
+                "suggested_mode": "live_inject" if supports_stdin else "interrupt_resume",
+                "instance_id": target_iid,
+                "message": "Worker 正在运行中，请改用 live_inject（热注入）或 interrupt_resume（打断并改向续跑）。",
+            }
+
+        # Goal-managed workers (`source_adapter == "kernel"`) rely on GoalEngine callbacks & planner lifecycle;
+        # live_inject (handled above) is safe, while interrupt_resume/followup must go through Goal notes.
+        if rec is not None and rec.source_adapter == "kernel":
+            return {
+                "ok": False,
+                "error": "goal_managed_worker",
+                "instance_id": target_iid,
+                "message": "该 Worker 由 Goal 委托编排托管（不支持手动打断续跑或脱离 Goal 追单）；运行中的 Claude 实例请用实时热注入，或前往「执行记录 → 补充要求」引导 Goal 编排。",
+            }
+
+        # Validate non-empty effective body BEFORE stopping any running worker (prevents noop kill!)
+        delta_block = format_live_role_delta_block(
+            worker_role=rec.worker_role if rec is not None else "",
+            exec_mode=rec.exec_mode if rec is not None else "",
+            old_tier=rec.tier if rec is not None else "",
+            new_tier=clean_tier,
+            added_domains=[d for d in clean_domains if rec is None or d not in rec.domains],
+            required_checks=clean_checks,
+            prompts_config=prompts_cfg,
+        )
+        effective_body = f"{delta_block}\n\n{text}".strip() if delta_block else text
+        if not effective_body:
+            return {
+                "ok": True,
+                "mode": "noop",
+                "noop": True,
+                "instance_id": target_iid,
+                "detail": "no_effective_changes",
+            }
+
+        # Execute interrupt_resume (when running) or followup (when non-running) in-place, preserving session, slot & topic lock.
+        was_running = is_running
+        if was_running:
+            self.stop_instance(target_iid, _drain_pending=False, _release_topic=False)
+            pool_inst, rec = self._find_instance_records(target_iid)
+
+        action_mode = "interrupt_resume" if was_running else "followup"
+        header = (
+            f"[Owner direct guidance — interrupted previous turn & redirected by {sender}]:"
+            if was_running
+            else f"[Owner follow-up guidance ({sender})]:"
+        )
+        guided_prompt = f"{header}\n{effective_body}"
+        relaunched = False
+
+        def _cleanup_aborted_relaunch() -> None:
+            if was_running and not relaunched:
+                try:
+                    self.topics.release_holder(target_iid, summary="Interrupted guide failed to relaunch", is_error=True)
+                except Exception:
+                    pass
+                self._drain_pending_dispatches()
+                self.goals.wake.set()
+
+        try:
+            # Pool-only instance (no SessionRecord)
+            if rec is None:
+                assert pool_inst is not None
+                try:
+                    send_mode = self.worker_pool.send(pool_inst.instance_id, guided_prompt, allow_stopped=True)
+                except WorkerCapacityError:
+                    return {"ok": False, "error": "worker_capacity_full", "instance_id": target_iid}
+                except Exception as exc:
+                    return {"ok": False, "error": str(exc), "instance_id": target_iid}
+                relaunched = True
+                self._emit_owner_guidance_event(
+                    instance_id=target_iid,
+                    task_id=pool_inst.task_id or target_iid,
+                    seat_id=pool_inst.profile_id or pool_inst.agent_id,
+                    seat_name=pool_inst.profile_id or pool_inst.agent_id,
+                    mode=action_mode,
+                    method=send_mode,
+                    sender=sender,
+                    instruction=effective_body,
+                )
+                self.event_bus.publish("instance.updated", self._session_to_instance_dict(None, pool_inst))
+                return {
+                    "ok": True,
+                    "mode": action_mode,
+                    "method": send_mode,
+                    "instance_id": target_iid,
+                    "task_id": pool_inst.task_id,
+                    "status": "running",
+                }
+
+            # Reclaim idle slot outside _dispatch_lock if total/write budget is full
+            eff_exec_mode = resolve_exec_mode(rec.exec_mode, "", rec.session_scope)
+            with self._dispatch_lock:
+                need_total = self.active_worker_count() >= self.max_concurrent_workers()
+                need_write = (
+                    not need_total
+                    and eff_exec_mode != "read"
+                    and self.active_write_worker_count() >= self.max_write_workers()
+                )
+            if need_total:
+                self.worker_pool.reclaim_one_idle()
+            elif need_write:
+                self.worker_pool.reclaim_one_idle(exec_mode="write")
+
+            work_dir = next(
+                (w.get("worktree_path", "") for w in (rec.worktrees or {}).values() if w.get("worktree_path") and os.path.isdir(w.get("worktree_path", ""))),
+                "",
+            )
+            if not work_dir and rec.workspace and os.path.isdir(rec.workspace):
+                work_dir = rec.workspace
+            if not work_dir and pool_inst is not None and pool_inst.workspace and os.path.isdir(pool_inst.workspace):
+                work_dir = pool_inst.workspace
+            if not work_dir:
+                work_dir = self.config.workspace_root
+
+            eff_checks = clean_checks if clean_checks else list(rec.required_checks or [])
+
+            # Lock hygiene: strictly memory + SQLite state transition under `_dispatch_lock`;
+            # NEVER invoke TopicCoordinator or WorkerPool termination/drain while holding `_dispatch_lock`.
+            lock_err = ""
+            try:
+                with self._dispatch_lock:
+                    if self._closing:
+                        lock_err = "kernel_stopping"
+                    elif self.is_session_active(rec):
+                        lock_err = "instance_already_running"
+                    elif self.active_worker_count() >= self.max_concurrent_workers() or (
+                        eff_exec_mode != "read" and self.active_write_worker_count() >= self.max_write_workers()
+                    ):
+                        lock_err = "worker_capacity_full"
+                    else:
+                        seat, spec = self.resolve_dynamic_target(
+                            worker=rec.profile_id or "auto",
+                            agent=rec.agent_id,
+                            model=rec.model,
+                            effort=rec.effort,
+                            profile=rec.profile_id,
+                            workspace=work_dir,
+                            permission_mode="read_only" if eff_exec_mode == "read" else "",
+                            session_scope=rec.session_scope,
+                            worker_role=rec.worker_role,
+                            exec_mode=eff_exec_mode,
+                            tier=clean_tier or rec.tier,
+                            cr_round=rec.cr_round or 1,
+                            max_cr_rounds=rec.max_cr_rounds or None,
+                            cr_scope=rec.cr_scope,
+                            domains=list(dict.fromkeys([*rec.domains, *clean_domains])),
+                            required_checks=eff_checks,
+                            has_repo=bool(rec.worktrees),
+                        )
+                        explicit_seat = spec.get("explicit_seat_id") or ""
+                        seat_qkey = f"seat:{explicit_seat}" if explicit_seat else ""
+                        if seat_qkey and seat_qkey in self._active_by_queue:
+                            lock_err = "seat_busy"
+                        else:
+                            if clean_tier and clean_tier != rec.tier:
+                                rec.tier = clean_tier
+                                if rec.worker_role in REVIEW_ROLES:
+                                    rec.max_cr_rounds = resolve_max_cr_rounds(clean_tier, prompts_config=prompts_cfg)
+                            if clean_domains:
+                                rec.domains = list(dict.fromkeys([*rec.domains, *clean_domains]))
+                            if clean_checks:
+                                rec.required_checks = list(eff_checks)
+                            rec.workspace = work_dir
+                            safe_step = self._scrub_for_telemetry(text)[:70]
+                            rec.sticky_closed = False
+                            rec.status = "running"
+                            rec.last_step = f"Guided ({action_mode}): {safe_step}"
+                            rec.updated_at = time.time()
+                            self.store.upsert_session(rec)
+                            self._active_sessions[rec.task_id] = rec
+                            self._active_worker_tasks[rec.task_id] = rec
+                            if seat_qkey:
+                                self._active_by_queue[seat_qkey] = rec
+                            relaunched = True
+            except (ValueError, PermissionError) as exc:
+                return {"ok": False, "error": str(exc), "instance_id": target_iid}
+
+            if lock_err:
+                return {"ok": False, "error": lock_err, "instance_id": target_iid}
+        finally:
+            if was_running and not relaunched:
+                _cleanup_aborted_relaunch()
+
+        self._emit_owner_guidance_event(
+            instance_id=target_iid,
+            task_id=rec.task_id,
+            seat_id=rec.seat_id,
+            seat_name=rec.seat_name,
+            mode=action_mode,
+            method="resume_session",
+            sender=sender,
+            instruction=effective_body,
+        )
+        updated_item = self._session_to_instance_dict(rec, self.worker_pool.get_instance(target_iid))
+        self.event_bus.publish("instance.updated", updated_item)
+        self.event_bus.publish("fleet.updated", self.fleet_snapshot())
+
+        role_ctx = {
+            "base_ref": "",
+            "has_repo": bool(rec.worktrees),
+            "agent_id": spec["agent_id"],
+            "prompts_snapshot": spec.get("prompts_snapshot"),
+            "prompt_exec_mode": spec.get("prompt_exec_mode", ""),
+        }
+
+        def _launch_guided() -> None:
+            try:
+                run_res = self._run_session(
+                    seat,
+                    rec,
+                    guided_prompt,
+                    work_dir=work_dir,
+                    required_checks=eff_checks,
+                    role_ctx=role_ctx,
+                )
+                if isinstance(run_res, dict) and not run_res.get("ok"):
+                    self.abort_reserved_goal_turn(seat.id, rec, str(run_res.get("error") or "guided_launch_failed"))
+            except Exception as exc:
+                self.abort_reserved_goal_turn(seat.id, rec, str(exc))
+
+        threading.Thread(
+            target=_launch_guided,
+            daemon=True,
+            name=f"fulcrum-guide-{rec.task_id[-6:]}",
+        ).start()
+
+        return {
+            "ok": True,
+            "mode": action_mode,
+            "method": "resume_session",
+            "instance_id": target_iid,
+            "task_id": rec.task_id,
+            "session_id": rec.session_id,
+            "status": "running",
+            "workspace": work_dir,
         }
 
     # ── Outbound Broadcast Helpers ────────────────────────────────────────────

@@ -23,6 +23,7 @@
         <button class="nav-item active" data-view="chat"><span class="nav-ico">💬</span><span class="nav-title">助理对话</span></button>
         <button class="nav-item" data-view="goals"><span class="nav-ico">📑</span><span class="nav-title">执行记录</span> <span class="badge badge-warn hidden" id="badge-goals"></span></button>
         <button class="nav-item" data-view="instances"><span class="nav-ico">🧭</span><span class="nav-title">动态实例</span> <span class="badge badge-warn hidden" id="badge-instances"></span></button>
+        <button class="nav-item" data-view="observer"><span class="nav-ico">👁️</span><span class="nav-title">Worker 观测台</span> <span class="badge badge-warn hidden" id="badge-observer"></span></button>
         <button class="nav-item" data-view="decisions"><span class="nav-ico">⚖️</span><span class="nav-title">决策与授权</span> <span class="badge badge-warn hidden" id="badge-decisions"></span></button>
         <button class="nav-item" data-view="ops"><span class="nav-ico">⚡</span><span class="nav-title">自动化与黑板</span></button>
         <button class="nav-item" data-view="setup"><span class="nav-ico">⚙️</span><span class="nav-title">设置</span> <span class="badge badge-err hidden" id="badge-setup">!</span></button>
@@ -282,6 +283,93 @@
             <div id="instance-output-events" class="telemetry-feed" style="max-height: 30vh;"></div>
             <form method="dialog" style="margin-top:10px;"><button class="btn-sm">关闭</button></form>
           </dialog>
+        </div>
+      </section>
+
+      <!-- Live Worker Observer & Direct Steering View -->
+      <section id="view-observer" class="view">
+        <div class="observer-shell">
+          <aside class="observer-list-pane" aria-label="Worker 实例观测列表">
+            <div class="observer-pane-head">
+              <div>
+                <h2 style="margin:0; font-size:15px;">Worker 队列</h2>
+                <div class="muted" id="observer-list-summary">加载中…</div>
+              </div>
+              <button type="button" class="btn-sm" id="btn-observer-refresh" title="刷新观测状态">🔄</button>
+            </div>
+            <div class="observer-filter-bar" id="observer-filter-bar">
+              <button type="button" class="obs-tab active" data-obs-filter="all">全部</button>
+              <button type="button" class="obs-tab" data-obs-filter="active">运行中</button>
+              <button type="button" class="obs-tab" data-obs-filter="stuck">疑似卡住</button>
+              <button type="button" class="obs-tab" data-obs-filter="done">已结束</button>
+            </div>
+            <div id="observer-worker-list" class="observer-worker-list"></div>
+          </aside>
+
+          <div class="observer-main-pane">
+            <div id="observer-empty" class="observer-empty">
+              <div style="font-size:32px; margin-bottom:8px;">👁️</div>
+              <h3 style="margin:0 0 6px;">选择一个 Worker 开始实时观测与直接指导</h3>
+              <p class="muted">左侧展示所有运行中与历史 Worker 的实时健康灯、已跑时长与静默秒数；点击任意实例即可实时围观工具执行流，并随时热注入或打断改向。</p>
+            </div>
+
+            <div id="observer-detail" class="observer-detail hidden">
+              <div class="observer-vitals-bar">
+                <div class="observer-vitals-left">
+                  <div class="observer-title-row">
+                    <span class="obs-health-pill" id="obs-health-badge">🟢 活跃推进</span>
+                    <strong id="obs-worker-title" class="obs-worker-title">-</strong>
+                    <code id="obs-worker-id" class="obs-worker-id">-</code>
+                  </div>
+                  <div class="muted" id="obs-health-reason">-</div>
+                  <div class="observer-timing-row" id="obs-timing"></div>
+                </div>
+                <div class="observer-vitals-actions">
+                  <button type="button" class="btn-sm" id="obs-btn-refresh">🔄 刷新</button>
+                  <button type="button" class="btn-sm" id="obs-btn-keep">🔒 Keep-Open</button>
+                  <button type="button" class="btn-sm btn-danger" id="obs-btn-stop">⏹️ 急停</button>
+                  <button type="button" class="btn-sm btn-danger" id="obs-btn-release">🗑️ 释放</button>
+                </div>
+              </div>
+
+              <div class="observer-meta-strip" id="obs-meta-strip"></div>
+
+              <div class="observer-toolbar">
+                <div class="observer-stream-tabs" id="obs-stream-tabs">
+                  <button type="button" class="obs-tab active" data-obs-tab="all">全部事件</button>
+                  <button type="button" class="obs-tab" data-obs-tab="tools">工具与指导</button>
+                  <button type="button" class="obs-tab" data-obs-tab="thinking">含思考过程</button>
+                  <button type="button" class="obs-tab" data-obs-tab="result">📄 最新结果</button>
+                  <button type="button" class="obs-tab" data-obs-tab="stderr">⚠️ stderr</button>
+                </div>
+                <div class="observer-toolbar-right">
+                  <span class="pill" id="obs-event-count">0 条事件</span>
+                  <label class="obs-autoscroll-label">
+                    <input type="checkbox" id="obs-autoscroll" checked />
+                    <span>自动滚底</span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="observer-stream-wrap" id="obs-stream-wrap">
+                <div id="obs-timeline" class="obs-timeline" role="log" aria-label="Worker 实时执行流"></div>
+                <div id="obs-result-panel" class="obs-aux-panel hidden"></div>
+                <pre id="obs-stderr-panel" class="obs-stderr-pre hidden"></pre>
+              </div>
+
+              <div class="observer-composer">
+                <div class="obs-steer-hint" id="obs-steer-hint">选择 Worker 后可实时指导</div>
+                <form id="obs-guide-form" class="obs-guide-form">
+                  <textarea id="obs-guide-input" rows="2" placeholder="直接给这个 Worker 下达现场指导（例如：先别改 auth.py，优先修复单测里的超时问题；Ctrl/Cmd+Enter 发送）…"></textarea>
+                  <div class="obs-guide-buttons">
+                    <button type="submit" class="btn-primary" id="obs-btn-guide-primary">⚡ 实时指导</button>
+                    <button type="button" class="btn-sm btn-warn" id="obs-btn-guide-interrupt" title="优雅停掉当前跑偏或卡住的轮次，保留工作树和会话上下文，立刻带着你的指导续跑">🔄 打断并改向续跑</button>
+                  </div>
+                </form>
+                <div id="obs-guide-feedback" class="form-status" role="status"></div>
+              </div>
+            </div>
+          </div>
         </div>
       </section>
 

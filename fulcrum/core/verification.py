@@ -10,7 +10,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from fulcrum.core.guardrails import redact_secrets
+from fulcrum.core.guardrails import check_dangerous_command, redact_secrets
 from fulcrum.core.runtime import kill_process_group
 
 DEFAULT_CHECK_TIMEOUT_SEC = 120.0
@@ -507,6 +507,23 @@ def run_required_checks(
             if not preset_res.passed:
                 all_passed = False
             results.append(preset_res)
+            continue
+
+        # Defense-in-depth L3 guardrail on shell verification commands before spawning /bin/sh -c
+        l3_hit = check_dangerous_command(cmd, cwd=work_dir)
+        if l3_hit is not None:
+            rule_id, snippet = l3_hit
+            all_passed = False
+            results.append(
+                CheckResult(
+                    command=cmd,
+                    exit_code=-1,
+                    passed=False,
+                    timed_out=False,
+                    output_tail=f"[L3 Guardrail Blocked: {rule_id}] {snippet}",
+                    duration_sec=0.0,
+                )
+            )
             continue
 
         started = time.monotonic()

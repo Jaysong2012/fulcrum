@@ -162,8 +162,10 @@ CLI 按 `--config`、`FULCRUM_CONFIG`、已有的 `./config.json`、`~/.fulcrum/
 | `python3 -m fulcrum agents list [--json]` | 列出所有已注册 `AgentCliAdapter` 适配器、二进制路径、网关协议与能力矩阵。 |
 | `python3 -m fulcrum agents probe [--agent <id>] [--timeout 15] [--json]` | 并发执行本机 Agent CLI 实时探活与登录态检查。 |
 | `python3 -m fulcrum worker spawn [--agent <id>] [--model <m>] [--effort <e>] [--profile <p>] [--role architect\|coding\|review\|research\|audit] [--mode\|--exec-mode auto\|read\|write] [--tier t0\|t1\|t2] [--cr-scope full\|incremental] [--domain ...] [--require-check <命令>] [--topic <key>] [--leader <leader_key>] [--worktree <策略>] [--repo <r>] [--branch <b>] [--keep-open] [--title <t>] (--prompt <p> \| --prompt-file <path>)` | 拉起动态 Worker CLI 实例，支持角色分层 Prompt、读写分级模式、分级治理、`required_checks`、`topic_key` 与归属 `caller_leader_key`（达到并发预算上限时自动排队）。 |
-| `python3 -m fulcrum worker list [--all] [--agent <id>] [--status <s>] [--json]` | 查看动态实例列表（`instance_id`、`agent_id`、`model`、`status`、`keep_open`）。 |
-| `python3 -m fulcrum worker read <instance_id> [--since N] [--json]` | 读取实例状态、最近输出与增量流式事件。 |
+| `python3 -m fulcrum worker list [--all] [--agent <id>] [--status <s>] [--json]` | 查看动态实例列表（含健康灯、已跑/静默秒数、当前工具与 `keep_open`）。 |
+| `python3 -m fulcrum worker read <instance_id> [--since N] [--json]` | 读取实例状态、生命体征、脱敏 `stderr_tail`、最近输出与统一 SQLite `after_id` 增量流式事件。 |
+| `python3 -m fulcrum worker watch <instance_id> [--interval 1.5] [--once] [--json]` | 终端实时滚动观测 Worker 的健康状态、已跑/静默秒数、工具/思考/指导流与 `stderr` 尾部。 |
+| `python3 -m fulcrum worker guide <instance_id> <指导> [--mode auto\|live_inject\|interrupt_resume\|followup] [--interrupt] [--json]` | 直接指导运行中或已暂停的 Worker（Claude 支持 0-Token 实时热注入；Codex/Claude 支持 `--interrupt` 打断并保留工作树续跑；非运行态原地续跑）。 |
 | `python3 -m fulcrum worker stop <instance_id> [--json]` | 安全停止运行中的动态实例并释放槽位。 |
 | `python3 -m fulcrum worker release <instance_id> [--json]` | 清除 `keep_open`、终止并彻底释放动态实例。 |
 | `python3 -m fulcrum worker keep-open <instance_id> [--off] [--json]` | 开启或关闭实例的空闲回收保护（`keep_open`）。 |
@@ -197,6 +199,8 @@ python3 -m fulcrum worker spawn \
   --title "检查边界回归" \
   --prompt "阅读现有测试，指出一个重要但尚未覆盖的行为。"
 python3 -m fulcrum worker list
+python3 -m fulcrum worker watch <instance_id>
+python3 -m fulcrum worker guide <instance_id> "先重点检查线程安全边界条件"
 python3 -m fulcrum worker read <instance_id>
 python3 -m fulcrum worker keep-open <instance_id> --off
 python3 -m fulcrum worker release <instance_id>
@@ -224,7 +228,9 @@ python3 -m fulcrum worker release <instance_id>
 | `#N 1` / `#N 2` / `#N 拒绝 <原因>` | 按稳定短编号 `#N` 0-Token 秒批 5 段自包含 L2 决策卡片。 |
 | `/approve <id> [说明]` | 批准待决项（不填说明时默认采用助理建议）。 |
 | `/reject <id> [原因]` | 拒绝待决项（委托级 Gate 终止委托；任务级 Gate 仅失败该子任务，不影响并行兄弟任务）。 |
-| `/inject <instance_id> <指令>` | 0-Token 向在途 Worker 热注入指令（直接回复活进度卡也可触发）。 |
+| `/watch [instance_id]` | 0-Token 实时观测总览（健康灯、已跑/静默秒数、当前工具）或单实例步骤轨迹与 `stderr` 尾部（仅负责人可用）。 |
+| `/steer <instance_id> [--interrupt] <指导>` | 现场直接指导 Worker（Claude 活跃走 0-Token 实时热注入；Codex/Claude 支持 `--interrupt` 保留工作树与上下文打断改向续跑；非运行态自动追单续跑；仅负责人可用）。 |
+| `/inject <instance_id> <指令>` | 0-Token 向支持流式 stdin 的在途 Worker 热注入指令（对 Codex 等非流式引擎明确提示改用 `/steer --interrupt`，绝不静默丢弃）。 |
 | `/gateway` / `/gateway auto` / `/gateway <id>` | 探测网关、恢复自动故障切换，或将兼容协议固定到指定网关。 |
 | `/stop` | 停止当前对话的运行任务并清空队列。 |
 | `/new` | 停止当前任务、清空队列，并在当前渠道开启新会话。 |
@@ -233,13 +239,15 @@ python3 -m fulcrum worker release <instance_id>
 
 ## Web 驾驶舱与核心 API
 
-本机 Web 驾驶舱（`http://127.0.0.1:7788`）内置 **5 个视图** 并通过 SSE（`/api/events`）实时推送状态：
+本机 Web 驾驶舱（`http://127.0.0.1:7788`）内置 **7 个视图** 并通过 SSE（`/api/events`）实时推送状态：
 
-1. **助理对话（`chat`）** — 与个人助理的默认对话入口，支持历史翻页、原对话 L2 签批卡片与自然语言改配置。
+1. **助理对话（`chat`）** — 与个人助理的默认对话入口，支持多 Leader 话题分片切换、0-Token 快捷命令、底部 Chief/Worker 实时进度条（一键跳转观测台）、Chief 一步直派 `dispatch`（Git 写任务自动隔离 Worktree + 0-Token 秒级交付）、原对话 L2 签批卡片与自然语言改配置。
 2. **执行记录（`goals`）** — 查看多批次委托、工单工作树与回并状态、按需阅读归档 `report.md`、实时流式日志及 L1 自治审计。
-3. **动态实例（`instances`）** — 三层超级工作台驾驶舱：顶部三层概览条（Layer 2 多 Leader 占用、Layer 3 总并发/写配额、待拍板 L2 `#N` 数量）、Leader 分片与 `Leader → Worker` 归属树卡片（含 Stop 控制）、已注册 Agent CLI 引擎卡片与一键 **探活全部 CLI**、手动动态派发面板（支持 `agent` / `profile` / `exec_mode` / `topic_key` / `required_checks` / `model` / `effort` / `worktree` / `repo` / `keep_open`），以及实时实例操控（查看事件 / `stop` / `release` / `keep-open`）。
-4. **决策与授权（`decisions`）** — 统一集中处理 `goal` 委托级、`task` 任务级非阻塞 Gate 与 `tool` 原生工具授权待决卡片。
-5. **设置（`setup`）** — 本机 CLI 重新检测、有序 N-Gateway 网关池管理、`agents` / `execution` / `profiles` 高级配置以及微信/飞书手机渠道绑定。
+3. **动态实例（`instances`）** — 三层超级工作台驾驶舱：顶部三层概览条（Layer 2 多 Leader 占用、Layer 3 总并发/写配额、待拍板 L2 `#N` 数量）、Leader 分片与 `Leader → Worker` 归属树卡片（含 Stop 控制与一键跳转观测台）、已注册 Agent CLI 引擎卡片与一键 **探活全部 CLI**、手动动态派发面板（支持角色分层 Prompt Dry-Run 预览），以及带健康灯与计时徽章的实时实例卡片。
+4. **Worker 观测台（`observer`）** — 独立分屏实时观测与现场直接指导视图：左侧队列按「疑似卡住 / 等待授权 / 运行中 / 待命 / 已结束」排序（含活跃 Goal Planner），右侧实时 SSE 时间线（`init`、`thinking` 心跳、可展开 `tool_use` / `tool_result`、高亮 `owner_guidance`、`stderr` 尾部），内置 5 态健康灯引擎（`active` / `quiet` / `waiting_permission` / `verifying` / `suspected_stuck`）与底部智能指导栏（Claude 支持 `⚡ 实时热注入`，Codex/Claude 支持 `🔄 打断并改向续跑`，非运行态支持 `▶️ 续跑指导`）。
+5. **决策与授权（`decisions`）** — 统一集中处理 `goal` 委托级、`task` 任务级非阻塞 Gate 与 `tool` 原生工具授权待决卡片。
+6. **自动化与黑板（`ops`）** — 可视化管理 Cron/Interval/Webhook 自动化规则、四态事项看板与 `TopicCoordinator` 协调锁 / 脱敏公共黑板。
+7. **设置（`setup`）** — 本机 CLI 重新检测、有序 N-Gateway 网关池管理、`agents` / `execution`（含可选 `chief_effort`） / `profiles` 高级配置以及微信/飞书个人与团队分级授权绑定。
 
 ### 超级工作台、LeaderPool 与动态派发核心 API
 
@@ -251,7 +259,8 @@ python3 -m fulcrum worker release <instance_id>
 | `POST /api/recall` | 接收 `{"adapter", "channel_id", "message_id"}` 触发 0-Token 消息撤回急停（`handle_recall`），严格校验 `session_scope`（跨作用域返回 `403`）。 |
 | `GET /api/agents[?probe=1&agent=<id>&timeout=15]` | 查询或实时探活已注册 Agent CLI 适配器及能力矩阵。 |
 | `GET /api/instances[?include_released=1&agent=<id>&status=<s>&limit=50]` | 查询动态实例列表，同时返回总并发、写配额、只读运行数与 `queued_dispatches_count`。 |
-| `GET /api/instances/<id>[?since=0]` | 读取指定实例状态、最近输出与增量流式事件。 |
+| `GET /api/instances/<id>[?since=0&include_stderr=1]` | 读取实例实时生命体征（`health_state`、`elapsed_sec`、`silent_sec`、`current_tool`、`tool_calls_count`、`steering_hint`）、脱敏 `stderr_tail`、最近输出与统一 SQLite `after_id` 增量流式事件。 |
+| `POST /api/instances/<id>/guide` | 统一现场直接指导接口（`mode`：`auto` \| `live_inject` \| `interrupt_resume` \| `followup`），支持 Claude 运行中 0-Token 热注入、Codex/Claude 显式 `409` 引导或保留工作树打断改向续跑，以及非运行态原地追单续跑；对 `external_readonly` 返回 `403`。 |
 | `POST /api/instances/<id>/stop` | 停止运行中的动态实例。 |
 | `POST /api/instances/<id>/release` | 取消 `keep_open`、终止并释放该动态实例槽位。 |
 | `POST /api/instances/<id>/keep-open` | 切换空闲回收保护（`{"enabled": true\|false}`）。 |

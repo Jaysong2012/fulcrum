@@ -19,10 +19,10 @@ Fulcrum 是在用户工作站上运行的个人助理内核。用户把目标、
 Fulcrum 采用清晰解耦的三层分立架构，彻底突破单助理串行瓶颈与读写混排互踩：
 
 ```text
-Layer 1 · 通道与 0-Token 快速面（adapters/、commands.py、handle_recall）
-  ├─ Web 5 视图回环驾驶舱 / 微信 / 飞书 / 自定义 ChannelAdapter
-  ├─ 0-Token 态势面板：/board · /team · /done · /status · /workers · /todo · /topics
-  └─ 0-Token 交互控制：#N 秒批 L2 · /inject 热注入 · handle_recall 撤回急停
+Layer 1 · 通道与 0-Token 快速面（adapters/、commands.py、observer.py、handle_recall）
+  ├─ Web 7 视图回环驾驶舱（含独立分屏 Worker 观测台）/ 终端 CLI / 微信 / 飞书 / 自定义 ChannelAdapter
+  ├─ 0-Token 态势与观测：/board · /team · /done · /watch · /status · /workers · /todo · /topics
+  └─ 0-Token 交互控制：#N 秒批 L2 · /steer 现场指导 · /inject 热注入 · handle_recall 撤回急停
                         │
                         ▼
 Layer 2 · 多实例 LeaderPool 与同群公开滑窗（leader_pool.py、leader_routing.py）
@@ -218,9 +218,9 @@ Fulcrum 将 L2 待决项按 `scope` 精细分层，避免单个子任务的阻�
 
 | 控制面 | 核心能力 |
 | --- | --- |
-| **CLI (`python3 -m fulcrum ...`)** | 环境与对话：`init`、`setup`、`doctor`、`serve`、`chat`（交互式终端 REPL 与单次/管道 CLI 对话）、`status`、`board [--json]`、`team [--json]`、`done [--json]`、`gateway`、`todo`<br>Layer 2 Leader 控制：`leaders list [--all] [--json]`、`leaders stop <leader_key> [--json]`<br>Agent 探活：`agents list`、`agents probe [--agent <id>]`<br>Prompt 调试：`prompts list`、`prompts preview [--profile/--role/--tier/--cr-scope/--domain/--require-check/--full]`<br>动态实例控制：`worker spawn`（支持 `--agent`/`--model`/`--effort`/`--profile`/`--role`/`--mode\|--exec-mode`/`--tier`/`--cr-scope`/`--domain`/`--require-check`/`--topic`/`--leader`/`--worktree`/`--keep-open`）、`worker list`、`worker read`、`worker stop`、`worker release`、`worker keep-open [--off]`<br>委托与工作树：`goal create\|list\|show\|note\|pause\|resume`、`dispatch`、`worktree`、`worktree-clean`、`decision log-l1\|ask-l2\|resolve-l2`<br>事件自动化：`automation list\|add\|run\|runs\|rm`（支持 `--trigger cron\|interval\|webhook`、`--precheck`、`--secret-env`） |
-| **IM 聊天命令（0-token 内核直出）** | `/board`、`/team`、`/done`、`/status`、`/workers`、`/agents [probe]`、`/goal <brief> \| <scope>`、`/goals`、`/items [status]`、`/topics`、`/todo`、`/approve <id> [说明]`、`/reject <id> [原因]`、`/inject <instance_id> <指令>`、`/gateway [auto\|<id>]`、`/stop`、`/new`；外加 `#N 1` / `#N 拒绝 原因` 0-Token 秒批、回复进度卡热注入、消息撤回急停（`handle_recall`）与自然语言修改配置（`external_readonly` 仅开放 `/agents` 与公开 `/topics`，禁读 `/board`/`/team`/`/done` 及主人私密命令） |
-| **Web 本机驾驶舱（5 个视图 + REST/SSE）** | 5 个视图：**助理对话**、**执行记录**、**动态实例**（三层概览条、Leader 分片与 `Leader → Worker` 归属树 + Stop 控制、探活全部 CLI、含 `worker_role`/`exec_mode`/`topic_key`/`required_checks` 的手动动态派发、`stop`/`release`/`keep-open`、实时流式日志）、**决策与授权**、**设置**<br>核心 REST API：`GET /api/leaders`、`POST /api/leaders/<leader_key>/stop`（及 `POST /api/leaders/stop`）、`GET /api/workbench/{board,team,done}`、`POST /api/recall`、`GET /api/agents`、`GET /api/instances`、`GET /api/instances/<id>`、`POST /api/instances/<id>/{stop,release,keep-open,inject}`、`POST /api/dispatch`、`GET /api/prompts`、`POST /api/prompts/preview`、`GET\|POST /api/automations`、`POST /api/automations/<id>/run`、`GET /api/automations/<id>/runs`、`DELETE /api/automations/<id>`、`POST /api/webhooks/<id>`、`GET\|POST /api/items`、`POST /api/items/<id>`、`GET /api/topics` |
+| **CLI (`python3 -m fulcrum ...`)** | 环境与对话：`init`、`setup`、`doctor`、`serve`、`service install\|start\|stop\|restart\|status\|logs\|uninstall`、`chat`（交互式终端 REPL 与单次/管道 CLI 对话）、`status`、`board [--json]`、`team [--json]`、`done [--json]`、`gateway`、`todo`<br>Layer 2 Leader 控制：`leaders list [--all] [--json]`、`leaders stop <leader_key> [--json]`<br>Agent 探活：`agents list`、`agents probe [--agent <id>]`<br>Prompt 调试：`prompts list`、`prompts preview [--profile/--role/--tier/--cr-scope/--domain/--require-check/--full]`<br>动态实例观测与控制：`worker spawn`、`worker list`、`worker read`、`worker watch [--interval 1.5] [--once]`、`worker guide <id> "<指导>" [--mode auto\|live_inject\|interrupt_resume\|followup] [--interrupt]`、`worker stop`、`worker release`、`worker keep-open [--off]`<br>委托与工作树：`goal create\|list\|show\|note\|pause\|resume`、`dispatch`、`worktree`、`worktree-clean`、`decision log-l1\|ask-l2\|resolve-l2`<br>事件自动化与韧性：`automation list\|add\|run\|runs\|rm`、`gc`、`waves` |
+| **IM 聊天命令（0-token 内核直出）** | `/board`、`/team`、`/done`、`/watch [instance_id]`、`/steer <instance_id> [--interrupt] <指导>`、`/status`、`/workers`、`/agents [probe]`、`/goal <brief> \| <scope>`、`/goals`、`/items [status]`、`/topics`、`/todo`、`/approve <id> [说明]`、`/reject <id> [原因]`、`/inject <instance_id> <指令>`、`/gateway [auto\|<id>]`、`/stop`、`/new`；外加 `#N 1` / `#N 拒绝 原因` 0-Token 秒批、Chief 一步直派（独立 JSON `{"action":"dispatch",...}`，带路径边界与 Git 自动隔离 Worktree 及 0-Token 原频道直达交付）、消息撤回急停（`handle_recall`）与自然语言修改配置（`external_readonly` 仅开放 `/agents` 与公开 `/topics`，禁读 `/board`/`/team`/`/done`/`/watch` 及主人私密命令） |
+| **Web 本机驾驶舱（7 个视图 + REST/SSE）** | 7 个视图：**助理对话**（含底部实时进度条与一键观测跳转）、**执行记录**、**动态实例**（三层概览条、Leader 分片与 `Leader → Worker` 归属树 + Stop/观测控制、探活全部 CLI、含角色分层 Prompt 预览的手动动态派发）、**Worker 观测台**（独立分屏实时 SSE 流、5 态健康灯/疑似卡住感知、活跃 Goal Planner 透出、`init`/`thinking` 心跳、脱敏 `stderr` 尾部、智能现场直接热注入或打断改向续跑）、**决策与授权**、**自动化与黑板**、**设置**<br>核心 REST API：`GET /api/leaders`、`POST /api/leaders/<leader_key>/stop`（及 `POST /api/leaders/stop`）、`GET /api/workbench/{board,team,done}`、`POST /api/recall`、`GET /api/agents`、`GET /api/instances`、`GET /api/instances/<id>[?since=0&include_stderr=1]`（统一 SQLite `after_id` 单调游标）、`POST /api/instances/<id>/{stop,release,keep-open,inject,guide}`、`POST /api/dispatch`、`GET /api/prompts`、`POST /api/prompts/preview`、`GET\|POST /api/automations`、`POST /api/automations/<id>/run`、`GET /api/automations/<id>/runs`、`DELETE /api/automations/<id>`、`POST /api/webhooks/<id>`、`GET\|POST /api/items`、`POST /api/items/<id>`、`GET /api/topics` |
 
 ---
 
@@ -240,5 +240,6 @@ python3 -m unittest discover -s tests -p 'test_interactive_ux.py' -v        # �
 python3 -m unittest discover -s tests -p 'test_topic_coordinator.py' -v     # 验证 SessionScope 隔离与 TopicCoordinator
 python3 -m unittest discover -s tests -p 'test_dynamic_dispatch.py' -v      # 验证动态派发、工作树策略与任务级 Gate
 python3 -m unittest discover -s tests -p 'test_goal_workflow.py' -v         # 验证委托全链路、跨批次工作树延续与重启恢复
-python3 -m unittest discover -s tests -v                                    # 运行全部 27 个单元与端到端测试模块
+python3 -m unittest discover -s tests -p 'test_worker_observer.py' -v       # 验证 Worker 观测台、5态健康灯、直接指导、一步直派与安全边界
+python3 -m unittest discover -s tests -v                                    # 运行全部 31 个单元与端到端测试模块
 ```

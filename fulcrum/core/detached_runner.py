@@ -268,6 +268,7 @@ class DetachedWorkerRunner:
         self._session_id = str(spec.get("session_id") or "")
         self._keep_open = bool(spec.get("keep_open", False))
         self._started_wall = time.time()
+        self._last_output_wall = self._started_wall
         self._started_mono = awake_clock()
         self._turn_start_mono = self._started_mono
         self._last_output_mono = self._started_mono
@@ -342,6 +343,7 @@ class DetachedWorkerRunner:
             self._started_mono += waited
             self._turn_start_mono += waited
             self._last_output_mono = now
+            self._last_output_wall = time.time()
 
     def _write_meta(self, *, status: Optional[str] = None, consumed: Optional[bool] = None) -> None:
         now = time.time()
@@ -368,7 +370,7 @@ class DetachedWorkerRunner:
                 "status": self._status,
                 "started_at": self._started_wall,
                 "last_heartbeat_at": now,
-                "last_output_at": self._started_wall + max(0.0, self._last_output_mono - self._started_mono),
+                "last_output_at": self._last_output_wall,
                 "keep_open": self._keep_open,
                 "turn_count": self._turn_count,
                 "waiting_permission": self._is_waiting_permission_locked(),
@@ -464,6 +466,7 @@ class DetachedWorkerRunner:
                     if self._inflight_turns == 0:
                         self._turn_start_mono = now_mono
                     self._last_output_mono = now_mono
+                    self._last_output_wall = time.time()
                     self._inflight_turns += 1
                     self._status = "running"
             self._write_meta()
@@ -579,6 +582,7 @@ class DetachedWorkerRunner:
                 for line in proc.stderr:
                     with self._lock:
                         self._last_output_mono = awake_clock()
+                        self._last_output_wall = time.time()
                     log.write(self._scrub(line))
                     log.flush()
 
@@ -650,6 +654,8 @@ class DetachedWorkerRunner:
                 self._started_mono = awake_clock()
                 self._turn_start_mono = self._started_mono
                 self._last_output_mono = self._started_mono
+                self._started_wall = time.time()
+                self._last_output_wall = self._started_wall
             self._write_meta(status="running")
 
             stderr_thread = self._capture_stderr(proc)
@@ -672,6 +678,7 @@ class DetachedWorkerRunner:
             for raw_line in iter(proc.stdout.readline, ""):
                 with self._lock:
                     self._last_output_mono = awake_clock()
+                    self._last_output_wall = time.time()
                 if self.adapter is not None:
                     parsed = self.adapter.parse_stream_line(
                         raw_line,

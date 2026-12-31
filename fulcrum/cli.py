@@ -10,6 +10,7 @@ import shutil
 import signal
 import sys
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -666,10 +667,20 @@ def cmd_worker(args: argparse.Namespace) -> int:
             print("  (none)")
             return 0
         for inst in items:
+            icon = inst.get("health_icon") or ""
+            hlabel = inst.get("health_label") or inst.get("status")
             model = f" model={inst['model']}" if inst.get("model") else ""
             ko = " [keep_open]" if inst.get("keep_open") else ""
-            step = f" — {inst['last_step']}" if inst.get("last_step") else ""
-            print(f"  [{inst['instance_id']}] agent={inst.get('agent_id')}{model} status={inst.get('status')}{ko}{step}")
+            timing = []
+            if inst.get("elapsed_sec") is not None:
+                timing.append(f"elapsed={int(inst['elapsed_sec'])}s")
+            if inst.get("silent_sec") is not None:
+                timing.append(f"silent={int(inst['silent_sec'])}s")
+            t_str = f" ({', '.join(timing)})" if timing else ""
+            step_txt = inst.get("current_tool") or inst.get("last_step") or ""
+            step = f" — {step_txt}" if step_txt else ""
+            prefix = f"{icon} " if icon else ""
+            print(f"  {prefix}[{inst['instance_id']}] agent={inst.get('agent_id')}{model} status={inst.get('status')} [{hlabel}]{t_str}{ko}{step}")
         return 0
 
     if args.worker_cmd == "read":
@@ -724,6 +735,101 @@ def cmd_worker(args: argparse.Namespace) -> int:
             for ev in data["events"]:
                 print(f"  [{ev.get('kind')}] {ev.get('summary')}")
         return 0
+
+    if args.worker_cmd == "watch":
+        from fulcrum.core.observer import format_duration
+
+        iid = urllib.parse.quote(args.instance_id, safe="")
+        offset = 0
+        interval = max(0.3, float(getattr(args, "interval", 1.5) or 1.5))
+        once = bool(getattr(args, "once", False))
+        last_header = ""
+        try:
+            while True:
+                try:
+                    data = _api_request(cfg, "GET", f"/api/instances/{iid}?since={offset}&include_stderr=1")
+                except RuntimeError as exc:
+                    print(f"Watch failed: {exc}", file=sys.stderr)
+                    return 1
+                if data is None:
+                    print("Fulcrum server is not running. Start it with `python3 -m fulcrum serve`.", file=sys.stderr)
+                    return 1
+                if args.json:
+                    print(json.dumps(data, ensure_ascii=False, indent=2))
+                    return 0
+                inst = data.get("instance") or {}
+                icon = inst.get("health_icon") or "⚪"
+                hlabel = inst.get("health_label") or data.get("status")
+                header = (
+                    f"{icon} [{inst.get('instance_id', args.instance_id)}] "
+                    f"agent={inst.get('agent_id', '?')} status={data.get('status')} [{hlabel}] "
+                    f"elapsed={format_duration(inst.get('elapsed_sec'))} "
+                    f"silent={format_duration(inst.get('silent_sec'))} "
+                    f"tools={int(inst.get('tool_calls_count') or 0)}"
+                )
+                if header != last_header:
+                    print(header, flush=True)
+                    if inst.get("health_state") in ("suspected_stuck", "waiting_permission") and inst.get("health_reason"):
+                        print(f"   ⚠️ {inst['health_reason']}", flush=True)
+                    last_header = header
+                events = data.get("events") or []
+                for ev in events:
+                    ts = ev.get("timestamp")
+                    ts_str = time.strftime("%H:%M:%S", time.localtime(float(ts))) if ts else "--:--:--"
+                    kind = str(ev.get("kind") or "info")
+                    summ = str(ev.get("summary") or "")
+                    print(f"  [{ts_str}] ({kind}) {summ}", flush=True)
+                next_off = data.get("next_offset")
+                offset = int(next_off) if next_off is not None else (offset + len(events))
+                st = str(data.get("status") or "")
+                is_standby_done = st in ("warm_standby", "idle") and (
+                    int(data.get("turn_count") or 0) > 0 or bool(data.get("last_result"))
+                )
+                if once or is_standby_done or st in ("done", "failed", "stopped", "interrupted", "timeout", "released"):
+                    if data.get("stderr_tail"):
+                        print("\n--- stderr tail ---", flush=True)
+                        print(data["stderr_tail"][-800:], flush=True)
+                    if data.get("last_result"):
+                        print("\n--- Last Result ---", flush=True)
+                        print(data["last_result"], flush=True)
+                    return 0
+                time.sleep(interval)
+        except KeyboardInterrupt:
+            return 0
+
+    if args.worker_cmd == "guide":
+        iid = urllib.parse.quote(args.instance_id, safe="")
+        eff_mode = "interrupt_resume" if getattr(args, "interrupt", False) else str(getattr(args, "mode", "auto") or "auto")
+        body: Dict[str, Any] = {
+            "instruction": args.instruction,
+            "mode": eff_mode,
+            "sender": "cli",
+        }
+        try:
+            res = _api_request(cfg, "POST", f"/api/instances/{iid}/guide", body)
+        except RuntimeError as exc:
+            err_txt = str(exc)
+            parsed_err = None
+            brace = err_txt.find("{")
+            if brace >= 0:
+                try:
+                    parsed_err = json.loads(err_txt[brace:])
+                except ValueError:
+                    parsed_err = None
+            res = parsed_err if isinstance(parsed_err, dict) else {"ok": False, "error": err_txt}
+        if res is None:
+            print("Fulcrum server is not running. Start it with `python3 -m fulcrum serve`.", file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        elif res.get("ok"):
+            print(f"Guided `{res.get('instance_id', args.instance_id)}` -> mode={res.get('mode')} method={res.get('method', '')}")
+        else:
+            msg = res.get("message") or res.get("error") or "guide failed"
+            print(f"Guide failed: {msg}", file=sys.stderr)
+            if res.get("suggested_mode") == "interrupt_resume":
+                print("Tip: re-run with `--interrupt` to interrupt & resume with guidance.", file=sys.stderr)
+        return 0 if res.get("ok") else 1
 
     if args.worker_cmd in ("stop", "release", "keep-open"):
         iid = urllib.parse.quote(args.instance_id, safe="")
@@ -1876,6 +1982,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_wread.add_argument("--since", type=int, default=0, help="Event offset to read from")
     p_wread.add_argument("--json", action="store_true")
     p_wread.set_defaults(func=cmd_worker)
+
+    p_wwatch = wsub.add_parser("watch", help="Live-tail a worker's progress, health signals, and stream events")
+    p_wwatch.add_argument("instance_id")
+    p_wwatch.add_argument("--interval", type=float, default=1.5, help="Poll interval in seconds (default: 1.5)")
+    p_wwatch.add_argument("--once", action="store_true", help="Print current snapshot once and exit")
+    p_wwatch.add_argument("--json", action="store_true")
+    p_wwatch.set_defaults(func=cmd_worker)
+
+    p_wguide = wsub.add_parser("guide", help="Send direct guidance to a running or paused worker instance")
+    p_wguide.add_argument("instance_id")
+    p_wguide.add_argument("instruction", help="Guidance text to inject or steer with")
+    p_wguide.add_argument(
+        "--mode",
+        choices=["auto", "live_inject", "interrupt_resume", "followup"],
+        default="auto",
+        help="Steering mode (default: auto)",
+    )
+    p_wguide.add_argument("-i", "--interrupt", action="store_true", help="Shorthand for --mode interrupt_resume")
+    p_wguide.add_argument("--json", action="store_true")
+    p_wguide.set_defaults(func=cmd_worker)
 
     p_wstop = wsub.add_parser("stop", help="Stop a running worker instance")
     p_wstop.add_argument("instance_id")

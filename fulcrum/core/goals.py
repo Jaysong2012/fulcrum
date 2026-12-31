@@ -145,24 +145,24 @@ def extract_action_object(text: str) -> Dict[str, Any]:
     return action
 
 
-CHIEF_CHAT_ACTIONS = frozenset({"delegate", "note_goal", "answer_decision", "update_settings"})
+CHIEF_CHAT_ACTIONS = frozenset({"delegate", "dispatch", "note_goal", "answer_decision", "update_settings"})
 
 
 def parse_chief_chat_action(text: str) -> Optional[Dict[str, Any]]:
-    """Accept one chat action, optionally after a delegation or note acknowledgement."""
+    """Accept one chat action, optionally after a delegation, direct dispatch, or note acknowledgement."""
     raw = (text or "").strip()
     if not raw or '"action"' not in raw:
         return None
-    # Acknowledgements may introduce a final delegation or note. Settings and owner decisions
+    # Acknowledgements may introduce a final delegation, direct dispatch, or note. Settings and owner decisions
     # still require a standalone action; prose examples must never execute.
     acknowledged = re.fullmatch(
         r"(?:(?:好的|收到|没问题)[，,。!！ ]*)?(?:我来|我会|我将)(?:帮你)?"
-        r"(?:创建|建立|新建|建|发起|追加|补充|记录)(?:一个|这项|这个|你的)?(?:委托|要求|说明)"
+        r"(?:创建|建立|新建|建|发起|派发|直派|追加|补充|记录)(?:一个|这项|这个|你的)?(?:委托|任务|要求|说明|worker|Worker)?"
         r"[。！!：:\s]*(.+)", raw, re.DOTALL)
     if not acknowledged:
         acknowledged = re.fullmatch(
-            r"(?:ok(?:ay)?[, ]+|sure[, ]+)?i(?:'ll| will) (?:create|start|delegate|update|add)"
-            r" (?:this|the|a) (?:goal|task|request|note)[.!:\s]+(.+)", raw, re.I | re.DOTALL)
+            r"(?:ok(?:ay)?[, ]+|sure[, ]+)?i(?:'ll| will) (?:create|start|delegate|dispatch|update|add)"
+            r" (?:this|the|a) (?:goal|task|worker|request|note)[.!:\s]+(.+)", raw, re.I | re.DOTALL)
     if acknowledged:
         candidate = acknowledged.group(1).strip()
         if candidate.startswith(("{", "```")):

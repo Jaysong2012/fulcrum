@@ -104,15 +104,16 @@ class OutboundMessage:
 
 @dataclass
 class StreamEvent:
-    """Real-time execution telemetry emitted during agent turns (powers Web xwatch & IM status)."""
+    """Real-time execution telemetry emitted during agent turns (powers Web Observer & IM status)."""
 
     seat_id: str
     seat_name: str
     task_id: str
-    kind: str  # thinking | tool_use | tool_result | text | system | state | done | error
+    kind: str  # thinking | tool_use | tool_result | text | owner_guidance | system | state | done | error
     summary: str
     detail: Dict[str, Any] = field(default_factory=dict)
     timestamp: float = field(default_factory=time.time)
+    instance_id: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -206,6 +207,8 @@ class SessionRecord:
     domains: List[str] = field(default_factory=list)
     cr_verdict: str = ""
     architect_status: str = ""
+    workspace: str = ""
+    required_checks: List[str] = field(default_factory=list)
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
 

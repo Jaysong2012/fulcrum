@@ -285,6 +285,8 @@ class StateStore:
             ("domains_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("cr_verdict", "TEXT NOT NULL DEFAULT ''"),
             ("architect_status", "TEXT NOT NULL DEFAULT ''"),
+            ("workspace", "TEXT NOT NULL DEFAULT ''"),
+            ("required_checks_json", "TEXT NOT NULL DEFAULT '[]'"),
         )
         for col, ddl in session_additions:
             if col not in session_cols:
@@ -420,8 +422,9 @@ class StateStore:
                     ctx_tokens, compact_count, session_scope, leader_key, caller_leader_key,
                     exec_mode, trigger_message_id,
                     worker_role, tier, cr_round, max_cr_rounds, cr_scope, domains_json, cr_verdict, architect_status,
+                    workspace, required_checks_json,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(task_id) DO UPDATE SET
                     seat_id=excluded.seat_id,
                     seat_name=excluded.seat_name,
@@ -460,6 +463,8 @@ class StateStore:
                     domains_json=excluded.domains_json,
                     cr_verdict=excluded.cr_verdict,
                     architect_status=excluded.architect_status,
+                    workspace=excluded.workspace,
+                    required_checks_json=excluded.required_checks_json,
                     updated_at=excluded.updated_at
                 """,
                 (
@@ -501,6 +506,8 @@ class StateStore:
                     json.dumps(list(rec.domains or []), ensure_ascii=False),
                     rec.cr_verdict or "",
                     rec.architect_status or "",
+                    rec.workspace or "",
+                    json.dumps(list(rec.required_checks or []), ensure_ascii=False),
                     rec.created_at,
                     rec.updated_at,
                 ),
@@ -515,6 +522,13 @@ class StateStore:
                 parsed_domains = []
         except (ValueError, TypeError):
             parsed_domains = []
+        raw_checks = row["required_checks_json"] if "required_checks_json" in keys else "[]"
+        try:
+            parsed_checks = json.loads(raw_checks or "[]")
+            if not isinstance(parsed_checks, list):
+                parsed_checks = []
+        except (ValueError, TypeError):
+            parsed_checks = []
         return SessionRecord(
             task_id=row["task_id"],
             seat_id=row["seat_id"],
@@ -554,6 +568,8 @@ class StateStore:
             domains=[str(d) for d in parsed_domains if str(d).strip()],
             cr_verdict=(row["cr_verdict"] or "") if "cr_verdict" in keys else "",
             architect_status=(row["architect_status"] or "") if "architect_status" in keys else "",
+            workspace=(row["workspace"] or "") if "workspace" in keys else "",
+            required_checks=[str(c) for c in parsed_checks if str(c).strip()],
             created_at=float(row["created_at"]),
             updated_at=float(row["updated_at"]),
         )
@@ -1080,10 +1096,32 @@ class StateStore:
 
     # ── Live Telemetry Stream ─────────────────────────────────────────────────
 
-    def append_stream_event(self, ev: StreamEvent, *, checkpoint=False, goal_id="") -> None:
-        detail = json.dumps(ev.detail, ensure_ascii=False)
+    def append_stream_event(self, ev: StreamEvent, *, checkpoint=False, goal_id="") -> int:
+        raw_detail = dict(ev.detail or {})
+        detail = json.dumps(raw_detail, ensure_ascii=False)
         if len(detail) > 2000:
-            detail = json.dumps({"truncated": True, "preview": detail[:1500]}, ensure_ascii=False)
+            compact: Dict[str, Any] = {"truncated": True}
+            for key in (
+                "tool",
+                "command",
+                "file_path",
+                "pattern",
+                "exit_code",
+                "success",
+                "mode",
+                "method",
+                "sender",
+                "instance_id",
+                "instruction",
+                "output_preview",
+                "text",
+                "thinking",
+            ):
+                if key in raw_detail and raw_detail[key] not in (None, ""):
+                    val = raw_detail[key]
+                    compact[key] = val[:240] if isinstance(val, str) else val
+            compact["preview"] = detail[:1200]
+            detail = json.dumps(compact, ensure_ascii=False)
         with self._lock, self._conn:
             cur = self._conn.execute(
                 """
@@ -1107,9 +1145,10 @@ class StateStore:
                 self._conn.execute("UPDATE sessions SET last_step=?, updated_at=? WHERE task_id=? "
                                    "AND status='running' AND updated_at <= ?",
                                    (ev.summary[:100], ev.timestamp, ev.task_id, ev.timestamp))
-            last_id = cur.lastrowid or 0
+            last_id = int(cur.lastrowid or 0)
             if last_id % 100 == 0 and last_id > 3000:
                 self._conn.execute("DELETE FROM stream_events WHERE id <= ?", (last_id - 3000,))
+            return last_id
 
     def goal_checks(self, gid, limit=-1):
         with self._lock:
@@ -1123,6 +1162,7 @@ class StateStore:
         limit: int = 80,
         *,
         task_id: Optional[str] = None,
+        after_id: int = 0,
     ) -> List[Dict[str, Any]]:
         with self._lock:
             clauses: List[str] = []
@@ -1133,10 +1173,15 @@ class StateStore:
             if task_id:
                 clauses.append("task_id = ?")
                 params.append(task_id)
+            use_after = bool(after_id and int(after_id) > 0)
+            if use_after:
+                clauses.append("id > ?")
+                params.append(int(after_id))
             where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
             params.append(limit)
+            order = "ORDER BY id ASC" if use_after else "ORDER BY id DESC"
             rows = self._conn.execute(
-                f"SELECT * FROM stream_events {where}ORDER BY id DESC LIMIT ?",
+                f"SELECT * FROM stream_events {where}{order} LIMIT ?",
                 params,
             ).fetchall()
             items = [
@@ -1152,7 +1197,8 @@ class StateStore:
                 }
                 for r in rows
             ]
-            items.reverse()
+            if not use_after:
+                items.reverse()
             return items
 
     # ── Automations & Runs ────────────────────────────────────────────────────

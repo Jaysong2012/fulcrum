@@ -318,7 +318,12 @@ class ClaudeCodeAdapter(AgentCliAdapter):
             sid = str(ev.get("session_id") or "")
             subtype = str(ev.get("subtype") or "system")
             detail: Dict[str, Any] = {"session_id": sid, "raw_event": ev}
-            if subtype == "compact_boundary":
+            summary_txt = subtype[:180]
+            if subtype == "init":
+                model_lbl = str(ev.get("model") or "default")
+                detail["model"] = model_lbl
+                summary_txt = f"CLI 就绪 · 模型 {model_lbl}"
+            elif subtype == "compact_boundary":
                 from fulcrum.core.session_guard import extract_compact_boundary_post_tokens
 
                 post_tok = extract_compact_boundary_post_tokens(ev)
@@ -332,7 +337,7 @@ class ClaudeCodeAdapter(AgentCliAdapter):
                     seat_name=seat_name,
                     task_id=task_id,
                     kind="system",
-                    summary=subtype[:180],
+                    summary=summary_txt,
                     detail=detail,
                 )
             )
